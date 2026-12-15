@@ -11,6 +11,7 @@ import jannyBrowseView from './janny-browse.js';
 import {
     JANNY_IMAGE_BASE,
     JANNY_SITE_BASE,
+    clHelperJannyBrowserFetch,
     meiliMultiSearch,
     fetchWithProxy,
     slugify,
@@ -59,6 +60,20 @@ async function fetchHtmlPage(url, opts = {}) {
         } catch (e) {
             errors.push(`bridge: ${e.message}`);
         }
+    }
+
+    // Strategy 0.5: cl-helper browser fetch (fallback when bridge is absent or 403)
+    try {
+        const res = await clHelperJannyBrowserFetch(url);
+        if (res.ok && isValidCharacterHtml(res.body)) {
+            console.info('[JannyProvider] Page fetched via cl-helper browser fetch');
+            return res.body;
+        }
+        if (res.status !== 404) {
+            errors.push(`cl-helper: ${res.error || `HTTP ${res.status || 0}`}${res.ok ? ' (unexpected page shape)' : ''}`);
+        }
+    } catch (e) {
+        errors.push(`cl-helper: ${e.message}`);
     }
 
     // Strategy 1: corsproxy.io - datacenter IP, usually challenged now; kept as a fallback
@@ -515,7 +530,12 @@ class JannyProvider extends ProviderBase {
     async fetchRemoteCard(linkInfo) {
         if (!linkInfo?.id) return null;
         try {
-            const slug = linkInfo.slug || slugify(linkInfo.name || '');
+            let slug = linkInfo.slug || '';
+            if (!slug && linkInfo.fullPath) {
+                const parts = String(linkInfo.fullPath).split('_');
+                if (parts.length > 1) slug = parts.slice(1).join('_');
+            }
+            if (!slug) slug = slugify(linkInfo.name || '');
             const data = await fetchCharacterDetails(linkInfo.id, slug);
             if (data) {
                 const result = buildV2FromDetails(data);

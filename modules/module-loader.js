@@ -271,7 +271,8 @@ async function initModuleSystem() {
         ModuleLoader.register('character-creator', creatorModule.default);
 
         window.openCharacterCreator = creatorModule.openModal;
-        window.closeCharacterCreator = creatorModule.closeModal;
+        window.closeCharacterCreator = creatorModule.maybeClose;
+        window.isCharacterCreatorDirty = creatorModule.isDirty;
         window.closeAiStudio = creatorModule.closeStudio;
         window.closeNotesPreview = creatorModule.closeNotesPreview;
     } catch (err) {

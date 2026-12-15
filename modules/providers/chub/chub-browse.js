@@ -2,13 +2,15 @@
 
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
-import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, proxyEncode, readJsonClassified, renderBrowseError } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, proxyEncode, readJsonClassified, renderBrowseError, copyTextToClipboard } from '../provider-utils.js';
 import {
     CHUB_API_BASE,
     CHUB_GATEWAY_BASE,
     CHUB_AVATAR_BASE,
     getChubHeaders,
     extractNodes,
+    fetchWithProxy,
+    fetchChubLinkedLorebook,
 } from './chub-api.js';
 
 // ========================================
@@ -59,9 +61,13 @@ let chubIsLoading = false;
 let chubLoadToken = 0;
 let chubDiscoveryPreset = 'popular_week'; // Combined sort + time preset
 let chubNsfwEnabled = false; // Default to SFW only
+let chubAllowNsfl = false; // Separate NSFL toggle (only applies when NSFW is enabled)
 let chubCurrentSearch = '';
 let chubSelectedChar = null;
 let chubToken = null; // URQL_TOKEN from chub.ai localStorage for Authorization Bearer
+let chubMyUsername = null; // Cached logged-in username from /api/account
+let chubPreviewLorebookBook = null; // Embedded or lazily-fetched lorebook for current preview
+let chubPreviewLorebookLoading = false;
 
 // Discovery preset definitions (sort + time combinations)
 const CHUB_DISCOVERY_PRESETS = {
@@ -86,10 +92,11 @@ let chubFilterCustomPrompt = false;
 let chubFilterExampleDialogues = false;
 let chubExcludeForks = false;
 let chubFilterFavorites = false;
+let chubFilterMyChars = false;
 let chubFilterHideOwned = false;
 let chubFilterHidePossible = false;
 // Server-param-only toggles: timeline/favorites nodes carry no matching field to client-filter
-const CHUB_BROWSE_ONLY_FILTER_IDS = ['chubFilterCustomPrompt', 'chubFilterExampleDialogues', 'chubExcludeForks'];
+const CHUB_BROWSE_ONLY_FILTER_IDS = ['chubFilterCustomPrompt', 'chubFilterExampleDialogues', 'chubExcludeForks', 'chubFilterMyChars'];
 
 // Advanced ChubAI filters (Tags dropdown)
 let chubTagFilters = new Map(); // Map<tagName, 'include' | 'exclude'>
@@ -492,6 +499,10 @@ class ChubBrowseView extends BrowseView {
                     <hr style="margin: 8px 0; border-color: var(--glass-border);">
                     <div class="dropdown-section-title">Personal <span style="font-size: 0.8em; opacity: 0.6;">(requires login)</span>:</div>
                     <label class="filter-checkbox"><input type="checkbox" id="chubFilterFavorites"> <i class="fa-solid fa-heart" style="color: #e74c3c;"></i> My Favorites</label>
+                    <label class="filter-checkbox"><input type="checkbox" id="chubFilterMyChars"> <i class="fa-solid fa-user-pen"></i> My Characters</label>
+                    <hr style="margin: 8px 0; border-color: var(--glass-border);">
+                    <div class="dropdown-section-title">Content:</div>
+                    <label class="filter-checkbox"><input type="checkbox" id="chubAllowNsfl"> <i class="fa-solid fa-skull"></i> Allow NSFL</label>
                     <hr style="margin: 8px 0; border-color: var(--glass-border);">
                     <div class="dropdown-section-title">Library:</div>
                     <label class="filter-checkbox"><input type="checkbox" id="chubFilterHideOwned"> <i class="fa-solid fa-check"></i> Hide Owned Characters</label>
@@ -678,7 +689,8 @@ class ChubBrowseView extends BrowseView {
                         <h2 id="chubCharName">Character Name</h2>
                         <p class="browse-char-meta">
                             by <a id="chubCharCreator" class="browse-meta-identity" href="#" title="Click to see all characters by this author">Creator</a>
-                            <a id="chubCreatorExternal" href="#" target="_blank" class="creator-external-link" title="Open author's ChubAI profile"><i class="fa-solid fa-external-link"></i></a> •
+                            <a id="chubCreatorExternal" href="#" target="_blank" class="creator-external-link" title="Open author's ChubAI profile"><i class="fa-solid fa-external-link"></i></a>
+                            <button type="button" id="chubPreviewFollowBtn" class="glass-btn browse-author-follow-btn chub-preview-follow-btn" style="display: none;" title="Follow this author on ChubAI"><i class="fa-solid fa-heart"></i> <span>Follow</span></button> •
                             <span id="chubCharRating" title="Rating"><i class="fa-solid fa-star"></i> 0</span> •
                             <span id="chubCharDownloads" title="Downloads"><i class="fa-solid fa-download"></i> 0</span> •
                             <span id="chubCharFavoriteBtn" class="chub-favorite-btn-inline browse-fav-toggle" title="Add to favorites on ChubAI"><i class="fa-regular fa-heart"></i> <span id="chubCharFavoriteCount">0</span></span>
@@ -686,6 +698,9 @@ class ChubBrowseView extends BrowseView {
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="chubCopyUrlBtn" class="action-btn secondary" title="Copy ChubAI URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="chubOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on ChubAI">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -715,9 +730,9 @@ class ChubBrowseView extends BrowseView {
                             <i class="fa-solid fa-comment-dots"></i>
                             <span id="chubCharGreetingsCount">0</span> greetings
                         </div>
-                        <div class="browse-stat" id="chubCharLorebookStat" style="display: none;">
+                        <div class="browse-stat chub-stat-clickable" id="chubCharLorebookStat" style="display: none;" role="button" tabindex="0" title="Click to inspect lorebook entries">
                             <i class="fa-solid fa-book"></i>
-                            Lorebook
+                            <span id="chubCharLorebookLabel">Lorebook</span>
                         </div>
                         <div class="browse-stat" id="chubCharGalleryStat" style="display: none;">
                             <i class="fa-solid fa-images"></i>
@@ -771,6 +786,32 @@ class ChubBrowseView extends BrowseView {
                         <span class="browse-section-inline-toggle" title="Toggle inline"><i class="fa-solid fa-chevron-down"></i></span>
                     </h3>
                     <div id="chubCharExamples" class="scrolling-text"></div>
+                </div>
+
+                <!-- System Prompt -->
+                <div class="browse-char-section browse-section-collapsed" id="chubCharSystemPromptSection" style="display: none;">
+                    <h3 class="browse-section-title" data-section="chubCharSystemPrompt" data-label="System Prompt" data-icon="fa-solid fa-terminal" title="Click to expand">
+                        <i class="fa-solid fa-terminal"></i> System Prompt
+                        <span class="browse-section-inline-toggle" title="Toggle inline"><i class="fa-solid fa-chevron-down"></i></span>
+                    </h3>
+                    <div id="chubCharSystemPrompt" class="scrolling-text"></div>
+                </div>
+
+                <!-- Post-History Instructions -->
+                <div class="browse-char-section browse-section-collapsed" id="chubCharPostHistorySection" style="display: none;">
+                    <h3 class="browse-section-title" data-section="chubCharPostHistory" data-label="Post-History Instructions" data-icon="fa-solid fa-code" title="Click to expand">
+                        <i class="fa-solid fa-code"></i> Post-History Instructions
+                        <span class="browse-section-inline-toggle" title="Toggle inline"><i class="fa-solid fa-chevron-down"></i></span>
+                    </h3>
+                    <div id="chubCharPostHistory" class="scrolling-text"></div>
+                </div>
+
+                <!-- Lorebook Inspector -->
+                <div class="browse-char-section" id="chubCharLorebookSection" style="display: none;">
+                    <h3 class="browse-section-title" id="chubCharLorebookSectionHeader" title="Click to toggle lorebook entries">
+                        <i class="fa-solid fa-book"></i> Lorebook <span class="browse-section-count" id="chubCharLorebookCount"></span>
+                    </h3>
+                    <div id="chubCharLorebookList" class="chub-lorebook-list"></div>
                 </div>
 
                 <!-- First Message -->
@@ -833,8 +874,10 @@ class ChubBrowseView extends BrowseView {
             const tsTarget = ts?._customSelect?.container || ts;
             if (dpTarget) dpTarget.classList.add('browse-filter-hidden');
             if (tsTarget) tsTarget.classList.remove('browse-filter-hidden');
-            const tagsContainer = document.querySelector('.browse-tags-dropdown-container');
-            if (tagsContainer) tagsContainer.classList.add('browse-filter-hidden');
+            const advancedOpts = document.getElementById('chubAdvancedOptions');
+            const advancedDivider = document.getElementById('chubAdvancedDivider');
+            if (advancedOpts) advancedOpts.style.display = 'none';
+            if (advancedDivider) advancedDivider.style.display = 'none';
             updateChubFeatureFilterAvailability();
         }
         if (defaults.sort) {
@@ -944,6 +987,7 @@ class ChubBrowseView extends BrowseView {
 
 function initChubView() {
     chubNsfwEnabled = getSetting('chubNsfw') === true;
+    chubAllowNsfl = getSetting('chubAllowNsfl') === true;
 
     // Sync dropdown values with JS state (browser may cache old form values)
     const discoveryPresetEl = document.getElementById('chubDiscoveryPreset');
@@ -1015,12 +1059,12 @@ function initChubView() {
             if (chubTimelineCursor) {
                 // Timeline API still has pages
                 chubTimelinePage++;
-                await loadChubTimeline(false);
+                await loadChubTimeline(false, false, true);
             } else if (chubTimelineAuthorHasMore) {
                 // Timeline cursor exhausted, but authors have more characters
                 chubTimelineAuthorPage++;
                 await supplementTimelineWithAuthorFetches(chubTimelineAuthorPage);
-                renderChubTimeline();
+                renderChubTimeline(true);
                 chubBrowseView.updateLoadMoreVisibility('chubTimelineLoadMore', chubTimelineAuthorHasMore, true);
             }
             
@@ -1102,6 +1146,7 @@ function initChubView() {
         { id: 'chubFilterExampleDialogues', setter: (v) => chubFilterExampleDialogues = v, getter: () => chubFilterExampleDialogues },
         { id: 'chubExcludeForks', setter: (v) => chubExcludeForks = v, getter: () => chubExcludeForks },
         { id: 'chubFilterFavorites', setter: (v) => chubFilterFavorites = v, getter: () => chubFilterFavorites },
+        { id: 'chubFilterMyChars', setter: (v) => chubFilterMyChars = v, getter: () => chubFilterMyChars },
         { id: 'chubFilterHideOwned', setter: (v) => chubFilterHideOwned = v, getter: () => chubFilterHideOwned },
         { id: 'chubFilterHidePossible', setter: (v) => chubFilterHidePossible = v, getter: () => chubFilterHidePossible }
     ];
@@ -1115,11 +1160,16 @@ function initChubView() {
     
     filterCheckboxes.forEach(({ id, setter }) => {
         document.getElementById(id)?.addEventListener('change', async (e) => {
-            // Special handling for favorites - requires token
-            if (id === 'chubFilterFavorites' && e.target.checked && !chubToken) {
+            // Special handling for personal filters - require token
+            if ((id === 'chubFilterFavorites' || id === 'chubFilterMyChars') && e.target.checked && !chubToken) {
                 e.target.checked = false;
-                showToast('URQL token required for favorites. Click the key icon to add your ChubAI token.', 'warning');
-                show('chubLoginModal');
+                showToast(
+                    id === 'chubFilterMyChars'
+                        ? 'URQL token required to filter your characters. Add your ChubAI token first.'
+                        : 'URQL token required for favorites. Click the key icon to add your ChubAI token.',
+                    'warning'
+                );
+                openChubTokenModal();
                 return;
             }
             setter(e.target.checked);
@@ -1141,6 +1191,28 @@ function initChubView() {
             }
         });
     });
+
+    // Separate NSFL checkbox (enabled only when NSFW is on)
+    const nsflCheckbox = document.getElementById('chubAllowNsfl');
+    if (nsflCheckbox) {
+        nsflCheckbox.checked = chubAllowNsfl;
+        nsflCheckbox.addEventListener('change', (e) => {
+            chubAllowNsfl = e.target.checked;
+            setSetting('chubAllowNsfl', chubAllowNsfl);
+            if (chubViewMode === 'timeline') {
+                chubTimelineCharacters = [];
+                chubTimelinePage = 1;
+                chubTimelineCursor = null;
+                chubTimelineAuthorPage = 1;
+                chubTimelineAuthorHasMore = false;
+                loadChubTimeline(true);
+            } else {
+                chubCharacters = [];
+                chubCurrentPage = 1;
+                loadChubCharacters();
+            }
+        });
+    }
     
     // === Tags Dropdown Handlers ===
     initChubTagsDropdown();
@@ -1213,6 +1285,31 @@ function initChubView() {
         BrowseView.wireTitleScroll(document.getElementById('chubCharName'), chubOverlay, chubOverlay?.querySelector('.browse-char-modal'));
 
         on('chubCharFavoriteBtn', 'click', toggleChubCharFavorite);
+        on('chubPreviewFollowBtn', 'click', toggleChubPreviewFollow);
+        on('chubCopyUrlBtn', 'click', () => {
+            if (!chubSelectedChar) return;
+            const fp = getChubFullPath(chubSelectedChar);
+            if (!fp) return;
+            copyTextToClipboard(`https://chub.ai/characters/${fp}`, 'Character URL copied');
+        });
+        on('chubCharLorebookStat', 'click', () => toggleChubLorebookInspector());
+        on('chubCharLorebookSectionHeader', 'click', () => toggleChubLorebookInspector());
+        on('chubCharLorebookStat', 'keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleChubLorebookInspector();
+            }
+        });
+        on('chubCharTags', 'click', (e) => {
+            const tagEl = e.target.closest('.browse-tag[data-tag]');
+            if (!tagEl || tagEl.classList.contains('browse-tags-more')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const tag = tagEl.dataset.tag;
+            if (!tag) return;
+            closeChubCharPreview();
+            applyChubQuickTagFilter(tag, e.shiftKey);
+        });
 
         // Avatar click → full-size image viewer (desktop only; mobile has its own handler,
         // so bail BEFORE stopPropagation or the mobile delegated tap never sees the event)
@@ -1328,6 +1425,8 @@ function saveChubToken() {
     }
     
     chubToken = token;
+    chubMyUsername = null;
+    chubMyFollowsList = null;
     
     // Always save to persistent settings (server-side via ST extensionSettings)
     setSettings({
@@ -1343,13 +1442,15 @@ function saveChubToken() {
     showToast('Token saved! Your token is now stored persistently.', 'success');
     
     // Refresh if we have filters that need the token
-    if (chubFilterFavorites) {
+    if (chubFilterFavorites || chubFilterMyChars) {
         loadChubCharacters();
     }
 }
 
 function clearChubToken() {
     chubToken = null;
+    chubMyUsername = null;
+    chubMyFollowsList = null;
 
     setSettings({
         chubToken: null,
@@ -1370,10 +1471,13 @@ function clearChubToken() {
     const rememberCheckbox = document.getElementById('chubRememberKey');
     if (rememberCheckbox) rememberCheckbox.checked = false;
 
-    if (chubFilterFavorites) {
+    if (chubFilterFavorites || chubFilterMyChars) {
         chubFilterFavorites = false;
+        chubFilterMyChars = false;
         const favCheckbox = document.getElementById('chubFilterFavorites');
         if (favCheckbox) favCheckbox.checked = false;
+        const myCharsCheckbox = document.getElementById('chubFilterMyChars');
+        if (myCharsCheckbox) myCharsCheckbox.checked = false;
         updateChubFiltersButtonState();
     }
 
@@ -1551,7 +1655,7 @@ function updateChubFiltersButtonState() {
     
     // Browse-only toggles don't count in the Following tab, where they can't filter anything
     const browseOnly = chubViewMode === 'timeline' ? []
-        : [chubFilterCustomPrompt, chubFilterExampleDialogues, chubExcludeForks];
+        : [chubFilterCustomPrompt, chubFilterExampleDialogues, chubExcludeForks, chubFilterMyChars];
     const count = [chubFilterImages, chubFilterLore, chubFilterGreetings,
                    ...browseOnly,
                    chubFilterFavorites, chubFilterHideOwned, chubFilterHidePossible].filter(Boolean).length;
@@ -1582,16 +1686,28 @@ function updateChubFeatureFilterAvailability() {
 
 function updateNsfwToggleState() {
     const btn = document.getElementById('chubNsfwToggle');
-    if (!btn) return;
-    
-    if (chubNsfwEnabled) {
-        btn.classList.add('active');
-        btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>NSFW On</span>';
-        btn.title = 'NSFW content enabled - click to show SFW only';
-    } else {
-        btn.classList.remove('active');
-        btn.innerHTML = '<i class="fa-solid fa-shield-halved"></i> <span>SFW Only</span>';
-        btn.title = 'Showing SFW only - click to include NSFW';
+    if (btn) {
+        if (chubNsfwEnabled) {
+            btn.classList.add('active');
+            btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>NSFW On</span>';
+            btn.title = 'NSFW content enabled - click to show SFW only';
+        } else {
+            btn.classList.remove('active');
+            btn.innerHTML = '<i class="fa-solid fa-shield-halved"></i> <span>SFW Only</span>';
+            btn.title = 'Showing SFW only - click to include NSFW';
+        }
+    }
+
+    const nsflInput = document.getElementById('chubAllowNsfl');
+    if (nsflInput) {
+        nsflInput.checked = chubAllowNsfl;
+        nsflInput.disabled = !chubNsfwEnabled;
+        const row = nsflInput.closest('label.filter-checkbox');
+        if (row) {
+            row.classList.toggle('browse-option-disabled', !chubNsfwEnabled);
+            if (!chubNsfwEnabled) row.title = 'Enable NSFW first to allow NSFL content';
+            else row.removeAttribute('title');
+        }
     }
 }
 
@@ -1616,6 +1732,28 @@ function addCustomChubTagFilter(tagText) {
     renderChubTagsDropdownList();
     updateChubTagsButtonState();
     triggerChubReloadDebounced();
+}
+
+/**
+ * Clickable tag chip handler: click = include, Shift+click = exclude
+ */
+function applyChubQuickTagFilter(tagText, exclude = false) {
+    const normalized = (tagText || '').toLowerCase().trim();
+    if (!normalized) return;
+
+    if (!chubPopularTags.includes(normalized)) {
+        chubPopularTags.unshift(normalized);
+    }
+    const nextState = exclude ? 'exclude' : 'include';
+    chubTagFilters.set(normalized, nextState);
+    updateChubTagsButtonState();
+    const dropdown = document.getElementById('chubTagsDropdown');
+    if (dropdown && !dropdown.classList.contains('hidden')) {
+        const searchInput = document.getElementById('chubTagsSearchInput');
+        renderChubTagsDropdownList(searchInput?.value || '');
+    }
+    showToast(exclude ? `Excluding tag: ${normalized}` : `Filtering by tag: ${normalized}`, 'info', 2000);
+    triggerChubReload();
 }
 
 /**
@@ -1681,21 +1819,28 @@ function initChubTagsDropdown() {
     
     sortDir?.addEventListener('change', (e) => {
         chubSortAscending = e.target.value === 'asc';
+        updateChubTagsButtonState();
         triggerChubReload();
     });
     
     minTokens?.addEventListener('change', (e) => {
-        chubMinTokens = parseInt(e.target.value) || 50;
+        const v = parseInt(e.target.value, 10);
+        chubMinTokens = Number.isNaN(v) ? 50 : Math.max(0, v);
+        updateChubTagsButtonState();
         triggerChubReload();
     });
     
     maxTokens?.addEventListener('change', (e) => {
-        chubMaxTokens = parseInt(e.target.value) || 100000;
+        const v = parseInt(e.target.value, 10);
+        chubMaxTokens = Number.isNaN(v) ? 100000 : Math.max(0, v);
+        updateChubTagsButtonState();
         triggerChubReload();
     });
 
     document.getElementById('chubMinAiRating')?.addEventListener('change', (e) => {
-        chubMinAiRating = parseInt(e.target.value) || 0;
+        const v = parseInt(e.target.value, 10);
+        chubMinAiRating = Number.isNaN(v) ? 0 : Math.max(0, v);
+        updateChubTagsButtonState();
         triggerChubReload();
     });
 }
@@ -2006,7 +2151,7 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         const params = new URLSearchParams();
         params.set('first', '50');
         params.set('nsfw', chubNsfwEnabled.toString());
-        params.set('nsfl', chubNsfwEnabled.toString()); // NSFL follows NSFW setting
+        params.set('nsfl', (chubNsfwEnabled && chubAllowNsfl).toString());
         params.set('count', 'true'); // Request total count for better pagination info
         
         // Use cursor for pagination if we have one (for loading more)
@@ -2144,7 +2289,7 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         
         // Timeline API is unreliable -- supplement with direct author fetches
         // on any initial/forced load (not on auto-page recursion or Load More)
-        if (isInitialLoad) {
+        if (isInitialLoad && !hadCursor) {
             debugLog('[ChubTimeline] Supplementing with direct author fetches...');
             await supplementTimelineWithAuthorFetches();
         }
@@ -2212,7 +2357,7 @@ async function supplementTimelineWithAuthorFetches(page = 1) {
                     params.set('page', page.toString());
                     params.set('sort', 'id');
                     params.set('nsfw', chubNsfwEnabled.toString());
-                    params.set('nsfl', chubNsfwEnabled.toString());
+                    params.set('nsfl', (chubNsfwEnabled && chubAllowNsfl).toString());
                     params.set('include_forks', 'true');
                     
                     const response = await fetch(`${CHUB_API_BASE}/search?${params.toString()}`, {
@@ -2374,6 +2519,12 @@ function sortTimelineCharacters(characters) {
 
 function _handleTimelineCardClick(e) {
     if (e.target.closest('.browse-add-token-btn')) { openChubTokenModal(); return; }
+    const tagEl = e.target.closest('.browse-card-tag[data-tag]');
+    if (tagEl) {
+        e.stopPropagation();
+        applyChubQuickTagFilter(tagEl.dataset.tag, e.shiftKey);
+        return;
+    }
     const authorLink = e.target.closest('.browse-card-creator-link');
     if (authorLink) {
         e.stopPropagation();
@@ -2552,6 +2703,27 @@ let chubIsFollowingCurrentAuthor = false;
 let chubMyFollowsList = null; // Cache of who we follow
 let chubFollowsNodeMap = new Map(); // username → node data from follows API
 
+// Fetch and cache the logged-in user's ChubAI username via /api/account
+async function fetchChubMyUsername(forceRefresh = false) {
+    if (chubMyUsername && !forceRefresh) return chubMyUsername;
+    if (!chubToken) return null;
+    try {
+        const accountResp = await fetchWithProxy(`${CHUB_API_BASE}/api/account`, {
+            headers: getChubHeaders(true)
+        });
+        const accountData = await accountResp.json();
+        const username = accountData.user_name || accountData.name || accountData.username ||
+                         accountData.data?.user_name || accountData.data?.name || null;
+        if (username) {
+            chubMyUsername = username;
+        }
+        return username;
+    } catch (e) {
+        debugLog('[ChubAccount] Could not fetch account username:', e.message);
+        return null;
+    }
+}
+
 // Fetch list of users we follow (cached)
 async function fetchMyFollowsList(forceRefresh = false) {
     if (chubMyFollowsList && !forceRefresh) {
@@ -2561,22 +2733,7 @@ async function fetchMyFollowsList(forceRefresh = false) {
     if (!chubToken) return [];
     
     try {
-        // First get our own username from account
-        const accountResp = await fetch(`${CHUB_API_BASE}/api/account`, {
-            headers: getChubHeaders(true)
-        });
-        
-        if (!accountResp.ok) {
-            debugLog('[ChubFollow] Could not get account info');
-            return [];
-        }
-        
-        const accountData = await accountResp.json();
-        
-        // API returns user_name (with underscore), not username
-        const myUsername = accountData.user_name || accountData.name || accountData.username || 
-                          accountData.data?.user_name || accountData.data?.name;
-        
+        const myUsername = await fetchChubMyUsername(forceRefresh);
         if (!myUsername) {
             debugLog('[ChubFollow] No username found in account data');
             return [];
@@ -2759,6 +2916,88 @@ async function toggleFollowAuthor() {
     }
 }
 
+async function updateChubPreviewFollowButton(authorName, char) {
+    const btn = document.getElementById('chubPreviewFollowBtn');
+    if (!btn) return;
+    if (!chubToken || !authorName || authorName === 'Unknown') {
+        btn.style.display = 'none';
+        return;
+    }
+    btn.style.display = '';
+    btn.dataset.author = authorName;
+    btn.disabled = true;
+    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+
+    let isFollowing = false;
+    try {
+        const followsList = await fetchMyFollowsList();
+        if (chubSelectedChar !== char) return;
+        isFollowing = !!(followsList && followsList.has(authorName.toLowerCase()));
+    } catch {
+        if (chubSelectedChar !== char) return;
+    }
+
+    btn.disabled = false;
+    btn.classList.toggle('following', isFollowing);
+    btn.innerHTML = isFollowing
+        ? '<i class="fa-solid fa-heart"></i> <span>Following</span>'
+        : '<i class="fa-solid fa-heart"></i> <span>Follow</span>';
+    btn.title = isFollowing ? `Unfollow ${authorName} on ChubAI` : `Follow ${authorName} on ChubAI`;
+}
+
+async function toggleChubPreviewFollow() {
+    const btn = document.getElementById('chubPreviewFollowBtn');
+    const authorName = btn?.dataset.author;
+    if (!authorName || !chubToken) {
+        if (!chubToken) {
+            showToast('Login required to follow authors', 'warning');
+            openChubTokenModal();
+        }
+        return;
+    }
+    const wasFollowing = btn.classList.contains('following');
+    btn.disabled = true;
+    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+    try {
+        const method = wasFollowing ? 'DELETE' : 'POST';
+        const headers = { ...getChubHeaders(true), 'Content-Type': 'application/json' };
+        await fetchWithProxy(`${CHUB_API_BASE}/api/follow/${encodeURIComponent(authorName)}`, { method, headers });
+        const nowFollowing = !wasFollowing;
+        if (chubMyFollowsList) {
+            if (nowFollowing) chubMyFollowsList.add(authorName.toLowerCase());
+            else chubMyFollowsList.delete(authorName.toLowerCase());
+        }
+        btn.classList.toggle('following', nowFollowing);
+        btn.innerHTML = nowFollowing
+            ? '<i class="fa-solid fa-heart"></i> <span>Following</span>'
+            : '<i class="fa-solid fa-heart"></i> <span>Follow</span>';
+        btn.title = nowFollowing ? `Unfollow ${authorName} on ChubAI` : `Follow ${authorName} on ChubAI`;
+        showToast(nowFollowing ? `Now following ${authorName}!` : `Unfollowed ${authorName}`, nowFollowing ? 'success' : 'info');
+
+        // Keep author banner button synced if viewing the same author
+        if (chubAuthorFilter && chubAuthorFilter.toLowerCase() === authorName.toLowerCase()) {
+            chubIsFollowingCurrentAuthor = nowFollowing;
+            const bannerBtn = document.getElementById('chubFollowAuthorBtn');
+            if (bannerBtn) {
+                bannerBtn.classList.toggle('following', nowFollowing);
+                bannerBtn.innerHTML = nowFollowing
+                    ? '<i class="fa-solid fa-heart"></i> <span>Following</span>'
+                    : '<i class="fa-solid fa-heart"></i> <span>Follow</span>';
+                bannerBtn.title = nowFollowing ? `Unfollow ${authorName} on ChubAI` : `Follow ${authorName} on ChubAI`;
+            }
+        }
+    } catch (e) {
+        console.error('[ChubFollow] Preview follow toggle error:', e);
+        showToast(`Failed: ${e.message}`, 'error');
+        btn.classList.toggle('following', wasFollowing);
+        btn.innerHTML = wasFollowing
+            ? '<i class="fa-solid fa-heart"></i> <span>Following</span>'
+            : '<i class="fa-solid fa-heart"></i> <span>Follow</span>';
+    } finally {
+        btn.disabled = false;
+    }
+}
+
 function clearAuthorFilter() {
     chubAuthorFilter = null;
     
@@ -2845,12 +3084,26 @@ async function loadChubCharacters(forceRefresh = false) {
         
         params.set('page', chubCurrentPage.toString());
         params.set('nsfw', chubNsfwEnabled.toString());
-        params.set('nsfl', chubNsfwEnabled.toString()); // NSFL follows NSFW setting
+        params.set('nsfl', (chubNsfwEnabled && chubAllowNsfl).toString());
         params.set('include_forks', chubExcludeForks ? 'false' : 'true'); // Exclude Forks toggle
         params.set('venus', 'false');
         
         if (chubCurrentSearch) {
             params.set('search', chubCurrentSearch);
+        }
+
+        // Resolve "My Characters" username when active (unless already viewing a specific author)
+        let myCharsUsername = null;
+        if (chubFilterMyChars && !chubAuthorFilter) {
+            myCharsUsername = await fetchChubMyUsername();
+            if (thisToken !== chubLoadToken) return;
+            if (!myCharsUsername) {
+                chubFilterMyChars = false;
+                const el = document.getElementById('chubFilterMyChars');
+                if (el) el.checked = false;
+                updateChubFiltersButtonState();
+                showToast('Could not determine your ChubAI username. Check your URQL token.', 'warning');
+            }
         }
         
         // Author filter - use 'username' parameter
@@ -2860,6 +3113,11 @@ async function loadChubCharacters(forceRefresh = false) {
             params.set('sort', chubAuthorSort);
             // Don't apply time period filter when viewing an author's profile
             // We want to see all their characters, not just recent ones
+        } else if (myCharsUsername) {
+            params.set('username', myCharsUsername);
+            if (preset.sort !== 'default') {
+                params.set('sort', preset.sort);
+            }
         } else if (chubCurrentSearch) {
             // When searching, drop time period and special_mode so older
             // characters aren't excluded. Keep the preset sort unless it's
@@ -3083,7 +3341,7 @@ async function fetchChubUserFavoriteIds({ maxAgeMs = 0 } = {}) {
 
     try {
         const url = `${CHUB_GATEWAY_BASE}/api/favorites?first=500`;
-        const response = await fetch(url, {
+        const response = await fetchWithProxy(url, {
             method: 'GET',
             headers: {
                 'Accept': 'application/json',
@@ -3110,12 +3368,17 @@ async function fetchChubUserFavoriteIds({ maxAgeMs = 0 } = {}) {
  */
 async function loadChubFavorites(forceRefresh = false, loadToken = 0) {
     const grid = document.getElementById('chubGrid');
+    const loadMoreBtn = document.getElementById('chubLoadMoreBtn');
 
     if (chubCurrentPage === 1) {
         renderSkeletonGrid(grid);
     }
     
     chubIsLoading = true;
+    if (loadMoreBtn) {
+        loadMoreBtn.disabled = true;
+        loadMoreBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading...';
+    }
     
     try {
         // Use gateway API to fetch favorites directly
@@ -3129,7 +3392,7 @@ async function loadChubFavorites(forceRefresh = false, loadToken = 0) {
         const url = `${CHUB_GATEWAY_BASE}/api/favorites?${params.toString()}`;
         debugLog('[ChubAI] Loading favorites from:', url);
         
-        const response = await fetch(url, {
+        const response = await fetchWithProxy(url, {
             method: 'GET',
             headers: {
                 'Accept': 'application/json',
@@ -3155,6 +3418,13 @@ async function loadChubFavorites(forceRefresh = false, loadToken = 0) {
         }
         if (chubFilterGreetings) {
             nodes = nodes.filter(c => c.alternate_greetings?.length > 0 || c.n_greetings > 1);
+        }
+        if (chubFilterMyChars) {
+            const myUser = await fetchChubMyUsername();
+            if (myUser) {
+                const myLower = myUser.toLowerCase();
+                nodes = nodes.filter(c => getChubFullPath(c).split('/')[0].toLowerCase() === myLower);
+            }
         }
         if (chubFilterHideOwned) {
             nodes = nodes.filter(c => !isCharInLocalLibrary(c));
@@ -3209,7 +3479,7 @@ async function loadChubFavorites(forceRefresh = false, loadToken = 0) {
             }
         }
         
-        chubHasMore = data.cursor !== null && nodes.length > 0;
+        chubHasMore = (data.data?.cursor ?? data.cursor) != null && nodes.length > 0;
         
         renderChubGrid(chubCurrentPage > 1);
         
@@ -3234,6 +3504,10 @@ async function loadChubFavorites(forceRefresh = false, loadToken = 0) {
     } finally {
         if (!loadToken || loadToken === chubLoadToken) {
             chubIsLoading = false;
+            if (loadMoreBtn) {
+                loadMoreBtn.disabled = false;
+                loadMoreBtn.innerHTML = '<i class="fa-solid fa-plus"></i> Load More';
+            }
         }
     }
 }
@@ -3295,6 +3569,12 @@ function setupChubGridDelegates() {
     const grid = document.getElementById('chubGrid');
     if (grid) {
         grid.addEventListener('click', (e) => {
+            const tagEl = e.target.closest('.browse-card-tag[data-tag]');
+            if (tagEl) {
+                e.stopPropagation();
+                applyChubQuickTagFilter(tagEl.dataset.tag, e.shiftKey);
+                return;
+            }
             const authorLink = e.target.closest('.browse-card-creator-link');
             if (authorLink) {
                 e.stopPropagation();
@@ -3377,7 +3657,7 @@ function createChubCard(char, isTimeline = false) {
                 <div class="browse-card-name">${escapeHtml(name)}</div>
                 <span class="browse-card-creator-link" data-author="${escapeHtml(creatorName)}" title="Click to see all characters by ${escapeHtml(creatorName)}">${escapeHtml(creatorName)}</span>
                 <div class="browse-card-tags">
-                    ${tags.map(t => `<span class="browse-card-tag" title="${escapeHtml(t)}">${escapeHtml(t)}</span>`).join('')}
+                    ${tags.map(t => `<span class="browse-card-tag" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('')}
                 </div>
             </div>
             <div class="browse-card-footer">
@@ -3506,15 +3786,24 @@ async function openChubCharPreview(char) {
     const greetingsStat = document.getElementById('chubCharGreetingsStat');
     const greetingsCount = document.getElementById('chubCharGreetingsCount');
     const lorebookStat = document.getElementById('chubCharLorebookStat');
+    const lorebookLabel = document.getElementById('chubCharLorebookLabel');
+    const lorebookSection = document.getElementById('chubCharLorebookSection');
+    const lorebookList = document.getElementById('chubCharLorebookList');
+    const lorebookCountEl = document.getElementById('chubCharLorebookCount');
     const descSection = document.getElementById('chubCharDescriptionSection');
     // descEl already defined above
     const personalitySection = document.getElementById('chubCharPersonalitySection');
+    const personalityEl = document.getElementById('chubCharPersonality');
     const scenarioSection = document.getElementById('chubCharScenarioSection');
     const scenarioEl = document.getElementById('chubCharScenario');
     const firstMsgSection = document.getElementById('chubCharFirstMsgSection');
     const firstMsgEl = document.getElementById('chubCharFirstMsg');
     const examplesSection = document.getElementById('chubCharExamplesSection');
     const examplesEl = document.getElementById('chubCharExamples');
+    const systemPromptSection = document.getElementById('chubCharSystemPromptSection');
+    const systemPromptEl = document.getElementById('chubCharSystemPrompt');
+    const postHistorySection = document.getElementById('chubCharPostHistorySection');
+    const postHistoryEl = document.getElementById('chubCharPostHistory');
     const altGreetingsSection = document.getElementById('chubCharAltGreetingsSection');
     const altGreetingsEl = document.getElementById('chubCharAltGreetings');
     const altGreetingsCountEl = document.getElementById('chubCharAltGreetingsCount');
@@ -3541,7 +3830,7 @@ async function openChubCharPreview(char) {
     creatorLink.title = `Click to see all characters by ${creatorName}`;
     creatorLink.onclick = (e) => {
         e.preventDefault();
-        modal.classList.add('hidden');
+        closeChubCharPreview();
         filterByAuthor(creatorName);
     };
     // External link to author's ChubAI profile
@@ -3549,6 +3838,7 @@ async function openChubCharPreview(char) {
     if (creatorExternal) {
         creatorExternal.href = `https://chub.ai/users/${creatorName}`;
     }
+    updateChubPreviewFollowButton(creatorName, char);
     openInBrowserBtn.href = `https://chub.ai/characters/${fullPath}`;
     const ratingCount = char.ratingCount || 0;
     ratingEl.innerHTML = `<i class="fa-solid fa-star"></i> ${char.rating ? char.rating.toFixed(1) : '0.0'}`;
@@ -3561,7 +3851,7 @@ async function openChubCharPreview(char) {
     
     // Tags
     const tags = char.topics || [];
-    tagsEl.innerHTML = tags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+    tagsEl.innerHTML = tags.map(t => `<span class="browse-tag" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('');
     requestAnimationFrame(() => applyChubTagsClamp(tagsEl));
     
     // Stats
@@ -3607,7 +3897,13 @@ async function openChubCharPreview(char) {
     
     // Lorebook indicator. Search nodes no longer carry lore fields (timeline nodes still can);
     // the detail fetch below upgrades this from the full data.
-    lorebookStat.title = '';
+    chubPreviewLorebookBook = null;
+    chubPreviewLorebookLoading = false;
+    if (lorebookLabel) lorebookLabel.textContent = 'Lorebook';
+    if (lorebookSection) lorebookSection.style.display = 'none';
+    if (lorebookList) lorebookList.innerHTML = '';
+    if (lorebookCountEl) lorebookCountEl.textContent = '';
+    lorebookStat.title = 'Click to inspect lorebook entries';
     if (char.has_lore || char.related_lorebooks?.length > 0) {
         lorebookStat.style.display = 'flex';
     } else {
@@ -3622,8 +3918,13 @@ async function openChubCharPreview(char) {
     if (defLoading) defLoading.style.display = 'none';
     descSection.style.display = 'block'; descEl.innerHTML = skeletonLines(3);
     personalitySection.style.display = 'none';
+    if (personalityEl) personalityEl.innerHTML = '';
     scenarioSection.style.display = 'block'; scenarioEl.innerHTML = skeletonLines(2);
     examplesSection.style.display = 'block'; examplesEl.innerHTML = skeletonLines(3);
+    if (systemPromptSection) systemPromptSection.style.display = 'none';
+    if (systemPromptEl) systemPromptEl.innerHTML = '';
+    if (postHistorySection) postHistorySection.style.display = 'none';
+    if (postHistoryEl) postHistoryEl.innerHTML = '';
     firstMsgSection.style.display = 'block'; firstMsgEl.innerHTML = skeletonLines(4);
     if (altGreetingsSection) altGreetingsSection.style.display = 'none';
     if (altGreetingsEl) altGreetingsEl.innerHTML = '';
@@ -3704,6 +4005,24 @@ async function openChubCharPreview(char) {
     // Render from basic data if already present
     renderAltGreetings(char.alternate_greetings || []);
 
+    const showDetailLoadError = () => {
+        if (chubSelectedChar !== char) return;
+        // Fall back to search-result description so the creator-notes skeleton doesnt sit forever.
+        setChubCreatorNotes(char.description || char.tagline);
+        // No def data arriving: collapse skeletons.
+        descSection.style.display = 'none';
+        personalitySection.style.display = 'none';
+        scenarioSection.style.display = 'none';
+        examplesSection.style.display = 'none';
+        if (systemPromptSection) systemPromptSection.style.display = 'none';
+        if (postHistorySection) postHistorySection.style.display = 'none';
+        firstMsgSection.style.display = 'none';
+        if (defLoading) {
+            defLoading.innerHTML = '<em style="color: var(--text-secondary, #888)">Could not load character definition. The character can still be imported with basic info.</em>';
+            defLoading.style.display = 'block';
+        }
+    };
+
     const applyDetailData = (node) => {
         if (!node) return;
         const def = node.definition || {};
@@ -3714,12 +4033,17 @@ async function openChubCharPreview(char) {
 
         // Search caps topics at 15; the full-metadata detail has them all, so upgrade the tag list.
         if (tagsEl && node.topics?.length) {
-            tagsEl.innerHTML = node.topics.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+            tagsEl.innerHTML = node.topics.map(t => `<span class="browse-tag" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('');
             requestAnimationFrame(() => applyChubTagsClamp(tagsEl));
         }
 
-        // ChubAI quirk: def.personality is the main character definition, not a personality field.
+        // ChubAI quirk: def.personality is the main character definition, tavern_personality is personality,
+        // and example_dialogs is the example dialogues field.
         const firstMsg = def.first_message || def.first_mes;
+        const examples = def.example_dialogs || def.mes_example;
+        const tavernPersonality = def.tavern_personality;
+        const systemPrompt = def.system_prompt;
+        const postHistory = def.post_history_instructions;
 
         // RAF defer so safePurify doesnt block the modal-open paint frame.
         requestAnimationFrame(() => {
@@ -3731,6 +4055,14 @@ async function openChubCharPreview(char) {
                 descSection.style.display = 'none';
             }
 
+            if (tavernPersonality && personalityEl) {
+                personalitySection.style.display = 'block';
+                deferRender(personalityEl, () => safePurify(formatRichText(tavernPersonality, char.name, true), BROWSE_PURIFY_CONFIG));
+                personalityEl.dataset.fullContent = tavernPersonality;
+            } else if (personalitySection) {
+                personalitySection.style.display = 'none';
+            }
+
             if (def.scenario) {
                 scenarioSection.style.display = 'block';
                 deferRender(scenarioEl, () => safePurify(formatRichText(def.scenario, char.name, true), BROWSE_PURIFY_CONFIG));
@@ -3739,12 +4071,28 @@ async function openChubCharPreview(char) {
                 scenarioSection.style.display = 'none';
             }
 
-            if (def.mes_example) {
+            if (examples) {
                 examplesSection.style.display = 'block';
-                deferRender(examplesEl, () => safePurify(formatRichText(def.mes_example, char.name, true), BROWSE_PURIFY_CONFIG));
-                examplesEl.dataset.fullContent = def.mes_example;
+                deferRender(examplesEl, () => safePurify(formatRichText(examples, char.name, true), BROWSE_PURIFY_CONFIG));
+                examplesEl.dataset.fullContent = examples;
             } else if (examplesSection) {
                 examplesSection.style.display = 'none';
+            }
+
+            if (systemPrompt && systemPromptEl && systemPromptSection) {
+                systemPromptSection.style.display = 'block';
+                deferRender(systemPromptEl, () => safePurify(formatRichText(systemPrompt, char.name, true), BROWSE_PURIFY_CONFIG));
+                systemPromptEl.dataset.fullContent = systemPrompt;
+            } else if (systemPromptSection) {
+                systemPromptSection.style.display = 'none';
+            }
+
+            if (postHistory && postHistoryEl && postHistorySection) {
+                postHistorySection.style.display = 'block';
+                deferRender(postHistoryEl, () => safePurify(formatRichText(postHistory, char.name, true), BROWSE_PURIFY_CONFIG));
+                postHistoryEl.dataset.fullContent = postHistory;
+            } else if (postHistorySection) {
+                postHistorySection.style.display = 'none';
             }
 
             if (firstMsg) {
@@ -3762,11 +4110,22 @@ async function openChubCharPreview(char) {
             greetingsCount.textContent = def.alternate_greetings.length + 1;
         }
 
-        // Lore scalars are precomputed at the strip step; the book itself is never cached.
-        // Visible text stays plain "Lorebook", the kind lives in the hover tooltip.
-        if (node.hasLinkedLorebook || node.hasWorldRef) {
+        // Lorebook stat & cached embedded book for on-demand inspection
+        if (node.embeddedLorebook) {
+            chubPreviewLorebookBook = node.embeddedLorebook;
+        }
+        if (node.id && !char.id && !char.project_id) {
+            char.id = node.id;
+        }
+        if (node.hasLinkedLorebook || node.hasWorldRef || node.embeddedLorebook) {
+            const embeddedEntries = normalizeLorebookEntries(node.embeddedLorebook);
             lorebookStat.style.display = 'flex';
-            lorebookStat.title = node.hasLinkedLorebook ? 'Linked lorebook' : 'Embedded lorebook';
+            if (lorebookLabel) {
+                lorebookLabel.textContent = embeddedEntries.length > 0 ? `Lorebook (${embeddedEntries.length})` : 'Lorebook';
+            }
+            lorebookStat.title = node.hasLinkedLorebook
+                ? 'Click to inspect linked lorebook entries'
+                : 'Click to inspect embedded lorebook entries';
         }
 
         // Alternate greetings list
@@ -3826,32 +4185,28 @@ async function openChubCharPreview(char) {
                 galleryHeaders['CH-API-KEY'] = chubToken;
             }
             const charProjectId = char.id || char.project_id;
-            const fetchGallery = async (url) => {
-                try { return await fetch(url, { headers: galleryHeaders, signal: fetchSignal }); }
-                catch (e) {
-                    if (e.name === 'AbortError') throw e;
-                    return await fetch(`/proxy/${proxyEncode(url)}`, { headers: galleryHeaders, signal: fetchSignal });
-                }
-            };
             // Search-result hasGallery is unreliable (returns false for chars whose detail says true),
             // so always probe by project id. Empty response is fine; render already handles no-gallery.
             const galleryPromise = charProjectId
-                ? fetchGallery(`${CHUB_GATEWAY_BASE}/api/gallery/project/${charProjectId}?limit=100&count=false`)
-                    .then(r => {
-                        if (r.ok) return r.json();
-                        if (r.status === 401 || r.status === 403) return { nodes: [], _authRequired: true };
-                        return { nodes: [] };
+                ? fetchWithProxy(`${CHUB_GATEWAY_BASE}/api/gallery/project/${charProjectId}?limit=100&count=false`, {
+                    headers: galleryHeaders,
+                    signal: fetchSignal
+                })
+                    .then(r => r.json())
+                    .then(data => (data.nodes || []).map(n => ({ url: n.primary_image_path, id: n.uuid, nsfw: n.nsfw_image || false })))
+                    .catch(err => {
+                        if (err?.status === 401 || err?.status === 403) {
+                            const empty = [];
+                            empty._authRequired = true;
+                            return empty;
+                        }
+                        debugLog('[ChubAI] Gallery fetch failed:', err.message);
+                        return [];
                     })
-                    .then(data => {
-                        const images = (data.nodes || []).map(n => ({ url: n.primary_image_path, id: n.uuid, nsfw: n.nsfw_image || false }));
-                        if (data._authRequired) images._authRequired = true;
-                        return images;
-                    })
-                    .catch(err => { debugLog('[ChubAI] Gallery fetch failed:', err.message); return []; })
                 : Promise.resolve([]);
 
             const [response, galleryImages] = await Promise.all([
-                fetch(detailUrl, { signal: fetchSignal }),
+                fetchWithProxy(detailUrl, { headers: getChubHeaders(true), signal: fetchSignal }),
                 galleryPromise,
             ]);
 
@@ -3863,23 +4218,23 @@ async function openChubCharPreview(char) {
                     debugLog('[ChubAI] Detail fetch completed but modal moved on — discarding');
                 } else {
                     const node = detailData.node || detailData;
-                    // Strip heavy data we never display - character_book (lorebook) can be
-                    // 100KB-1MB by itself, mes_example and extensions add more.
-                    // Only keep fields actually used in applyDetailData.
                     const stripped = {
+                        id: node.id || charProjectId || null,
                         description: node.description,
                         topics: node.topics,
                         definition: node.definition ? {
                             personality: node.definition.personality,
+                            tavern_personality: node.definition.tavern_personality,
                             scenario: node.definition.scenario,
+                            example_dialogs: node.definition.example_dialogs,
                             mes_example: node.definition.mes_example,
+                            system_prompt: node.definition.system_prompt,
+                            post_history_instructions: node.definition.post_history_instructions,
                             first_message: node.definition.first_message,
                             first_mes: node.definition.first_mes,
                             alternate_greetings: node.definition.alternate_greetings,
                         } : undefined,
-                        // Lore reduced to scalars so the stat can show without caching the book:
-                        // linked books arrive inlined as embedded_lorebook (related_lorebooks is a
-                        // presence sentinel), file-embedded books only ever hint via a world ref
+                        embeddedLorebook: node.definition?.embedded_lorebook || null,
                         hasLinkedLorebook: !!(node.definition?.embedded_lorebook || node.related_lorebooks?.length > 0),
                         hasWorldRef: !!node.definition?.extensions?.world,
                         galleryImages: galleryImages?.length > 0 ? galleryImages : undefined,
@@ -3894,27 +4249,106 @@ async function openChubCharPreview(char) {
                     chubDetailCache.set(fullPath, stripped);
                     applyDetailData(stripped);
                 }
+            } else {
+                showDetailLoadError();
             }
         } catch (e) {
             if (e.name === 'AbortError') {
                 debugLog('[ChubAI] Detail fetch aborted (modal closed)');
             } else {
                 debugLog('[ChubAI] Could not fetch detailed character info:', e.message);
-                if (chubSelectedChar === char) {
-                    // Fall back to search-result description so the creator-notes skeleton doesnt sit forever.
-                    setChubCreatorNotes(char.description || char.tagline);
-                    // No def data arriving: collapse skeletons.
-                    descSection.style.display = 'none';
-                    scenarioSection.style.display = 'none';
-                    examplesSection.style.display = 'none';
-                    firstMsgSection.style.display = 'none';
-                    if (defLoading) {
-                        defLoading.innerHTML = '<em style="color: var(--text-secondary, #888)">Could not load character definition. The character can still be imported with basic info.</em>';
-                        defLoading.style.display = 'block';
-                    }
-                }
+                showDetailLoadError();
             }
         }
+    }
+}
+
+function normalizeLorebookEntries(book) {
+    if (!book || !book.entries) return [];
+    const raw = Array.isArray(book.entries) ? book.entries : Object.values(book.entries);
+    return raw.filter(e => e && typeof e === 'object');
+}
+
+function renderChubLorebookEntries(book) {
+    const listEl = document.getElementById('chubCharLorebookList');
+    const countEl = document.getElementById('chubCharLorebookCount');
+    const labelEl = document.getElementById('chubCharLorebookLabel');
+    if (!listEl) return;
+
+    const entries = normalizeLorebookEntries(book);
+    if (countEl) countEl.textContent = entries.length ? `(${entries.length})` : '';
+    if (labelEl && entries.length) labelEl.textContent = `Lorebook (${entries.length})`;
+
+    if (entries.length === 0) {
+        listEl.innerHTML = '<div style="color: var(--text-secondary); font-size: var(--font-sm); padding: 6px 0;">No lorebook entries found.</div>';
+        return;
+    }
+
+    listEl.innerHTML = entries.map((entry, idx) => {
+        const title = entry.comment || entry.name || (Array.isArray(entry.keys) && entry.keys[0]) || (Array.isArray(entry.key) && entry.key[0]) || `Entry #${idx + 1}`;
+        const keys = Array.isArray(entry.keys) ? entry.keys : (Array.isArray(entry.key) ? entry.key : []);
+        const enabled = entry.enabled !== false && entry.disable !== true;
+        const isConstant = !!entry.constant;
+        const keysHtml = keys.slice(0, 8).map(k => `<span class="chub-lorebook-key">${escapeHtml(String(k))}</span>`).join('')
+            + (keys.length > 8 ? `<span class="chub-lorebook-key">+${keys.length - 8}</span>` : '');
+        const badges = [
+            isConstant ? '<span class="chub-lorebook-badge constant">Constant</span>' : '',
+            !enabled ? '<span class="chub-lorebook-badge disabled">Disabled</span>' : '',
+        ].filter(Boolean).join('');
+        const content = entry.content || '';
+        return `
+            <details class="chub-lorebook-entry">
+                <summary>
+                    <span class="chub-lorebook-entry-title">${escapeHtml(String(title))}</span>
+                    ${badges}
+                    ${keysHtml ? `<span class="chub-lorebook-entry-keys">${keysHtml}</span>` : ''}
+                </summary>
+                <div class="chub-lorebook-entry-body">${escapeHtml(content)}</div>
+            </details>
+        `;
+    }).join('');
+}
+
+async function toggleChubLorebookInspector() {
+    const section = document.getElementById('chubCharLorebookSection');
+    const listEl = document.getElementById('chubCharLorebookList');
+    if (!section || !listEl || !chubSelectedChar) return;
+
+    const isVisible = section.style.display !== 'none';
+    if (isVisible) {
+        section.style.display = 'none';
+        return;
+    }
+
+    section.style.display = 'block';
+    section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    const embeddedEntries = normalizeLorebookEntries(chubPreviewLorebookBook);
+    if (embeddedEntries.length > 0) {
+        renderChubLorebookEntries(chubPreviewLorebookBook);
+        return;
+    }
+
+    const targetChar = chubSelectedChar;
+    const projectId = targetChar.id || targetChar.project_id;
+    if (!projectId) {
+        listEl.innerHTML = '<div style="color: var(--text-secondary); font-size: var(--font-sm); padding: 6px 0;">Lorebook could not be loaded (missing project ID).</div>';
+        return;
+    }
+
+    if (chubPreviewLorebookLoading) return;
+    chubPreviewLorebookLoading = true;
+    listEl.innerHTML = '<div style="color: var(--text-secondary); padding: 8px 0;"><i class="fa-solid fa-spinner fa-spin"></i> Loading lorebook entries...</div>';
+    try {
+        const linked = await fetchChubLinkedLorebook(projectId);
+        if (chubSelectedChar !== targetChar) return;
+        chubPreviewLorebookBook = linked || { entries: [] };
+        renderChubLorebookEntries(chubPreviewLorebookBook);
+    } catch (e) {
+        if (chubSelectedChar !== targetChar) return;
+        listEl.innerHTML = `<div style="color: var(--text-secondary); font-size: var(--font-sm); padding: 6px 0;">Failed to load lorebook: ${escapeHtml(e.message || String(e))}</div>`;
+    } finally {
+        chubPreviewLorebookLoading = false;
     }
 }
 
@@ -3959,6 +4393,7 @@ async function updateChubFavoriteButton(char) {
         // Membership rides the session favorites Set; distinct-card opens within the window
         // cost nothing instead of one 500-row fetch each.
         await fetchChubUserFavoriteIds({ maxAgeMs: 5 * 60_000 });
+        if (chubSelectedChar !== char) return;
         favoriteBtn.classList.remove('loading');
 
         const isFavorited = chubUserFavoriteIds.has(charId)
@@ -3974,7 +4409,7 @@ async function updateChubFavoriteButton(char) {
             favoriteBtn.title = 'Remove from favorites on ChubAI';
         }
     } catch (e) {
-        favoriteBtn.classList.remove('loading');
+        if (chubSelectedChar === char) favoriteBtn.classList.remove('loading');
         debugLog('[ChubAI] Could not check favorite status:', e.message);
     }
 }
@@ -4010,7 +4445,7 @@ async function toggleChubCharFavorite() {
         const url = `${CHUB_GATEWAY_BASE}/api/favorites/${charId}`;
         debugLog('[ChubAI] Toggle favorite:', isCurrentlyFavorited ? 'DELETE' : 'POST', url);
         
-        const response = await fetch(url, {
+        const response = await fetchWithProxy(url, {
             method: isCurrentlyFavorited ? 'DELETE' : 'POST',
             headers: {
                 'Accept': 'application/json',
@@ -4028,6 +4463,7 @@ async function toggleChubCharFavorite() {
         if (response.ok) {
             const responseData = await response.json().catch(() => ({}));
             debugLog('[ChubAI] Favorite toggle success data:', responseData);
+            const currentFavs = chubSelectedChar.n_favorites ?? chubSelectedChar.nFavorites ?? 0;
             
             if (isCurrentlyFavorited) {
                 favoriteBtn.classList.remove('favorited');
@@ -4037,11 +4473,10 @@ async function toggleChubCharFavorite() {
                 // Keep the session Set honest so aged reads (other card objects) agree.
                 chubUserFavoriteIds.delete(charId);
                 chubUserFavoriteIds.delete(Number(charId));
-                const currentCount = parseInt(favoriteCountEl.textContent.replace(/[KM]/g, '')) || 0;
-                if (currentCount > 0) {
-                    chubSelectedChar.n_favorites = (chubSelectedChar.n_favorites || 1) - 1;
-                    favoriteCountEl.textContent = formatNumber(chubSelectedChar.n_favorites);
-                }
+                const nextCount = Math.max(0, currentFavs - 1);
+                chubSelectedChar.n_favorites = nextCount;
+                if ('nFavorites' in chubSelectedChar) chubSelectedChar.nFavorites = nextCount;
+                favoriteCountEl.textContent = formatNumber(nextCount);
                 showToast('Removed from ChubAI favorites', 'info');
             } else {
                 favoriteBtn.classList.add('favorited');
@@ -4049,20 +4484,23 @@ async function toggleChubCharFavorite() {
                 favoriteBtn.title = 'Remove from favorites on ChubAI';
                 chubSelectedChar._isFavorited = true;
                 chubUserFavoriteIds.add(charId);
-                chubSelectedChar.n_favorites = (chubSelectedChar.n_favorites || 0) + 1;
-                favoriteCountEl.textContent = formatNumber(chubSelectedChar.n_favorites);
+                const nextCount = currentFavs + 1;
+                chubSelectedChar.n_favorites = nextCount;
+                if ('nFavorites' in chubSelectedChar) chubSelectedChar.nFavorites = nextCount;
+                favoriteCountEl.textContent = formatNumber(nextCount);
                 showToast('Added to ChubAI favorites!', 'success');
             }
         } else {
             const errorText = await response.text().catch(() => '');
             console.error('[ChubAI] Favorite toggle error response:', response.status, errorText);
-            const errorData = JSON.parse(errorText || '{}');
+            let errorData = {};
+            try { errorData = JSON.parse(errorText || '{}'); } catch { /* non-JSON error body */ }
             showToast(errorData.message || `Failed to update favorite (${response.status})`, 'error');
         }
     } catch (e) {
         favoriteBtn.classList.remove('loading');
         console.error('[ChubAI] Favorite toggle error:', e);
-        showToast('Failed to update favorite', 'error');
+        showToast(e.message || 'Failed to update favorite', 'error');
     }
 }
 
@@ -4085,11 +4523,22 @@ function cleanupChubCharModal() {
             delete el.dataset.fullContent;
         });
         
+        // Clear creator notes & description iframes - disconnect ResizeObserver and release documents
+        const creatorNotesEl = document.getElementById('chubCharCreatorNotes');
+        cleanupCreatorNotesContainer(creatorNotesEl);
+        const descEl = document.getElementById('chubCharDescription');
+        cleanupCreatorNotesContainer(descEl);
+
         // Clear all rendered section content (can hold large formatRichText HTML)
         const sectionIds = [
             'chubCharAltGreetings',
             'chubCharDescription',
+            'chubCharPersonality',
             'chubCharScenario',
+            'chubCharExamples',
+            'chubCharSystemPrompt',
+            'chubCharPostHistory',
+            'chubCharLorebookList',
             'chubCharFirstMsg',
             'chubCharTagline',
             'chubCharGalleryGrid',
@@ -4098,11 +4547,11 @@ function cleanupChubCharModal() {
             const el = document.getElementById(id);
             if (el) el.innerHTML = '';
         }
-        
-        // Clear creator notes iframe - disconnect ResizeObserver and release its document
-        const creatorNotesEl = document.getElementById('chubCharCreatorNotes');
-        cleanupCreatorNotesContainer(creatorNotesEl);
+        const lorebookSection = document.getElementById('chubCharLorebookSection');
+        if (lorebookSection) lorebookSection.style.display = 'none';
     }
+    chubPreviewLorebookBook = null;
+    chubPreviewLorebookLoading = false;
     chubSelectedChar = null;
 }
 
@@ -4119,7 +4568,8 @@ async function downloadChubCharacter() {
     let inheritedGalleryId = null;
     
     try {
-        const fullPath = chubSelectedChar.fullPath;
+        const fullPath = getChubFullPath(chubSelectedChar);
+        if (!fullPath) throw new Error('Character path is missing');
         const characterName = chubSelectedChar.name || fullPath.split('/').pop();
         const characterCreator = fullPath.split('/')[0] || '';
 

@@ -2601,3 +2601,263 @@ html.cl-mobile .browse-char-body { padding: 8px; gap: var(--space-sm); }
     html.cl-mobile .browse-card { contain-intrinsic-size: 120px 190px; }
 
 }
+
+/* ========================================
+   CLICKABLE TAG CHIPS, COPY URL, RELATED TAGS,
+   LOREBOOK INSPECTOR & BOTBOORU TAG CATEGORIES
+   ======================================== */
+
+.browse-tag-clickable {
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+    user-select: none;
+}
+
+.browse-card-tag.browse-tag-clickable {
+    border: 1px solid transparent;
+}
+
+.browse-card-tag.browse-tag-clickable:hover,
+.browse-tag.browse-tag-clickable:hover {
+    background: rgba(var(--accent-rgb), 0.25);
+    border-color: rgba(var(--accent-rgb), 0.55);
+    color: var(--text-primary);
+}
+
+.browse-char-modal .modal-controls > button.browse-copy-url-btn {
+    min-width: auto;
+    padding: 6px 10px;
+}
+
+.browse-copy-url-btn:hover {
+    color: var(--accent);
+    border-color: rgba(var(--accent-rgb), 0.5);
+}
+
+/* Related tags strip below search bar */
+.browse-related-tags-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-top: 2px;
+}
+
+.browse-related-tags-bar.hidden {
+    display: none;
+}
+
+.browse-related-tags-label {
+    font-size: var(--font-xs);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-right: 2px;
+    white-space: nowrap;
+}
+
+.browse-related-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: var(--radius-pill);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--glass-border);
+    color: var(--text-secondary);
+    font-size: var(--font-xs);
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    line-height: 1.3;
+}
+
+.browse-related-tag-chip:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: var(--text-primary);
+}
+
+.browse-related-tag-chip.is-included {
+    background: rgba(var(--cl-success-bright-rgb), 0.18);
+    border-color: rgba(var(--cl-success-bright-rgb), 0.5);
+    color: var(--cl-success-bright);
+}
+
+.browse-related-tag-chip.is-excluded {
+    background: rgba(var(--cl-error-bright-rgb), 0.18);
+    border-color: rgba(var(--cl-error-bright-rgb), 0.5);
+    color: var(--cl-error-bright);
+    text-decoration: line-through;
+}
+
+/* Clickable stat badge (e.g. Lorebook inspector trigger) */
+.browse-stat-clickable {
+    cursor: pointer;
+    padding: 2px 8px;
+    margin: -2px -4px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(var(--accent-rgb), 0.25);
+    background: rgba(var(--accent-rgb), 0.08);
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.browse-stat-clickable:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    border-color: rgba(var(--accent-rgb), 0.55);
+    color: var(--text-primary);
+}
+
+/* In-preview lorebook inspector */
+.browse-lorebook-preview-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+}
+
+.browse-lorebook-entries-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs-sm);
+    max-height: 360px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+
+.browse-lorebook-entry {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+}
+
+.browse-lorebook-entry > summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px;
+    cursor: pointer;
+    list-style: none;
+    color: var(--text-primary);
+    font-size: var(--font-sm);
+    font-weight: 500;
+    transition: background-color 0.15s ease;
+}
+
+.browse-lorebook-entry > summary::-webkit-details-marker {
+    display: none;
+}
+
+.browse-lorebook-entry > summary:hover {
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.browse-lorebook-entry-title {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.browse-lorebook-entry-disabled {
+    opacity: 0.6;
+}
+
+.browse-lorebook-entry-keys {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-left: auto;
+}
+
+.browse-lorebook-key {
+    padding: 1px 6px;
+    border-radius: var(--radius-sm);
+    background: rgba(var(--accent-rgb), 0.14);
+    border: 1px solid rgba(var(--accent-rgb), 0.28);
+    color: var(--accent);
+    font-size: var(--font-3xs);
+    font-weight: 500;
+}
+
+.browse-lorebook-entry-body {
+    padding: 10px 12px;
+    border-top: 1px solid var(--glass-border);
+    background: rgba(0, 0, 0, 0.18);
+    color: var(--text-secondary);
+    font-size: var(--font-sm);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+/* BotBooru category tag accents */
+.browse-bb-cat-general {
+    border-color: rgba(148, 163, 184, 0.3);
+}
+
+.browse-bb-cat-writer {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.4);
+    color: #fbbf24;
+}
+
+.browse-bb-cat-scenarios {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.4);
+    color: #34d399;
+}
+
+.browse-bb-cat-copyright {
+    background: rgba(168, 85, 247, 0.14);
+    border-color: rgba(168, 85, 247, 0.4);
+    color: #c084fc;
+}
+
+.browse-bb-cat-character {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.4);
+    color: #38bdf8;
+}
+
+.browse-bb-cat-meta {
+    background: rgba(148, 163, 184, 0.1);
+    border-color: rgba(148, 163, 184, 0.28);
+    color: var(--text-muted);
+}
+
+/* Category filter pills inside BotBooru tags dropdown */
+.browse-bb-cat-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 0 8px;
+    border-bottom: 1px solid var(--glass-border);
+    margin-bottom: 6px;
+}
+
+.browse-bb-cat-pill {
+    padding: 3px 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    font-size: var(--font-3xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.browse-bb-cat-pill:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-primary);
+}
+
+.browse-bb-cat-pill.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
+}
+
+html.cl-mobile .browse-related-tags-bar { gap: 4px; }
+html.cl-mobile .browse-related-tag-chip { font-size: var(--font-3xs); padding: 2px 7px; }
+html.cl-mobile .browse-lorebook-entries-list { max-height: 260px; }

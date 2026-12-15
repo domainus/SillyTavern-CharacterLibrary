@@ -108,12 +108,11 @@ export async function ctValidateSession(apiRequest) {
         // Client-side failures never judged the cookie, so they are transient by construction
         if (!resp.ok) return { valid: false, transient: true, reason: 'validation request failed' };
         const data = await resp.json();
-        if (!data?.valid) {
+        if (!data?.valid && !data?.transient) {
             ctSessionActive = false;
         }
         return data;
     } catch {
-        ctSessionActive = false;
         return { valid: false, transient: true, reason: 'network error' };
     }
 }
@@ -152,12 +151,21 @@ export async function fetchCtSessionInfo(apiRequest) {
     }
 }
 
-// One /health probe per session backing ctFetch's transport choice; concurrent callers share it.
+// Cached /health probe backing ctFetch's transport choice; concurrent callers share it.
+// Only cache positive results so transient startup/network failures recover on the next call.
 let _ctHelperProbe = null;
 
 function ctHelperAvailable(apiRequest) {
     if (!apiRequest) return Promise.resolve(false);
-    if (!_ctHelperProbe) _ctHelperProbe = checkCtPluginAvailable(apiRequest);
+    if (!_ctHelperProbe) {
+        _ctHelperProbe = checkCtPluginAvailable(apiRequest).then((ok) => {
+            if (!ok) _ctHelperProbe = null;
+            return ok;
+        }, () => {
+            _ctHelperProbe = null;
+            return false;
+        });
+    }
     return _ctHelperProbe;
 }
 
@@ -239,10 +247,7 @@ export async function searchCards(opts = {}, apiRequest) {
 export async function fetchCharacterDetail(author, slug, apiRequest) {
     const url = `${CT_API_BASE}/character/${encodeURIComponent(author)}/${encodeURIComponent(slug)}`;
     const resp = await ctFetch(url, apiRequest);
-    if (!resp.ok) {
-        throw new Error(`CT detail returned HTTP ${resp.status}`);
-    }
-    return resp.json();
+    return readJsonClassified(resp);
 }
 
 /**
@@ -253,8 +258,7 @@ export async function fetchCharacterDetail(author, slug, apiRequest) {
 export async function fetchTopTags(apiRequest) {
     const url = `${CT_API_BASE}/catalog/top-tags`;
     const resp = await ctFetch(url, apiRequest);
-    if (!resp.ok) throw new Error(`Top tags fetch failed (${resp.status})`);
-    return resp.json();
+    return readJsonClassified(resp);
 }
 
 // ========================================

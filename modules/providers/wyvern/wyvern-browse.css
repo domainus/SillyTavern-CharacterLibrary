@@ -12,3 +12,128 @@
 
 
 /* Mobile overrides inherited from browse-shared.css (.browse-author-banner-actions) */
+
+/* Clickable lorebook stat badge */
+.wyvern-stat-clickable {
+    cursor: pointer;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    background: rgba(var(--accent-rgb), 0.1);
+    border: 1px solid rgba(var(--accent-rgb), 0.25);
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.wyvern-stat-clickable:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: var(--text-primary);
+}
+
+/* Lorebook Inspector inside preview modal */
+.wyvern-lorebook-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.wyvern-lorebook-group-title {
+    font-size: var(--font-xs);
+    font-weight: 600;
+    color: var(--accent);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-top: 6px;
+}
+
+.wyvern-lorebook-entry {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+}
+
+.wyvern-lorebook-entry > summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px;
+    cursor: pointer;
+    list-style: none;
+    font-size: var(--font-sm);
+    color: var(--text-primary);
+}
+
+.wyvern-lorebook-entry > summary::-webkit-details-marker {
+    display: none;
+}
+
+.wyvern-lorebook-entry > summary:hover {
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.wyvern-lorebook-entry-title {
+    font-weight: 600;
+}
+
+.wyvern-lorebook-entry-keys {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.wyvern-lorebook-key {
+    background: rgba(var(--accent-rgb), 0.14);
+    border: 1px solid rgba(var(--accent-rgb), 0.28);
+    color: var(--accent);
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    font-size: var(--font-2xs, 0.72rem);
+}
+
+.wyvern-lorebook-badge {
+    font-size: var(--font-2xs, 0.7rem);
+    padding: 1px 6px;
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+}
+
+.wyvern-lorebook-badge.disabled {
+    opacity: 0.6;
+}
+
+.wyvern-lorebook-badge.constant {
+    background: rgba(var(--accent-rgb), 0.2);
+    color: var(--accent);
+}
+
+.wyvern-lorebook-entry-body {
+    padding: 8px 12px 10px;
+    border-top: 1px solid var(--glass-border);
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+/* Clickable tag chips */
+#wyvernGrid .browse-card-tag[data-tag],
+#wyvernFollowingGrid .browse-card-tag[data-tag],
+#wyvernCharTags .browse-tag[data-tag] {
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+#wyvernGrid .browse-card-tag[data-tag]:hover,
+#wyvernFollowingGrid .browse-card-tag[data-tag]:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    color: var(--text-primary);
+}
+
+#wyvernCharTags .browse-tag[data-tag]:hover {
+    background: rgba(var(--accent-rgb), 0.28);
+    border-color: rgba(var(--accent-rgb), 0.6);
+}

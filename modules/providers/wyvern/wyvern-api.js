@@ -5,6 +5,7 @@
 // receives getSetting + debugLog from CoreAPI.
 
 import CoreAPI from '../../core-api.js';
+import { fetchWithProxy, readJsonClassified } from '../provider-utils.js';
 
 // ========================================
 // CONSTANTS
@@ -67,7 +68,7 @@ export function getWyvernHeaders(includeAuth = true) {
     return headers;
 }
 
-export { fetchWithProxy } from '../provider-utils.js';
+export { fetchWithProxy };
 
 // ========================================
 // FIREBASE AUTH
@@ -155,10 +156,9 @@ export async function fetchWyvernMetadata(charId) {
         const url = `${WYVERN_API_BASE}/characters/${charId}`;
         debugLog('[Wyvern] Fetching metadata from:', url);
 
-        const { fetchWithProxy: fwp } = await import('../provider-utils.js');
-        const response = await fwp(url, { headers: getWyvernHeaders(true) });
+        const response = await fetchWithProxy(url, { headers: getWyvernHeaders(true) });
 
-        const result = await response.json();
+        const result = await readJsonClassified(response);
         if (!result) return null;
 
         while (wyvernMetadataCache.size >= WYVERN_METADATA_CACHE_MAX) {
@@ -316,39 +316,57 @@ export function buildCharacterCardFromWyvern(apiData) {
 
 /**
  * Convert Wyvern lorebook(s) to V2 character_book format.
- * Takes the first lorebook if multiple exist (V2 only supports one).
+ * Merges entries from ALL attached lorebooks[] into a single V2 character_book.
  * @param {Array|null} lorebooks
  * @returns {Object|undefined}
  */
-function convertWyvernLorebook(lorebooks) {
+export function convertWyvernLorebook(lorebooks) {
     if (!Array.isArray(lorebooks) || lorebooks.length === 0) return undefined;
-    const lb = lorebooks[0];
-    const entriesArray = Array.isArray(lb.entries) ? lb.entries
-        : (lb.entries && typeof lb.entries === 'object') ? Object.values(lb.entries)
-        : [];
-    if (entriesArray.length === 0) return undefined;
+
+    const mergedEntries = [];
+    const bookNames = [];
+    const bookDescriptions = [];
+    let primaryBook = null;
+
+    for (const lb of lorebooks) {
+        if (!lb || typeof lb !== 'object') continue;
+        if (!primaryBook) primaryBook = lb;
+        if (lb.name) bookNames.push(lb.name);
+        if (lb.description) bookDescriptions.push(lb.description);
+
+        const entriesArray = Array.isArray(lb.entries) ? lb.entries
+            : (lb.entries && typeof lb.entries === 'object') ? Object.values(lb.entries)
+            : [];
+        for (const e of entriesArray) {
+            if (!e || typeof e !== 'object') continue;
+            const idx = mergedEntries.length;
+            mergedEntries.push({
+                id: idx,
+                keys: Array.isArray(e.keys) ? e.keys : [],
+                secondary_keys: Array.isArray(e.secondary_keys) ? e.secondary_keys : [],
+                content: e.content || '',
+                comment: e.comment || e.name || '',
+                enabled: e.enabled !== false,
+                selective: !!e.selective,
+                constant: !!e.constant,
+                case_sensitive: !!e.case_sensitive,
+                insertion_order: Number(e.insertion_order) || 100,
+                priority: Number(e.priority) || 10,
+                position: e.position === 'after_char' ? 'after_char' : 'before_char',
+                extensions: e.extensions || {},
+            });
+        }
+    }
+
+    if (mergedEntries.length === 0 || !primaryBook) return undefined;
 
     return {
-        name: lb.name || '',
-        description: lb.description || '',
-        scan_depth: Number(lb.scan_depth) || 2,
-        token_budget: Number(lb.token_budget) || 500,
-        recursive_scanning: !!lb.recursive_scanning,
-        extensions: lb.extensions || {},
-        entries: entriesArray.map((e, i) => ({
-            id: Number(e.entry_id) || i,
-            keys: Array.isArray(e.keys) ? e.keys : [],
-            secondary_keys: Array.isArray(e.secondary_keys) ? e.secondary_keys : [],
-            content: e.content || '',
-            comment: e.comment || e.name || '',
-            enabled: e.enabled !== false,
-            selective: !!e.selective,
-            constant: !!e.constant,
-            case_sensitive: !!e.case_sensitive,
-            insertion_order: Number(e.insertion_order) || 100,
-            priority: Number(e.priority) || 10,
-            position: e.position === 'after_char' ? 'after_char' : 'before_char',
-            extensions: e.extensions || {},
-        }))
+        name: bookNames.join(' / ') || primaryBook.name || '',
+        description: bookDescriptions.join('\n\n') || primaryBook.description || '',
+        scan_depth: Number(primaryBook.scan_depth) || 2,
+        token_budget: Number(primaryBook.token_budget) || 500,
+        recursive_scanning: !!primaryBook.recursive_scanning,
+        extensions: primaryBook.extensions || {},
+        entries: mergedEntries
     };
 }

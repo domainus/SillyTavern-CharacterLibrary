@@ -5,13 +5,14 @@
 
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
-import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError, copyTextToClipboard } from '../provider-utils.js';
 import {
     searchCharacters,
     fetchCharacterDetail,
     fetchCharactersByOwner,
     getAvatarUrl,
     getCharacterPageUrl,
+    parseCharacterUrl,
     getGalleryImages,
     getFollowedUsers,
     toggleFollowUser,
@@ -49,6 +50,8 @@ let pygHasMore = true;
 let pygIsLoading = false;
 let pygLoadToken = 0;
 let pygGridRenderedCount = 0;
+let pygRawFetchedCount = 0;
+let pygAuthorPageSize = 0;
 
 let pygSelectedChar = null;
 let delegatesInitialized = false;
@@ -58,6 +61,8 @@ let pygExcludeTags = new Set();
 let pygKnownTags = new Set();
 let pygFilterHideOwned = false;
 let pygFilterHidePossible = false;
+let pygFilterHasGallery = false;
+let pygTagReloadTimer = null;
 
 // View mode: 'browse' or 'following'
 let pygViewMode = 'browse';
@@ -66,6 +71,8 @@ let pygFollowedUsers = [];
 let pygFollowingCharacters = [];
 let pygFollowingLoading = false;
 let pygFollowingSort = 'newest';
+let pygFollowingHasMore = false;
+let pygFollowingOwnerState = new Map(); // userId -> { nextPage, fetchedCount, hasMore }
 let _returnToFollowing = false;
 
 // Auth state
@@ -91,11 +98,16 @@ let view; // module-scoped BrowseView instance reference (set once in constructo
 // LIBRARY LOOKUP
 // ========================================
 
+function pygHasGallery(hit) {
+    if (!hit) return false;
+    return ((hit.altAvatars?.length || 0) + (hit.altImages?.length || 0) + (hit.chatBackgroundUrl ? 1 : 0)) > 0;
+}
+
 function isCharInLocalLibrary(hit) {
     if (hit.id && view._lookup.byProviderId.has(hit.id)) return true;
 
     const name = (hit.displayName || hit.name || '').toLowerCase().trim();
-    const creator = (hit.owner?.username || hit.owner?.displayName || '').toLowerCase().trim();
+    const creator = (hit.owner?.username || hit.owner?.displayName || hit._followedAuthor || '').toLowerCase().trim();
     if (name && creator && view._lookup.byNameAndCreator.has(`${name}|${creator}`)) return true;
 
     return false;
@@ -104,7 +116,7 @@ function isCharInLocalLibrary(hit) {
 function isCharPossibleMatchObj(h) {
     if (isCharInLocalLibrary(h)) return false;
     const owner = h.owner || {};
-    return view.isCharPossibleMatch(h.displayName || h.name || '', owner.username || owner.displayName || '');
+    return view.isCharPossibleMatch(h.displayName || h.name || '', owner.username || owner.displayName || h._followedAuthor || '');
 }
 
 // ========================================
@@ -177,7 +189,8 @@ function createPygCard(hit) {
     const avatarUrl = hit.avatarUrl ? getAvatarUrl(hit.avatarUrl) : '/img/ai4.png';
     const tags = (hit.tags || []).slice(0, 3);
     const owner = hit.owner || {};
-    const creator = owner.username || owner.displayName || '';
+    const creator = owner.username || owner.displayName || hit._followedAuthor || '';
+    const ownerId = owner.id || hit.ownerId || hit._followedAuthorId || '';
     const inLibrary = isCharInLocalLibrary(hit);
     const possibleTier = inLibrary ? null : view.getPossibleMatchTier(hit.displayName || hit.name || '', creator);
     const possibleMatch = !!possibleTier?.show;
@@ -189,7 +202,7 @@ function createPygCard(hit) {
         badges.push(`<span class="browse-feature-badge possible-library pl-${possibleTier.tier}" title="${possibleTier.tooltip}"><i class="fa-solid fa-check"></i></span>`);
     }
 
-    const galleryCount = (hit.altAvatars?.length || 0) + (hit.altImages?.length || 0);
+    const galleryCount = (hit.altAvatars?.length || 0) + (hit.altImages?.length || 0) + (hit.chatBackgroundUrl ? 1 : 0);
     if (galleryCount > 0) {
         badges.push(`<span class="browse-feature-badge" title="${galleryCount} gallery image${galleryCount > 1 ? 's' : ''}"><i class="fa-solid fa-images"></i></span>`);
     }
@@ -198,6 +211,8 @@ function createPygCard(hit) {
         ? new Date(parseInt(hit.approvedAt, 10) * 1000).toLocaleDateString()
         : '';
     const dateInfo = createdDate ? `<span class="browse-card-date"><i class="fa-solid fa-clock"></i> ${createdDate}</span>` : '';
+    const tokenCount = hit.personalityTokenCount || 0;
+    const tokenInfo = tokenCount > 0 ? `<span class="browse-card-stat" title="Tokens"><i class="fa-solid fa-coins"></i> ${formatNumber(tokenCount)}</span>` : '';
 
     const cardClass = inLibrary ? 'browse-card in-library' : possibleMatch ? 'browse-card possible-library' : 'browse-card';
 
@@ -210,12 +225,13 @@ function createPygCard(hit) {
             </div>
             <div class="browse-card-body">
                 <div class="browse-card-name">${escapeHtml(name)}</div>
-                ${creator ? `<span class="browse-card-creator-link" data-author="${escapeHtml(creator)}" data-owner-id="${escapeHtml(owner.id || '')}" title="Click to see all characters by ${escapeHtml(creator)}">${escapeHtml(creator)}</span>` : ''}
+                ${creator ? `<span class="browse-card-creator-link" data-author="${escapeHtml(creator)}" data-owner-id="${escapeHtml(ownerId)}" title="Click to see all characters by ${escapeHtml(creator)}">${escapeHtml(creator)}</span>` : ''}
                 <div class="browse-card-tags">
-                    ${tags.map(t => `<span class="browse-card-tag" title="${escapeHtml(t)}">${escapeHtml(t)}</span>`).join('')}
+                    ${tags.map(t => `<span class="browse-card-tag browse-tag-clickable" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('')}
                 </div>
             </div>
             <div class="browse-card-footer">
+                ${tokenInfo}
                 <span class="browse-card-stat" title="Downloads"><i class="fa-solid fa-download"></i> ${formatNumber(hit.downloads || 0)}</span>
                 <span class="browse-card-stat" title="Stars"><i class="fa-solid fa-star"></i> ${formatNumber(hit.stars || 0)}</span>
                 <span class="browse-card-stat" title="Chats"><i class="fa-solid fa-comments"></i> ${formatNumber(hit.chatCount || 0)}</span>
@@ -270,6 +286,11 @@ async function loadCharacters(append = false) {
     const grid = document.getElementById('pygGrid');
     const loadMoreBtn = document.getElementById('pygLoadMoreBtn');
 
+    if (!append) {
+        pygRawFetchedCount = 0;
+        pygAuthorPageSize = 0;
+    }
+
     if (!append && grid) {
         renderSkeletonGrid(grid);
     }
@@ -289,9 +310,11 @@ async function loadCharacters(append = false) {
             if (!mergedExclude.includes(t)) mergedExclude.push(t);
         }
 
+        const ownerToken = pygNsfwEnabled ? (pygToken || undefined) : undefined;
+
         if (pygAuthorOwnerId) {
-            // Dedicated owner API for author filter
-            data = await fetchCharactersByOwner(pygAuthorOwnerId, pygAuthorSort, pygCurrentPage, pygToken || undefined);
+            // Dedicated owner API for author filter (never send token in SFW mode)
+            data = await fetchCharactersByOwner(pygAuthorOwnerId, pygAuthorSort, pygCurrentPage, ownerToken);
         } else {
             data = await searchCharacters({
                 query: pygCurrentSearch,
@@ -309,44 +332,58 @@ async function loadCharacters(append = false) {
         if (thisToken !== pygLoadToken) return;
         if (!delegatesInitialized) return;
 
-        let hits = data?.characters || [];
+        const rawHits = data?.characters || [];
+        let hits = rawHits.slice();
+        pygRawFetchedCount += rawHits.length;
         pygTotalItems = parseInt(data?.totalItems || '0', 10);
+        if (pygAuthorOwnerId && pygCurrentPage === 0 && rawHits.length > 0) {
+            pygAuthorPageSize = rawHits.length;
+        }
         const totalPages = Math.ceil(pygTotalItems / PAGE_SIZE);
+        const computeHasMore = (lastRawLen) => {
+            if (lastRawLen === 0) return false;
+            if (pygAuthorOwnerId) {
+                if (pygTotalItems > 0) return pygRawFetchedCount < pygTotalItems;
+                return pygAuthorPageSize > 0 ? lastRawLen >= pygAuthorPageSize : lastRawLen > 0;
+            }
+            return pygCurrentPage < totalPages - 1;
+        };
+        let hasMorePages = computeHasMore(rawHits.length);
 
         // Client-side: strict tag filtering (API does substring matching, so "Male" matches "Female")
         // Only apply in search mode (author mode API doesn't support tags anyway)
         const strictTagFilter = pygIncludeTags.size > 0 && !pygAuthorOwnerId;
-        if (strictTagFilter) {
-            const requiredTags = Array.from(pygIncludeTags).map(t => t.toLowerCase());
-            hits = hits.filter(h => {
-                if (!h.tags || !Array.isArray(h.tags)) return false;
-                const charTags = h.tags.map(t => t.toLowerCase());
-                return requiredTags.every(rt => charTags.includes(rt));
-            });
-            debugLog('[PygBrowse] Client-side filtered hits:', hits.length);
-        }
+        const applyClientFilters = (arr) => {
+            let out = arr;
+            if (strictTagFilter) {
+                const requiredTags = Array.from(pygIncludeTags).map(t => t.toLowerCase());
+                out = out.filter(h => {
+                    if (!h.tags || !Array.isArray(h.tags)) return false;
+                    const charTags = h.tags.map(t => t.toLowerCase());
+                    return requiredTags.every(rt => charTags.includes(rt));
+                });
+            }
+            if (pygFilterHideOwned) out = out.filter(h => !isCharInLocalLibrary(h));
+            if (pygFilterHidePossible) out = out.filter(h => !isCharPossibleMatchObj(h));
+            if (pygFilterHasGallery) out = out.filter(h => pygHasGallery(h));
+            return out;
+        };
 
         // Collect tags from results
         collectTagsFromResults(hits);
-
-        // Client-side: hide owned / possible match characters
-        if (pygFilterHideOwned) {
-            hits = hits.filter(h => !isCharInLocalLibrary(h));
-        }
-        if (pygFilterHidePossible) {
-            hits = hits.filter(h => !isCharPossibleMatchObj(h));
-        }
+        hits = applyClientFilters(hits);
 
         // Auto-fetch when client-side filters remove too many results
-        const hasClientFilters = pygFilterHideOwned || pygFilterHidePossible || strictTagFilter;
-        if (hasClientFilters && pygCurrentPage < totalPages - 1) {
+        const hasClientFilters = pygFilterHideOwned || pygFilterHidePossible || pygFilterHasGallery || strictTagFilter;
+        const targetFill = pygAuthorOwnerId ? (pygAuthorPageSize || PAGE_SIZE) : PAGE_SIZE;
+        if (hasClientFilters && hasMorePages) {
             let autoFetches = 0;
-            while (hits.length < PAGE_SIZE && pygCurrentPage < totalPages - 1 && autoFetches < 3 && delegatesInitialized) {
+            while (hits.length < targetFill && hasMorePages && autoFetches < 3 && delegatesInitialized) {
                 autoFetches++;
                 pygCurrentPage++;
                 let moreData;
                 if (pygAuthorOwnerId) {
-                    moreData = await fetchCharactersByOwner(pygAuthorOwnerId, pygAuthorSort, pygCurrentPage, pygToken || undefined);
+                    moreData = await fetchCharactersByOwner(pygAuthorOwnerId, pygAuthorSort, pygCurrentPage, ownerToken);
                 } else {
                     moreData = await searchCharacters({
                         query: pygCurrentSearch,
@@ -361,36 +398,34 @@ async function loadCharacters(append = false) {
                     });
                 }
                 if (thisToken !== pygLoadToken || !delegatesInitialized) return;
-                let moreHits = moreData?.characters || [];
-                if (strictTagFilter) {
-                    const requiredTags = Array.from(pygIncludeTags).map(t => t.toLowerCase());
-                    moreHits = moreHits.filter(h => {
-                        if (!h.tags || !Array.isArray(h.tags)) return false;
-                        const charTags = h.tags.map(t => t.toLowerCase());
-                        return requiredTags.every(rt => charTags.includes(rt));
-                    });
-                }
-                collectTagsFromResults(moreHits);
-                if (pygFilterHideOwned) {
-                    moreHits = moreHits.filter(h => !isCharInLocalLibrary(h));
-                }
-                if (pygFilterHidePossible) {
-                    moreHits = moreHits.filter(h => !isCharPossibleMatchObj(h));
-                }
-                hits = hits.concat(moreHits);
+                const moreRawHits = moreData?.characters || [];
+                pygRawFetchedCount += moreRawHits.length;
+                hasMorePages = computeHasMore(moreRawHits.length);
+                if (moreRawHits.length === 0) break;
+                collectTagsFromResults(moreRawHits);
+                hits = hits.concat(applyClientFilters(moreRawHits));
             }
             if (autoFetches > 0) {
                 debugLog(`[PygBrowse] Auto-fetched ${autoFetches} extra page(s) to compensate for client-side filters`);
             }
         }
 
-        if (append) {
-            pygCharacters = pygCharacters.concat(hits);
-        } else {
-            pygCharacters = hits;
+        // Deduplicate by hit.id across appends and auto-fetches
+        const seenIds = new Set(append ? pygCharacters.map(c => c.id) : []);
+        const dedupedHits = [];
+        for (const h of hits) {
+            if (h?.id && seenIds.has(h.id)) continue;
+            if (h?.id) seenIds.add(h.id);
+            dedupedHits.push(h);
         }
 
-        pygHasMore = pygCurrentPage < totalPages - 1;
+        if (append) {
+            pygCharacters = pygCharacters.concat(dedupedHits);
+        } else {
+            pygCharacters = dedupedHits;
+        }
+
+        pygHasMore = hasMorePages;
 
         renderGrid(pygCharacters, append);
 
@@ -460,7 +495,71 @@ function collectTagsFromResults(characters) {
 }
 
 function getSortedTagList() {
-    return [...pygKnownTags].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    return [...pygKnownTags].sort((a, b) => {
+        const aRank = pygIncludeTags.has(a) ? 0 : pygExcludeTags.has(a) ? 1 : 2;
+        const bRank = pygIncludeTags.has(b) ? 0 : pygExcludeTags.has(b) ? 1 : 2;
+        if (aRank !== bRank) return aRank - bRank;
+        return a.toLowerCase().localeCompare(b.toLowerCase());
+    });
+}
+
+function triggerPygTagReloadDebounced() {
+    if (pygTagReloadTimer) clearTimeout(pygTagReloadTimer);
+    if (pygViewMode === 'following') {
+        pygTagReloadTimer = null;
+        renderPygFollowing();
+        return;
+    }
+    pygTagReloadTimer = setTimeout(() => {
+        pygTagReloadTimer = null;
+        pygCurrentPage = 0;
+        loadCharacters(false);
+    }, 500);
+}
+
+function applyPygTagChipClick(tagName, exclude = false, fromPreview = false) {
+    const clean = (tagName || '').trim();
+    if (!clean) return;
+    pygKnownTags.add(clean);
+
+    let action;
+    if (exclude) {
+        pygIncludeTags.delete(clean);
+        if (pygExcludeTags.has(clean)) {
+            pygExcludeTags.delete(clean);
+            action = `Removed tag exclusion: ${clean}`;
+        } else {
+            pygExcludeTags.add(clean);
+            action = `Excluding tag: ${clean}`;
+        }
+    } else {
+        pygExcludeTags.delete(clean);
+        if (pygIncludeTags.has(clean)) {
+            pygIncludeTags.delete(clean);
+            action = `Removed tag filter: ${clean}`;
+        } else {
+            pygIncludeTags.add(clean);
+            action = `Filtering by tag: ${clean}`;
+        }
+    }
+
+    renderPygTagsList(document.getElementById('pygTagsSearchInput')?.value || '');
+    updatePygTagsButton();
+    if (fromPreview) closePreviewModal();
+    if (pygAuthorFilter && pygViewMode === 'browse') {
+        pygAuthorFilter = null;
+        pygAuthorOwnerId = null;
+        document.getElementById('pygAuthorBanner')?.classList.add('hidden');
+        const followBtn = document.getElementById('pygFollowAuthorBtn');
+        if (followBtn) followBtn.style.display = 'none';
+    }
+    showToast(action, 'info', 2200);
+    if (pygViewMode === 'following') {
+        renderPygFollowing();
+    } else {
+        pygCurrentPage = 0;
+        loadCharacters(false);
+    }
 }
 
 function renderPygTagsList(filter = '') {
@@ -473,7 +572,7 @@ function renderPygTagsList(filter = '') {
         : allTags;
 
     if (filtered.length === 0) {
-        container.innerHTML = '<div class="browse-tags-empty">No matching tags</div>';
+        container.innerHTML = '<div class="browse-tags-empty">No matching tags — press Enter to add custom tag</div>';
         return;
     }
 
@@ -506,12 +605,7 @@ function renderPygTagsList(filter = '') {
             }
             cyclePygTagState(stateBtn, tagName);
             updatePygTagsButton();
-            if (pygViewMode === 'following') {
-                renderPygFollowing();
-            } else {
-                pygCurrentPage = 0;
-                loadCharacters(false);
-            }
+            triggerPygTagReloadDebounced();
         });
     });
 }
@@ -551,7 +645,7 @@ function updatePygTagsButton() {
 function updatePygFiltersButton() {
     const btn = document.getElementById('pygFiltersBtn');
     if (!btn) return;
-    const count = [pygFilterHideOwned, pygFilterHidePossible, !pygSortDescending].filter(Boolean).length;
+    const count = [pygFilterHideOwned, pygFilterHidePossible, pygFilterHasGallery, !pygSortDescending].filter(Boolean).length;
     btn.classList.toggle('has-filters', count > 0);
     const span = btn.querySelector('span');
     if (span) span.textContent = count > 0 ? `Features (${count})` : 'Features';
@@ -572,11 +666,12 @@ function openPreviewModal(hit) {
 
     const name = hit.displayName || hit.personality?.name || 'Unknown';
     const owner = hit.owner || {};
-    const creator = owner.username || owner.displayName || 'Unknown';
+    const creator = owner.username || owner.displayName || hit._followedAuthor || 'Unknown';
+    const ownerId = owner.id || hit.ownerId || hit._followedAuthorId || '';
     const avatarUrl = hit.avatarUrl ? getAvatarUrl(hit.avatarUrl) : '/img/ai4.png';
     const pygUrl = getCharacterPageUrl(hit.id);
     const inLibrary = isCharInLocalLibrary(hit);
-    const possibleMatch = !inLibrary && view.isCharPossibleMatch(hit.name || '', creator);
+    const possibleMatch = !inLibrary && view.isCharPossibleMatch(hit.displayName || hit.name || '', creator === 'Unknown' ? '' : creator);
 
     try {
         const tagline = stripHtml(hit.description || '');
@@ -604,12 +699,12 @@ function openPreviewModal(hit) {
             creatorEl.textContent = creator;
             creatorEl.href = '#';
             creatorEl.title = `Click to see all characters by ${creator}`;
-            creatorEl.dataset.ownerId = owner.id || '';
+            creatorEl.dataset.ownerId = ownerId;
         }
         // External profile link
         const creatorExternal = document.getElementById('pygCreatorExternal');
         if (creatorExternal) {
-            creatorExternal.href = creator ? `${PYGMALION_SITE_BASE}/user/${encodeURIComponent(creator)}` : '#';
+            creatorExternal.href = (creator && creator !== 'Unknown') ? `${PYGMALION_SITE_BASE}/user/${encodeURIComponent(creator)}` : '#';
         }
         const openBtn = document.getElementById('pygOpenInBrowserBtn');
         if (openBtn) openBtn.href = pygUrl;
@@ -637,6 +732,18 @@ function openPreviewModal(hit) {
         if (chatsEl) chatsEl.textContent = chats;
         const dateEl = document.getElementById('pygCharDate');
         if (dateEl) dateEl.textContent = createdDate || 'Unknown';
+
+        // Tokens
+        const tokensStat = document.getElementById('pygCharTokensStat');
+        const tokensEl = document.getElementById('pygCharTokens');
+        if (tokensStat) {
+            if (hit.personalityTokenCount > 0) {
+                tokensStat.style.display = 'flex';
+                if (tokensEl) tokensEl.textContent = formatNumber(hit.personalityTokenCount);
+            } else {
+                tokensStat.style.display = 'none';
+            }
+        }
 
         // Source
         const sourceEl = document.getElementById('pygCharSource');
@@ -680,7 +787,7 @@ function openPreviewModal(hit) {
         // Tags
         const tagsEl = document.getElementById('pygCharTags');
         if (tagsEl) {
-            tagsEl.innerHTML = tags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+            tagsEl.innerHTML = tags.map(t => `<span class="browse-tag browse-tag-clickable" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('');
             requestAnimationFrame(() => applyTagsClamp(tagsEl));
         }
 
@@ -897,6 +1004,14 @@ async function fetchAndPopulateDetails(hit, stalenessToken) {
             if (greetingsCount) greetingsCount.textContent = String(altGreetings.length + 1);
         }
 
+        // Update tokens
+        const tokensStat = document.getElementById('pygCharTokensStat');
+        const tokensEl = document.getElementById('pygCharTokens');
+        if (tokensStat && char.personalityTokenCount > 0) {
+            tokensStat.style.display = 'flex';
+            if (tokensEl) tokensEl.textContent = formatNumber(char.personalityTokenCount);
+        }
+
         // Update source
         const sourceEl = document.getElementById('pygCharSource');
         const sourceStat = document.getElementById('pygCharSourceStat');
@@ -917,6 +1032,10 @@ async function fetchAndPopulateDetails(hit, stalenessToken) {
 function cleanupPygCharModal() {
     BrowseView.closeAvatarViewer();
     CoreAPI.setBrowseAltGreetings(null);
+    const notesEl = document.getElementById('pygCharCreatorNotes');
+    if (notesEl) cleanupCreatorNotesContainer(notesEl);
+    const descEl = document.getElementById('pygCharDescription');
+    if (descEl) cleanupCreatorNotesContainer(descEl);
     const sectionIds = [
         'pygCharDescription',
         'pygCharFirstMsg',
@@ -929,8 +1048,6 @@ function cleanupPygCharModal() {
         const el = document.getElementById(id);
         if (el) el.innerHTML = '';
     }
-    const notesEl = document.getElementById('pygCharCreatorNotes');
-    if (notesEl) cleanupCreatorNotesContainer(notesEl);
 }
 
 function closePreviewModal() {
@@ -961,7 +1078,7 @@ async function importCharacter(charData) {
         if (!provider?.importCharacter) throw new Error('Pygmalion provider not available');
 
         const charName = charData.personality?.name || charData.displayName || '';
-        const charCreator = charData.owner?.username || charData.owner?.displayName || '';
+        const charCreator = charData.owner?.username || charData.owner?.displayName || charData._followedAuthor || '';
 
         // Pre-import duplicate check
         const duplicateMatches = await checkCharacterForDuplicatesAsync({
@@ -1124,6 +1241,18 @@ function filterByAuthor(authorName, ownerId) {
     loadCharacters(false);
 }
 
+function clearPygSearch() {
+    pygCurrentSearch = '';
+    pygCurrentPage = 0;
+
+    const input = document.getElementById('pygSearchInput');
+    if (input) input.value = '';
+    const clearBtn = document.getElementById('pygClearSearchBtn');
+    if (clearBtn) clearBtn.classList.add('hidden');
+
+    loadCharacters(false);
+}
+
 function clearAuthorFilter() {
     pygAuthorFilter = null;
     pygAuthorOwnerId = null;
@@ -1223,7 +1352,7 @@ async function switchPygViewMode(mode) {
 // FOLLOWING TIMELINE
 // ========================================
 
-async function loadPygFollowingTimeline(forceRefresh = false) {
+async function loadPygFollowingTimeline(forceRefresh = false, append = false) {
     await ensureFreshPygToken();
     if (!pygToken) {
         renderPygFollowingEmpty('login');
@@ -1234,15 +1363,22 @@ async function loadPygFollowingTimeline(forceRefresh = false) {
     pygFollowingLoading = true;
 
     const grid = document.getElementById('pygFollowingGrid');
-    const loadMoreContainer = document.getElementById('pygFollowingLoadMore');
+    const loadMoreBtn = document.getElementById('pygFollowingLoadMoreBtn');
 
-    if (forceRefresh) {
+    if (forceRefresh || !append) {
         pygFollowingCharacters = [];
-        pygFollowedUsers = [];
+        pygFollowingOwnerState.clear();
+        pygFollowingHasMore = false;
+        if (forceRefresh) {
+            pygFollowedUsers = [];
+            pygFollowedUserIds = null;
+        }
+        if (grid) renderSkeletonGrid(grid);
     }
 
-    if (grid) {
-        renderSkeletonGrid(grid);
+    if (loadMoreBtn) {
+        loadMoreBtn.disabled = true;
+        loadMoreBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading...';
     }
 
     let shouldRetry = false;
@@ -1252,38 +1388,64 @@ async function loadPygFollowingTimeline(forceRefresh = false) {
             let page = 0;
             let hasMore = true;
             const allUsers = [];
+            const ids = new Set();
 
             while (hasMore) {
                 const resp = await getFollowedUsers(pygToken, { pageNumber: page, pageSize: 50 });
                 const users = resp.users || [];
                 allUsers.push(...users);
+                for (const u of users) {
+                    const uid = u.id || u.userId;
+                    if (uid) ids.add(uid);
+                }
                 hasMore = users.length >= 50;
                 page++;
                 if (page > 20) break; // safety cap
             }
 
             pygFollowedUsers = allUsers;
+            pygFollowedUserIds = ids;
             debugLog('[PygFollowing] Following', allUsers.length, 'users');
         }
 
         if (pygFollowedUsers.length === 0) {
             renderPygFollowingEmpty('no_follows');
+            pygFollowingHasMore = false;
             pygFollowingLoading = false;
             return;
         }
 
-        // Fetch characters from each followed user (batched)
+        // Ensure per-owner pagination state exists
+        for (const user of pygFollowedUsers) {
+            const userId = user.id || user.userId;
+            if (userId && !pygFollowingOwnerState.has(userId)) {
+                pygFollowingOwnerState.set(userId, { nextPage: 0, fetchedCount: 0, hasMore: true });
+            }
+        }
+
+        const ownersToFetch = pygFollowedUsers.filter(user => {
+            const userId = user.id || user.userId;
+            return userId && pygFollowingOwnerState.get(userId)?.hasMore;
+        });
+
+        // Fetch next page of characters from each followed user that still has more (batched)
         const existingIds = new Set(pygFollowingCharacters.map(c => c.id));
         const BATCH_SIZE = 5;
 
-        for (let i = 0; i < pygFollowedUsers.length; i += BATCH_SIZE) {
-            const batch = pygFollowedUsers.slice(i, i + BATCH_SIZE);
+        for (let i = 0; i < ownersToFetch.length; i += BATCH_SIZE) {
+            const batch = ownersToFetch.slice(i, i + BATCH_SIZE);
             const promises = batch.map(async (user) => {
+                const userId = user.id || user.userId;
+                const state = pygFollowingOwnerState.get(userId);
+                if (!userId || !state || !state.hasMore) return [];
                 try {
-                    const userId = user.id || user.userId;
-                    if (!userId) return [];
-                    const data = await fetchCharactersByOwner(userId, 'approved_at', 0, pygToken || undefined);
-                    return (data?.characters || []).map(c => ({
+                    const data = await fetchCharactersByOwner(userId, 'approved_at', state.nextPage, pygToken || undefined);
+                    const rawChars = data?.characters || [];
+                    const total = parseInt(data?.totalItems || '0', 10);
+                    state.nextPage++;
+                    state.fetchedCount += rawChars.length;
+                    state.hasMore = rawChars.length > 0 && (total > 0 ? state.fetchedCount < total : rawChars.length >= 20);
+                    return rawChars.map(c => ({
                         ...c,
                         _followedAuthor: user.username || user.displayName || '',
                         _followedAuthorId: userId,
@@ -1297,7 +1459,7 @@ async function loadPygFollowingTimeline(forceRefresh = false) {
             const results = await Promise.all(promises);
             for (const chars of results) {
                 for (const c of chars) {
-                    if (!existingIds.has(c.id)) {
+                    if (c.id && !existingIds.has(c.id)) {
                         existingIds.add(c.id);
                         pygFollowingCharacters.push(c);
                     }
@@ -1305,7 +1467,8 @@ async function loadPygFollowingTimeline(forceRefresh = false) {
             }
         }
 
-        debugLog('[PygFollowing] Total characters from followed authors:', pygFollowingCharacters.length);
+        pygFollowingHasMore = [...pygFollowingOwnerState.values()].some(s => s.hasMore);
+        debugLog('[PygFollowing] Total characters from followed authors:', pygFollowingCharacters.length, 'hasMore:', pygFollowingHasMore);
 
         if (pygFollowingCharacters.length === 0) {
             renderPygFollowingEmpty('empty');
@@ -1329,7 +1492,7 @@ async function loadPygFollowingTimeline(forceRefresh = false) {
                 renderPygFollowingEmpty('login');
             }
         } else {
-            if (grid) {
+            if (!append && grid) {
                 renderBrowseError(grid, {
                     provider: 'pygmalion',
                     error: err,
@@ -1338,11 +1501,17 @@ async function loadPygFollowingTimeline(forceRefresh = false) {
                     flags: { token: !!pygToken, nsfw: pygNsfwEnabled },
                     retry: () => loadPygFollowingTimeline(true),
                 });
+            } else {
+                showToast(`Failed to load more: ${err.message}`, 'error');
             }
         }
     } finally {
         pygFollowingLoading = false;
-        pygmalionBrowseView.updateLoadMoreVisibility('pygFollowingLoadMore', false, true);
+        if (loadMoreBtn) {
+            loadMoreBtn.disabled = false;
+            loadMoreBtn.innerHTML = '<i class="fa-solid fa-plus"></i> Load More';
+        }
+        pygmalionBrowseView.updateLoadMoreVisibility('pygFollowingLoadMore', pygFollowingHasMore, pygFollowingCharacters.length > 0);
     }
 
     if (shouldRetry) {
@@ -1392,23 +1561,37 @@ function sortPygFollowingCharacters(characters) {
     const sorted = [...characters];
     switch (pygFollowingSort) {
         case 'newest':
-            return sorted.sort((a, b) => (parseInt(b.approvedAt || '0', 10)) - (parseInt(a.approvedAt || '0', 10)));
+            sorted.sort((a, b) => (parseInt(b.approvedAt || '0', 10)) - (parseInt(a.approvedAt || '0', 10)));
+            break;
         case 'oldest':
-            return sorted.sort((a, b) => (parseInt(a.approvedAt || '0', 10)) - (parseInt(b.approvedAt || '0', 10)));
+            sorted.sort((a, b) => (parseInt(a.approvedAt || '0', 10)) - (parseInt(b.approvedAt || '0', 10)));
+            break;
         case 'name_asc':
-            return sorted.sort((a, b) => (a.displayName || '').localeCompare(b.displayName || ''));
+            sorted.sort((a, b) => (a.displayName || '').localeCompare(b.displayName || ''));
+            break;
         case 'name_desc':
-            return sorted.sort((a, b) => (b.displayName || '').localeCompare(a.displayName || ''));
+            sorted.sort((a, b) => (b.displayName || '').localeCompare(a.displayName || ''));
+            break;
         case 'downloads':
-            return sorted.sort((a, b) => (b.downloads || 0) - (a.downloads || 0));
+            sorted.sort((a, b) => (b.downloads || 0) - (a.downloads || 0));
+            break;
         case 'stars':
-            return sorted.sort((a, b) => (b.stars || 0) - (a.stars || 0));
+            sorted.sort((a, b) => (b.stars || 0) - (a.stars || 0));
+            break;
         default:
-            return sorted;
+            break;
     }
+    if (!pygSortDescending) sorted.reverse();
+    return sorted;
 }
 
 function _handleFollowingCardClick(e) {
+    const tagChip = e.target.closest('.browse-card-tag.browse-tag-clickable');
+    if (tagChip) {
+        e.stopPropagation();
+        applyPygTagChipClick(tagChip.dataset.tag, e.shiftKey, false);
+        return;
+    }
     const creatorLink = e.target.closest('.browse-card-creator-link');
     if (creatorLink) {
         e.stopPropagation();
@@ -1432,19 +1615,20 @@ function renderPygFollowing() {
     const grid = document.getElementById('pygFollowingGrid');
     if (!grid) return;
 
-    // Client-side tag + hide-owned filtering
+    // Client-side tag + hide-owned + gallery filtering
     const includeTags = [...pygIncludeTags];
     const excludeTags = [...pygExcludeTags];
     for (const t of getProviderExcludeTags('pygmalion')) {
         if (!excludeTags.includes(t)) excludeTags.push(t);
     }
-    const anyFilterActive = pygFilterHideOwned || pygFilterHidePossible || includeTags.length > 0 || excludeTags.length > 0;
+    const anyFilterActive = pygFilterHideOwned || pygFilterHidePossible || pygFilterHasGallery || includeTags.length > 0 || excludeTags.length > 0;
 
     let filtered;
     if (anyFilterActive) {
         filtered = pygFollowingCharacters.filter(c => {
             if (pygFilterHideOwned && isCharInLocalLibrary(c)) return false;
             if (pygFilterHidePossible && isCharPossibleMatchObj(c)) return false;
+            if (pygFilterHasGallery && !pygHasGallery(c)) return false;
             if (includeTags.length > 0 || excludeTags.length > 0) {
                 const charTags = (c.tags || []).map(t => t.toLowerCase());
                 if (includeTags.length > 0 && !includeTags.every(t => charTags.includes(t.toLowerCase()))) return false;
@@ -1551,8 +1735,10 @@ function updateLoginUI() {
             : '<i class="fa-solid fa-sign-in-alt"></i> Log In';
     }
 
-    // Token status area
+    // Token status area & logout button
     const statusArea = document.getElementById('pygTokenStatus');
+    const logoutBtn = document.getElementById('pygLogoutBtn');
+    if (logoutBtn) logoutBtn.style.display = pygToken ? '' : 'none';
     if (statusArea) {
         if (pygToken) {
             const ttl = getTokenTTL(pygToken);
@@ -1575,6 +1761,67 @@ function updateLoginUI() {
         }
     }
 
+}
+
+function savePygManualToken() {
+    const input = document.getElementById('pygManualTokenInput');
+    const token = input?.value?.trim().replace(/^bearer\s+/i, '');
+    if (!token) {
+        showToast('Paste a bearer token first', 'warning');
+        return;
+    }
+    const ttl = getTokenTTL(token);
+    if (ttl <= 0) {
+        showToast('That JWT appears to be already expired', 'warning', 5000);
+    }
+    clearTokenRefresh();
+    savePygToken(token);
+    pygNsfwEnabled = getSetting('pygmalionNsfw') === true;
+    updateNsfwToggle();
+    if (input) input.value = '';
+    pygFollowedUserIds = null;
+    pygFollowedUsers = [];
+    pygFollowingCharacters = [];
+    pygFollowingOwnerState.clear();
+    pygFollowingHasMore = false;
+    showToast('Pygmalion token saved!', 'success');
+    closePygTokenModal();
+
+    if (pygViewMode === 'following') {
+        loadPygFollowingTimeline(true);
+    } else {
+        pygCurrentPage = 0;
+        loadCharacters(false);
+    }
+}
+
+function clearPygAuth() {
+    clearTokenRefresh();
+    savePygToken(null);
+    setSetting('pygmalionRememberCredentials', false);
+    setSetting('pygmalionPassword', null);
+    setSetting('pygmalionNsfw', false);
+    pygNsfwEnabled = false;
+    updateNsfwToggle();
+
+    pygFollowedUserIds = null;
+    pygFollowedUsers = [];
+    pygFollowingCharacters = [];
+    pygFollowingOwnerState.clear();
+    pygFollowingHasMore = false;
+
+    const pwInput = document.getElementById('pygLoginPassword');
+    if (pwInput) pwInput.value = '';
+    const manualInput = document.getElementById('pygManualTokenInput');
+    if (manualInput) manualInput.value = '';
+
+    showToast('Logged out of Pygmalion', 'info');
+    if (pygViewMode === 'following') {
+        switchPygViewMode('browse');
+    } else {
+        pygCurrentPage = 0;
+        loadCharacters(false);
+    }
 }
 
 // ========================================
@@ -1619,6 +1866,15 @@ async function loginWithCredentials(email, password) {
             pygFollowedUserIds = null;
             pygFollowedUsers = [];
             pygFollowingCharacters = [];
+            pygFollowingOwnerState.clear();
+            pygFollowingHasMore = false;
+
+            if (pygViewMode === 'following') {
+                loadPygFollowingTimeline(true);
+            } else {
+                pygCurrentPage = 0;
+                loadCharacters(false);
+            }
         } else if (resp.status === 422) {
             showToast('Invalid email or password', 'error');
         } else if (resp.status === 502) {
@@ -1728,7 +1984,7 @@ async function ensureFreshPygToken() {
     if (!pygToken || getTokenTTL(pygToken) > 60) return;
     await tryAutoLogin();
     if (pygToken && getTokenTTL(pygToken) > 60) return;
-    pygToken = null;
+    savePygToken(null);
     if (pygNsfwEnabled) {
         pygNsfwEnabled = false;
         updateNsfwToggle();
@@ -1780,9 +2036,11 @@ async function doAutoLogin() {
                 if (!pygNsfwEnabled && getSetting('pygmalionNsfw') === true) {
                     pygNsfwEnabled = true;
                     updateNsfwToggle();
-                    // Reload with persisted NSFW preference if initial load was SFW-only
-                    pygCurrentPage = 0;
-                    loadCharacters(false);
+                    // Only reload if a grid was already loaded as SFW-only
+                    if (pygViewMode === 'browse' && pygCharacters.length > 0) {
+                        pygCurrentPage = 0;
+                        loadCharacters(false);
+                    }
                 }
 
                 debugLog('[PygAuth] Auto-login successful');
@@ -1807,21 +2065,25 @@ async function fetchPygFollowedUserIds() {
     try {
         let page = 0;
         const ids = new Set();
+        const allUsers = [];
         let hasMore = true;
 
         while (hasMore) {
             const resp = await getFollowedUsers(pygToken, { pageNumber: page, pageSize: 50 });
             const users = resp.users || [];
+            allUsers.push(...users);
             for (const u of users) {
-                if (u.id) ids.add(u.id);
+                const uid = u.id || u.userId;
+                if (uid) ids.add(uid);
             }
             hasMore = users.length >= 50;
             page++;
             if (page > 20) break;
         }
 
+        pygFollowedUsers = allUsers;
         pygFollowedUserIds = ids;
-        debugLog('[PygFollow] Cached', ids.size, 'followed user IDs');
+        debugLog('[PygFollow] Cached', ids.size, 'followed users');
         return ids;
     } catch (e) {
         console.error('[PygFollow] Error fetching followed users:', e);
@@ -1930,6 +2192,8 @@ async function togglePygFollowAuthor() {
         // Invalidate following timeline cache
         pygFollowingCharacters = [];
         pygFollowedUsers = [];
+        pygFollowingOwnerState.clear();
+        pygFollowingHasMore = false;
 
         if (followBtn) followBtn.disabled = false;
     } catch (e) {
@@ -1977,6 +2241,9 @@ function initPygView() {
 
     const searchInput = document.getElementById('pygSearchInput');
     if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            document.getElementById('pygClearSearchBtn')?.classList.toggle('hidden', !searchInput.value.trim());
+        });
         searchInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
@@ -1985,7 +2252,7 @@ function initPygView() {
         });
     }
 
-    on('pygClearSearchBtn', 'click', clearAuthorFilter);
+    on('pygClearSearchBtn', 'click', clearPygSearch);
     on('pygClearAuthorBtn', 'click', clearAuthorFilter);
     on('pygFollowAuthorBtn', 'click', togglePygFollowAuthor);
 
@@ -2093,6 +2360,20 @@ function initPygView() {
     if (tagSearchInput) {
         const debouncedFilter = debounce((val) => renderPygTagsList(val), 200);
         tagSearchInput.addEventListener('input', () => debouncedFilter(tagSearchInput.value));
+        tagSearchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const customTag = tagSearchInput.value.trim();
+                if (!customTag) return;
+                pygKnownTags.add(customTag);
+                pygExcludeTags.delete(customTag);
+                pygIncludeTags.add(customTag);
+                tagSearchInput.value = '';
+                renderPygTagsList('');
+                updatePygTagsButton();
+                triggerPygTagReloadDebounced();
+            }
+        });
     }
 
     on('pygTagsClearBtn', 'click', () => {
@@ -2142,6 +2423,18 @@ function initPygView() {
         }
     });
 
+    on('pygFilterHasGallery', 'change', () => {
+        const el = document.getElementById('pygFilterHasGallery');
+        if (el) pygFilterHasGallery = el.checked;
+        updatePygFiltersButton();
+        if (pygViewMode === 'following') {
+            renderPygFollowing();
+        } else {
+            pygCurrentPage = 0;
+            loadCharacters(false);
+        }
+    });
+
     on('pygFilterSortDir', 'change', () => {
         const el = document.getElementById('pygFilterSortDir');
         if (el) pygSortDescending = !el.checked;
@@ -2160,7 +2453,7 @@ function initPygView() {
         { dropdownId: 'pygFiltersDropdown', buttonId: 'pygFiltersBtn' }
     ]);
 
-    // Load More
+    // Load More (Browse & Following)
     on('pygLoadMoreBtn', 'click', () => {
         if (pygHasMore && !pygIsLoading) {
             pygCurrentPage++;
@@ -2168,10 +2461,24 @@ function initPygView() {
         }
     });
 
+    on('pygFollowingLoadMoreBtn', 'click', () => {
+        if (pygFollowingHasMore && !pygFollowingLoading) {
+            loadPygFollowingTimeline(false, true);
+        }
+    });
+
     // Grid card click (browse)
     const grid = document.getElementById('pygGrid');
     if (grid) {
         grid.addEventListener('click', (e) => {
+            // Tag chip click
+            const tagChip = e.target.closest('.browse-card-tag.browse-tag-clickable');
+            if (tagChip) {
+                e.stopPropagation();
+                applyPygTagChipClick(tagChip.dataset.tag, e.shiftKey, false);
+                return;
+            }
+
             // Creator link
             const creatorLink = e.target.closest('.browse-card-creator-link');
             if (creatorLink) {
@@ -2206,7 +2513,23 @@ function initPygView() {
         BrowseView.wireTitleScroll(document.getElementById('pygCharName'), pygOverlay, pygOverlay?.querySelector('.browse-char-modal'));
 
         on('pygCharClose', 'click', () => closePreviewModal());
+        on('pygCopyUrlBtn', 'click', () => {
+            if (pygSelectedChar?.id) {
+                copyTextToClipboard(getCharacterPageUrl(pygSelectedChar.id), 'Character URL copied!');
+            }
+        });
         on('pygImportBtn', 'click', () => { if (pygSelectedChar) importCharacter(pygSelectedChar); });
+
+        // Preview tag chips click → include / Shift+click → exclude
+        const pygCharTagsEl = document.getElementById('pygCharTags');
+        if (pygCharTagsEl) {
+            pygCharTagsEl.addEventListener('click', (e) => {
+                const tagEl = e.target.closest('.browse-tag.browse-tag-clickable');
+                if (!tagEl || tagEl.classList.contains('browse-tags-more')) return;
+                e.stopPropagation();
+                applyPygTagChipClick(tagEl.dataset.tag, e.shiftKey, true);
+            });
+        }
 
         // Creator name → in-app author filter
         const creatorLink = document.getElementById('pygCharCreator');
@@ -2276,6 +2599,10 @@ function initPygView() {
             loginWithCredentials(email, password);
         });
 
+        // Manual token save & logout
+        on('pygSaveTokenBtn', 'click', savePygManualToken);
+        on('pygLogoutBtn', 'click', clearPygAuth);
+
         // Enter key submits login form
         for (const id of ['pygLoginEmail', 'pygLoginPassword']) {
             const el = document.getElementById(id);
@@ -2316,21 +2643,16 @@ class PygmalionBrowseView extends BrowseView {
     get supportsFollowingManager() { return true; }
 
     async getFollowedCreators() {
+        await ensureFreshPygToken();
         if (!pygToken) return [];
-        // Use already-loaded user list if available
-        if (pygFollowedUsers.length > 0) {
-            return pygFollowedUsers.map(u => ({
-                id: u.id || u.userId,
-                name: u.displayName || u.username || 'Unknown',
-                username: u.username,
-                avatar: u.profilePicture || u.avatarUrl || '',
-            }));
+        if (pygFollowedUsers.length === 0) {
+            await fetchPygFollowedUserIds();
         }
-        // Fall back to fetching IDs only (no display names available from cache)
-        const ids = await fetchPygFollowedUserIds();
-        return [...ids].map(id => ({
-            id,
-            name: id,
+        return pygFollowedUsers.map(u => ({
+            id: u.id || u.userId,
+            name: u.displayName || u.username || u.id || 'Unknown',
+            username: u.username || '',
+            avatar: u.profilePicture || u.avatarUrl || '',
         }));
     }
 
@@ -2346,20 +2668,55 @@ class PygmalionBrowseView extends BrowseView {
         const trimmed = query.trim();
         if (!trimmed) return null;
 
-        // Pygmalion requires userId UUID to follow
-        const uuidMatch = trimmed.match(/^[0-9a-f-]{36}$/i);
-        if (!uuidMatch) {
-            showToast('Enter a Pygmalion user ID (UUID) to follow', 'info');
-            return null;
+        let targetUserId = null;
+        let targetName = null;
+
+        // Support Pygmalion character URL (resolve owner.id from character detail)
+        const charUuid = parseCharacterUrl(trimmed);
+        if (charUuid) {
+            try {
+                await ensureFreshPygToken();
+                const detail = await fetchCharacterDetail(charUuid, undefined, pygToken || undefined);
+                const char = detail?.character;
+                targetUserId = char?.owner?.id || char?.ownerId || null;
+                targetName = char?.owner?.displayName || char?.owner?.username || targetUserId;
+                if (!targetUserId) {
+                    showToast('Could not find creator ID for that character URL', 'warning');
+                    return null;
+                }
+            } catch (e) {
+                showToast(`Could not resolve character URL: ${e.message}`, 'error');
+                return null;
+            }
+        } else {
+            // Pygmalion requires userId UUID to follow
+            const uuidMatch = trimmed.match(/^[0-9a-f-]{36}$/i);
+            if (!uuidMatch) {
+                showToast('Enter a Pygmalion character URL or user ID (UUID) to follow', 'info');
+                return null;
+            }
+            targetUserId = trimmed;
+            targetName = trimmed;
         }
 
         try {
             await ensureFreshPygToken();
-            const result = await toggleFollowUser(pygToken, trimmed);
+            if (!pygFollowedUserIds) {
+                await fetchPygFollowedUserIds();
+            }
+            if (pygFollowedUserIds?.has(targetUserId)) {
+                showToast(`Already following ${targetName}`, 'info');
+                return null;
+            }
+            const result = await toggleFollowUser(pygToken, targetUserId);
             if (result.isFollowing) {
-                if (pygFollowedUserIds) pygFollowedUserIds.add(trimmed);
-                showToast('Followed user!', 'success');
-                return { id: trimmed, name: trimmed };
+                if (pygFollowedUserIds) pygFollowedUserIds.add(targetUserId);
+                pygFollowedUsers = [];
+                pygFollowingCharacters = [];
+                pygFollowingOwnerState.clear();
+                pygFollowingHasMore = false;
+                showToast(`Followed ${targetName}!`, 'success');
+                return { id: targetUserId, name: targetName };
             }
             return null;
         } catch (e) {
@@ -2507,6 +2864,9 @@ class PygmalionBrowseView extends BrowseView {
                     <div class="dropdown-section-title">Library:</div>
                     <label class="filter-checkbox"><input type="checkbox" id="pygFilterHideOwned"> <i class="fa-solid fa-check"></i> Hide Owned Characters</label>
                     <label class="filter-checkbox"><input type="checkbox" id="pygFilterHidePossible"> <i class="fa-solid fa-check" style="color: #f0a500;"></i> Hide Possible Matches</label>
+                    <hr style="margin: 8px 0; border-color: var(--glass-border);">
+                    <div class="dropdown-section-title">Content:</div>
+                    <label class="filter-checkbox"><input type="checkbox" id="pygFilterHasGallery"> <i class="fa-solid fa-images"></i> Has Gallery</label>
                 </div>
             </div>
 
@@ -2647,15 +3007,31 @@ class PygmalionBrowseView extends BrowseView {
                             <input type="password" id="pygLoginPassword" class="glass-input" placeholder="Your Pygmalion password" autocomplete="current-password">
                         </div>
 
-                        <div class="browse-login-actions" style="margin-top: 15px; display: flex; gap: 8px; justify-content: flex-start;">
+                        <div class="browse-login-actions" style="margin-top: 15px; display: flex; gap: 8px; justify-content: flex-start; flex-wrap: wrap;">
                             <button id="pygLoginBtn" class="glass-btn" disabled style="color: var(--cl-success-bright); border-color: rgba(var(--cl-success-bright-rgb), 0.4);">
                                 <i class="fa-solid fa-sign-in-alt"></i> Log In
+                            </button>
+                            <button id="pygLogoutBtn" class="glass-btn" style="display: none; color: var(--cl-error-bright); border-color: rgba(var(--cl-error-bright-rgb), 0.4);">
+                                <i class="fa-solid fa-right-from-bracket"></i> Log Out / Clear Token
                             </button>
                             <a href="https://pygmalion.chat" target="_blank" class="glass-btn" title="Go to Pygmalion Website">
                                 <i class="fa-solid fa-external-link"></i> Website
                             </a>
                         </div>
                     </div>
+
+                    <details class="pyg-manual-token-section">
+                        <summary>
+                            <i class="fa-solid fa-key"></i> Or paste a Bearer token manually
+                        </summary>
+                        <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--glass-border); font-size: 0.9rem; color: var(--text-secondary);">
+                            <p style="margin: 0 0 8px;">Email/password login needs the cl-helper plugin. Without it, paste your Pygmalion <code>Authorization</code> Bearer token (JWT) here:</p>
+                            <input type="password" id="pygManualTokenInput" class="glass-input" placeholder="Paste bearer token..." autocomplete="new-password">
+                            <button id="pygSaveTokenBtn" class="action-btn secondary" style="margin-top: 8px;">
+                                <i class="fa-solid fa-save"></i> Save Token
+                            </button>
+                        </div>
+                    </details>
                 </div>
             </div>
         </div>
@@ -2678,6 +3054,9 @@ class PygmalionBrowseView extends BrowseView {
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="pygCopyUrlBtn" class="action-btn secondary browse-copy-url-btn" title="Copy Pygmalion URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="pygOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on Pygmalion">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -2714,6 +3093,10 @@ class PygmalionBrowseView extends BrowseView {
                         <div class="browse-stat">
                             <i class="fa-solid fa-calendar"></i>
                             <span id="pygCharDate">Unknown</span>
+                        </div>
+                        <div class="browse-stat" id="pygCharTokensStat" style="display: none;">
+                            <i class="fa-solid fa-coins"></i>
+                            <span id="pygCharTokens">0</span> tokens
                         </div>
                         <div class="browse-stat" id="pygCharSourceStat" style="display: none;">
                             <i class="fa-solid fa-tag"></i>
@@ -2790,11 +3173,17 @@ class PygmalionBrowseView extends BrowseView {
         return ['pygGrid', 'pygFollowingGrid'];
     }
 
-    canLoadMore() { return pygHasMore && !pygIsLoading && pygViewMode === 'browse'; }
+    canLoadMore() {
+        if (pygViewMode === 'following') return pygFollowingHasMore && !pygFollowingLoading;
+        return pygHasMore && !pygIsLoading;
+    }
 
     loadMore() {
+        if (pygViewMode === 'following') {
+            return loadPygFollowingTimeline(false, true);
+        }
         pygCurrentPage++;
-        loadCharacters(true);
+        return loadCharacters(true);
     }
 
     init() {
@@ -2805,12 +3194,12 @@ class PygmalionBrowseView extends BrowseView {
         // Restore persisted NSFW preference (only if token exists)
         if (pygToken && getSetting('pygmalionNsfw') === true) {
             pygNsfwEnabled = true;
+            updateNsfwToggle();
         }
 
         initPygView();
         const grid = document.getElementById('pygGrid');
         if (grid) this.observeImages(grid);
-        loadCharacters(false);
     }
 
     getSearchInputId(mode) {
@@ -2863,6 +3252,8 @@ class PygmalionBrowseView extends BrowseView {
             pygCurrentSearch = '';
             pygCharacters = [];
             pygCurrentPage = 0;
+            pygRawFetchedCount = 0;
+            pygAuthorPageSize = 0;
             pygHasMore = true;
             pygIsLoading = false;
             pygFollowingLoading = false;
@@ -2874,10 +3265,13 @@ class PygmalionBrowseView extends BrowseView {
             pygExcludeTags.clear();
             pygFilterHideOwned = false;
             pygFilterHidePossible = false;
+            pygFilterHasGallery = false;
             pygSortDescending = true;
             pygViewMode = 'browse';
             pygFollowingCharacters = [];
             pygFollowedUsers = [];
+            pygFollowingOwnerState.clear();
+            pygFollowingHasMore = false;
         }
         const wasInitialized = this._initialized;
         super.activate(container, options);
@@ -2889,22 +3283,24 @@ class PygmalionBrowseView extends BrowseView {
             delegatesInitialized = true;
             this.buildLocalLibraryLookup();
             this.reconnectImageObserver();
-
-            if (pygViewMode === 'browse') {
-                if (pygCharacters.length === 0) {
-                    loadCharacters(false);
-                }
-            } else if (pygViewMode === 'following') {
-                if (pygFollowingCharacters.length === 0) {
-                    loadPygFollowingTimeline();
-                } else {
-                    renderPygFollowing();
-                }
-            }
         }
 
-        if (options.domRecreated && pygViewMode === 'following') {
-            loadPygFollowingTimeline();
+        if (pygViewMode === 'following') {
+            if (pygFollowingCharacters.length === 0) {
+                loadPygFollowingTimeline();
+            } else {
+                renderPygFollowing();
+            }
+        } else {
+            if (pygCharacters.length === 0) {
+                loadCharacters(false);
+            } else {
+                const grid = document.getElementById('pygGrid');
+                if (grid && grid.children.length === 0) {
+                    pygGridRenderedCount = 0;
+                    renderGrid(pygCharacters, false);
+                }
+            }
         }
     }
 
@@ -2922,6 +3318,7 @@ class PygmalionBrowseView extends BrowseView {
     deactivate() {
         pygDetailFetchToken++;
         delegatesInitialized = false;
+        if (pygTagReloadTimer) { clearTimeout(pygTagReloadTimer); pygTagReloadTimer = null; }
         // Reset following-tab in-flight flag so a stuck flag from a hung fetch
         // can't block the next view re-entry from kicking off a fresh load.
         pygFollowingLoading = false;

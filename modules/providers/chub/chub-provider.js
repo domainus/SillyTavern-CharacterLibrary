@@ -184,7 +184,11 @@ class ChubProvider extends ProviderBase {
     get supportsInAppPreview() { return true; }
 
     async buildPreviewObject(char, linkInfo) {
-        const metadata = this.getCachedLinkNode();
+        let metadata = this.getCachedLinkNode();
+        const fromCache = !!metadata;
+        if (!metadata && linkInfo?.fullPath) {
+            metadata = await this.fetchMetadata(linkInfo.fullPath);
+        }
         if (!metadata) return null;
 
         const previewChar = {
@@ -210,7 +214,7 @@ class ChubProvider extends ProviderBase {
             alternate_greetings: metadata.definition?.alternate_greetings || []
         };
 
-        this.clearCachedLinkNode();
+        if (fromCache) this.clearCachedLinkNode();
         return previewChar;
     }
 
@@ -488,7 +492,7 @@ class ChubProvider extends ProviderBase {
     getRemotePageInfo() {
         if (!_metadata) return null;
         return {
-            date: _metadata.last_activity_at || _metadata.updated_at || null,
+            date: _metadata.lastActivityAt || _metadata.last_activity_at || _metadata.updated_at || null,
             description: 'Current state from the ChubAI metadata API. May differ from Git-exported versions if the creator edited via the website without committing a new export.'
         };
     }
@@ -619,7 +623,7 @@ class ChubProvider extends ProviderBase {
                     username: creatorLower
                 });
                 try {
-                    const authorResp = await fetch(`${CHUB_API_BASE}/search?${authorParams}`, { method: 'GET', headers });
+                    const authorResp = await fetchWithProxy(`${CHUB_API_BASE}/search?${authorParams}`, { method: 'GET', headers });
                     if (authorResp.ok) {
                         const authorData = await authorResp.json();
                         const authorNodes = this._extractNodes(authorData);
@@ -650,14 +654,18 @@ class ChubProvider extends ProviderBase {
                 search: searchTerm, first: '10', sort: 'download_count',
                 nsfw: 'true', nsfl: 'true', include_forks: 'true', min_tokens: '50'
             });
-            const resp = await fetch(`${CHUB_API_BASE}/search?${params}`, { method: 'GET', headers });
-            if (resp.ok) {
-                const data = await resp.json();
-                for (const node of this._extractNodes(data)) {
-                    if (!allResults.some(r => r.fullPath === node.fullPath)) {
-                        allResults.push(this._normalizeSearchResult(node, CHUB_AVATAR_BASE));
+            try {
+                const resp = await fetchWithProxy(`${CHUB_API_BASE}/search?${params}`, { method: 'GET', headers });
+                if (resp.ok) {
+                    const data = await resp.json();
+                    for (const node of this._extractNodes(data)) {
+                        if (!allResults.some(r => r.fullPath === node.fullPath)) {
+                            allResults.push(this._normalizeSearchResult(node, CHUB_AVATAR_BASE));
+                        }
                     }
                 }
+            } catch (e) {
+                api?.debugLog?.('[ChubProvider] Combined bulk search failed:', e.message);
             }
 
             // Pass 3: name-only fallback
@@ -666,10 +674,14 @@ class ChubProvider extends ProviderBase {
                     search: name, first: '15', sort: 'download_count',
                     nsfw: 'true', nsfl: 'true', include_forks: 'true', min_tokens: '50'
                 });
-                const nameResp = await fetch(`${CHUB_API_BASE}/search?${nameParams}`, { method: 'GET', headers });
-                if (nameResp.ok) {
-                    const nameData = await nameResp.json();
-                    allResults = this._extractNodes(nameData).map(n => this._normalizeSearchResult(n, CHUB_AVATAR_BASE));
+                try {
+                    const nameResp = await fetchWithProxy(`${CHUB_API_BASE}/search?${nameParams}`, { method: 'GET', headers });
+                    if (nameResp.ok) {
+                        const nameData = await nameResp.json();
+                        allResults = this._extractNodes(nameData).map(n => this._normalizeSearchResult(n, CHUB_AVATAR_BASE));
+                    }
+                } catch (e) {
+                    api?.debugLog?.('[ChubProvider] Name-only bulk search failed:', e.message);
                 }
             }
 

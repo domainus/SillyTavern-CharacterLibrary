@@ -4453,7 +4453,7 @@ window.registerOverlay = window.registerOverlay || function(cfg) {
         const containerSelectors = [
             '#tagEditorSheet',           // Tag Editor Sheet
             '#greetingsExpandModal',     // Greetings Expand Modal
-            '#expandedFieldEditor',      // Expanded Field Editor
+            '#expandFieldModal',         // Expanded Field Editor
             '#editMessageModal',         // Edit Message Modal
             '.browse-tags-dropdown'      // Browse tags dropdown
         ];

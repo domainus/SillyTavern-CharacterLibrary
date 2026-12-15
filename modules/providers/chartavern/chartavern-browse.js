@@ -2,12 +2,14 @@
 
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
-import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError, copyTextToClipboard, fetchWithProxy } from '../provider-utils.js';
 import {
+    CT_SITE_BASE,
     searchCards,
     fetchCharacterDetail,
     fetchTopTags,
     getAvatarUrl,
+    getCardPngUrl,
     getCharacterPageUrl,
     stripHtml,
     parseTags,
@@ -71,6 +73,9 @@ let ctFilterHideOwned = false;
 let ctFilterHidePossible = false;
 let ctFilterHasLorebook = false;
 let ctFilterIsOC = false;
+let ctFilterAltGreetings = false;
+let ctAuthorFilter = null;
+let ctExactAuthorOnly = true;
 
 // Tag filter state
 /** @type {Set<string>} Active include tags */
@@ -81,6 +86,9 @@ let ctExcludeTags = new Set();
 // Cached top tags from API
 let ctTopTags = [];
 let ctTopTagsFetched = false;
+let ctTopTagsLoading = false;
+let ctTopTagsError = null;
+let ctPreviewLorebookLoading = false;
 
 let view; // module-scoped BrowseView instance reference (set once in constructor)
 
@@ -192,6 +200,9 @@ function createCtCard(hit) {
     if (hit.hasLorebook) {
         badges.push('<span class="browse-feature-badge" title="Has Lorebook"><i class="fa-solid fa-book"></i></span>');
     }
+    if (Array.isArray(hit.alternativeFirstMessage) && hit.alternativeFirstMessage.filter(Boolean).length > 0) {
+        badges.push('<span class="browse-feature-badge" title="Alt Greetings"><i class="fa-solid fa-comment-dots"></i></span>');
+    }
     if (hit.isOC) {
         badges.push('<span class="browse-feature-badge" title="Original Character"><i class="fa-solid fa-star"></i></span>');
     }
@@ -214,7 +225,7 @@ function createCtCard(hit) {
                 <div class="browse-card-name">${escapeHtml(name)}</div>
                 ${author ? `<span class="browse-card-creator-link" data-author="${escapeHtml(author)}" title="Click to see all characters by ${escapeHtml(author)}">${escapeHtml(author)}</span>` : ''}
                 <div class="browse-card-tags">
-                    ${tags.map(t => `<span class="browse-card-tag" title="${escapeHtml(t)}">${escapeHtml(t)}</span>`).join('')}
+                    ${tags.map(t => `<span class="browse-card-tag" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('')}
                 </div>
             </div>
             <div class="browse-card-footer">
@@ -310,36 +321,52 @@ async function loadCharacters(append = false) {
         // Provider was deactivated during the fetch
         if (!delegatesInitialized) return;
 
-        let hits = data?.hits || [];
+        const applyClientFilters = (arr) => {
+            let out = arr;
+            // Client-side: filter NSFW when toggle is off (exclude_tags alone doesn't catch all isNSFW cards)
+            if (!ctNsfwEnabled) {
+                out = out.filter(h => !h.isNSFW);
+            }
+            // Client-side: exact author match when browsing a creator with toggle enabled
+            if (ctAuthorFilter && ctExactAuthorOnly) {
+                const target = ctAuthorFilter.toLowerCase().trim();
+                out = out.filter(h => {
+                    const hitAuthor = (h.author || h.author_username || h.path?.split('/')[0] || '').toLowerCase().trim();
+                    return hitAuthor === target;
+                });
+            }
+            // Client-side: Alt Greetings filter
+            if (ctFilterAltGreetings) {
+                out = out.filter(h => Array.isArray(h.alternativeFirstMessage) && h.alternativeFirstMessage.filter(Boolean).length > 0);
+            }
+            // Client-side: hide owned / possible match characters
+            if (ctFilterHideOwned) {
+                out = out.filter(h => !isCharInLocalLibrary(h));
+            }
+            if (ctFilterHidePossible) {
+                out = out.filter(h => !isCharPossibleMatchObj(h));
+            }
+            return out;
+        };
+
+        let hits = applyClientFilters(data?.hits || []);
         ctTotalPages = data?.totalPages || 1;
 
-        // Client-side: filter NSFW when toggle is off (exclude_tags alone doesn't catch all isNSFW cards)
-        if (!ctNsfwEnabled) {
-            hits = hits.filter(h => !h.isNSFW);
-        }
-
-        // Client-side: hide owned / possible match characters
-        if (ctFilterHideOwned) {
-            hits = hits.filter(h => !isCharInLocalLibrary(h));
-        }
-        if (ctFilterHidePossible) {
-            hits = hits.filter(h => !isCharPossibleMatchObj(h));
-        }
-
-        // Auto-fetch when client-side filters remove too many results
-        const hasClientFilters = ctFilterHideOwned || ctFilterHidePossible || !ctNsfwEnabled;
-        if (hasClientFilters && ctCurrentPage < ctTotalPages) {
+        // Auto-fetch compensation: only top up for !ctNsfwEnabled when visible results fall below
+        // 60% of the page size (avoids 2-4x redundant fetches when only a few NSFW hits were dropped),
+        // or up to a full page when the user explicitly enabled Hide Owned / Hide Possible / Alt Greetings / Exact Author.
+        const PAGE_SIZE = 60;
+        const hasExplicitClientFilters = ctFilterHideOwned || ctFilterHidePossible || ctFilterAltGreetings || (ctAuthorFilter && ctExactAuthorOnly);
+        const targetCount = hasExplicitClientFilters ? PAGE_SIZE : Math.ceil(PAGE_SIZE * 0.6);
+        if ((hasExplicitClientFilters || !ctNsfwEnabled) && hits.length < targetCount && ctCurrentPage < ctTotalPages) {
             let autoFetches = 0;
-            while (hits.length < 60 && ctCurrentPage < ctTotalPages && autoFetches < 3 && delegatesInitialized) {
+            while (hits.length < targetCount && ctCurrentPage < ctTotalPages && autoFetches < 3 && delegatesInitialized) {
                 autoFetches++;
                 ctCurrentPage++;
                 opts.page = ctCurrentPage;
                 const moreData = await searchCards(opts, apiRequest);
                 if (thisToken !== ctLoadToken || !delegatesInitialized) return;
-                let moreHits = moreData?.hits || [];
-                if (!ctNsfwEnabled) moreHits = moreHits.filter(h => !h.isNSFW);
-                if (ctFilterHideOwned) moreHits = moreHits.filter(h => !isCharInLocalLibrary(h));
-                if (ctFilterHidePossible) moreHits = moreHits.filter(h => !isCharPossibleMatchObj(h));
+                const moreHits = applyClientFilters(moreData?.hits || []);
                 hits = hits.concat(moreHits);
             }
             if (autoFetches > 0) {
@@ -448,6 +475,15 @@ function openPreviewModal(hit) {
                 filterByAuthor(author);
             };
         }
+        const creatorExternal = document.getElementById('ctCreatorExternal');
+        if (creatorExternal) {
+            if (author && author !== 'Unknown') {
+                creatorExternal.href = `${CT_SITE_BASE}/author/${encodeURIComponent(author)}`;
+                creatorExternal.style.display = '';
+            } else {
+                creatorExternal.style.display = 'none';
+            }
+        }
         const openBtn = document.getElementById('ctOpenInBrowserBtn');
         if (openBtn) openBtn.href = ctUrl;
 
@@ -486,16 +522,28 @@ function openPreviewModal(hit) {
             }
         }
 
-        // Lorebook stat
+        // Lorebook stat & inspector reset
+        ctPreviewLorebookLoading = false;
         const lorebookStat = document.getElementById('ctCharLorebookStat');
+        const lorebookLabel = document.getElementById('ctCharLorebookLabel');
+        const lorebookSection = document.getElementById('ctCharLorebookSection');
+        const lorebookList = document.getElementById('ctCharLorebookList');
+        const lorebookCount = document.getElementById('ctCharLorebookCount');
+        if (lorebookLabel) lorebookLabel.textContent = 'Lorebook';
+        if (lorebookSection) lorebookSection.style.display = 'none';
+        if (lorebookList) lorebookList.innerHTML = '';
+        if (lorebookCount) lorebookCount.textContent = '';
         if (lorebookStat) {
             lorebookStat.style.display = hit.hasLorebook ? 'flex' : 'none';
         }
 
+        // Content warnings pills
+        renderCtContentWarnings(hit.contentWarnings || hit.content_warnings);
+
         // Tags
         const tagsEl = document.getElementById('ctCharTags');
         if (tagsEl) {
-            tagsEl.innerHTML = tags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+            tagsEl.innerHTML = tags.map(t => `<span class="browse-tag" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('');
             requestAnimationFrame(() => applyTagsClamp(tagsEl));
         }
 
@@ -504,11 +552,14 @@ function openPreviewModal(hit) {
         const creatorNotesEl = document.getElementById('ctCharCreatorNotes');
         const descSection = document.getElementById('ctCharDescriptionSection');
         const descEl = document.getElementById('ctCharDescription');
+        const personalitySection = document.getElementById('ctCharPersonalitySection');
+        const personalityEl = document.getElementById('ctCharPersonality');
         const scenarioSection = document.getElementById('ctCharScenarioSection');
         const scenarioEl = document.getElementById('ctCharScenario');
         const firstMsgSection = document.getElementById('ctCharFirstMsgSection');
         const firstMsgEl = document.getElementById('ctCharFirstMsg');
         charDef = hit.characterDefinition || '';
+        const personality = hit.characterPersonality || '';
         const scenario = hit.characterScenario || '';
         const firstMsg = hit.characterFirstMessage || '';
         if (creatorNotesSection && creatorNotesEl) {
@@ -522,6 +573,15 @@ function openPreviewModal(hit) {
             }
         }
         if (descSection && descEl) { descSection.style.display = 'block'; descEl.innerHTML = skeletonLines(3); }
+        if (personalitySection && personalityEl) {
+            if (personality) {
+                personalitySection.style.display = 'block';
+                personalityEl.innerHTML = skeletonLines(2);
+            } else {
+                personalitySection.style.display = 'none';
+                personalityEl.innerHTML = '';
+            }
+        }
         if (scenarioSection && scenarioEl) { scenarioSection.style.display = 'block'; scenarioEl.innerHTML = skeletonLines(2); }
         if (firstMsgSection && firstMsgEl) { firstMsgSection.style.display = 'block'; firstMsgEl.innerHTML = skeletonLines(4); }
         requestAnimationFrame(() => {
@@ -533,6 +593,9 @@ function openPreviewModal(hit) {
                     deferCall(descEl, () => renderCardHtmlSecure(charDef, name, descEl));
                 }
                 // No charDef: keep skeleton, fetchAndPopulateDetails fills it.
+            }
+            if (personalitySection && personalityEl && personality) {
+                deferRender(personalityEl, () => safePurify(formatRichText(personality, name, true), BROWSE_PURIFY_CONFIG));
             }
             if (scenarioSection) {
                 if (scenario) {
@@ -677,6 +740,9 @@ async function fetchAndPopulateDetails(hit, token) {
         const descSection = document.getElementById('ctCharDescriptionSection');
         const descEl = document.getElementById('ctCharDescription');
         const charDef = card.definition_character_description || '';
+        const personalitySection = document.getElementById('ctCharPersonalitySection');
+        const personalityEl = document.getElementById('ctCharPersonality');
+        const personality = card.definition_personality || '';
         const scenarioSection = document.getElementById('ctCharScenarioSection');
         const scenarioEl = document.getElementById('ctCharScenario');
         const scenario = card.definition_scenario || '';
@@ -686,6 +752,9 @@ async function fetchAndPopulateDetails(hit, token) {
         const examplesSection = document.getElementById('ctCharExamplesSection');
         const examplesEl = document.getElementById('ctCharExamples');
         const examples = card.definition_example_messages || '';
+        if (card.contentWarnings || card.content_warnings) {
+            renderCtContentWarnings(card.contentWarnings || card.content_warnings);
+        }
         requestAnimationFrame(() => {
             if (detailNotes && detailNotes.trim() && creatorNotesEl) {
                 if (creatorNotesSection) creatorNotesSection.style.display = 'block';
@@ -697,6 +766,14 @@ async function fetchAndPopulateDetails(hit, token) {
                     if (descEl) deferCall(descEl, () => renderCardHtmlSecure(charDef, name, descEl));
                 } else {
                     descSection.style.display = 'none';
+                }
+            }
+            if (personalitySection) {
+                if (personality) {
+                    personalitySection.style.display = 'block';
+                    if (personalityEl) deferRender(personalityEl, () => safePurify(formatRichText(personality, name, true), BROWSE_PURIFY_CONFIG));
+                } else {
+                    personalitySection.style.display = 'none';
                 }
             }
             if (scenarioSection) {
@@ -739,23 +816,149 @@ async function fetchAndPopulateDetails(hit, token) {
     }
 }
 
+function renderCtContentWarnings(rawWarnings) {
+    const warningsEl = document.getElementById('ctCharWarnings');
+    if (!warningsEl) return;
+    let items = [];
+    if (Array.isArray(rawWarnings)) {
+        items = rawWarnings.map(w => String(w || '').trim()).filter(Boolean);
+    } else if (typeof rawWarnings === 'string' && rawWarnings.trim()) {
+        items = rawWarnings.split(/[,;]/).map(w => w.trim()).filter(Boolean);
+    }
+    if (items.length === 0) {
+        warningsEl.style.display = 'none';
+        warningsEl.innerHTML = '';
+        return;
+    }
+    warningsEl.style.display = 'flex';
+    warningsEl.innerHTML = items.map(w =>
+        `<span class="ct-warning-pill" title="Content Warning"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(w)}</span>`
+    ).join('');
+}
+
+function normalizeCtLorebookEntries(book) {
+    if (!book || !book.entries) return [];
+    const raw = Array.isArray(book.entries) ? book.entries : Object.values(book.entries);
+    return raw.filter(e => e && typeof e === 'object');
+}
+
+function renderCtLorebookEntries(book) {
+    const listEl = document.getElementById('ctCharLorebookList');
+    const countEl = document.getElementById('ctCharLorebookCount');
+    const labelEl = document.getElementById('ctCharLorebookLabel');
+    if (!listEl) return;
+
+    const entries = normalizeCtLorebookEntries(book);
+    if (countEl) countEl.textContent = entries.length ? `(${entries.length})` : '';
+    if (labelEl && entries.length) labelEl.textContent = `Lorebook (${entries.length})`;
+
+    if (entries.length === 0) {
+        listEl.innerHTML = '<div style="color: var(--text-secondary); font-size: var(--font-sm); padding: 6px 0;">No embedded lorebook entries found in card PNG.</div>';
+        return;
+    }
+
+    listEl.innerHTML = entries.map((entry, idx) => {
+        const title = entry.comment || entry.name || (Array.isArray(entry.keys) && entry.keys[0]) || (Array.isArray(entry.key) && entry.key[0]) || `Entry #${idx + 1}`;
+        const keys = Array.isArray(entry.keys) ? entry.keys : (Array.isArray(entry.key) ? entry.key : []);
+        const enabled = entry.enabled !== false && entry.disable !== true;
+        const isConstant = !!entry.constant;
+        const keysHtml = keys.slice(0, 8).map(k => `<span class="ct-lorebook-key">${escapeHtml(String(k))}</span>`).join('')
+            + (keys.length > 8 ? `<span class="ct-lorebook-key">+${keys.length - 8}</span>` : '');
+        const badges = [
+            isConstant ? '<span class="ct-lorebook-badge constant">Constant</span>' : '',
+            !enabled ? '<span class="ct-lorebook-badge disabled">Disabled</span>' : '',
+        ].filter(Boolean).join('');
+        return `
+            <details class="ct-lorebook-entry">
+                <summary>
+                    <span class="ct-lorebook-entry-title">${escapeHtml(String(title))}</span>
+                    ${badges}
+                    ${keysHtml ? `<span class="ct-lorebook-entry-keys">${keysHtml}</span>` : ''}
+                </summary>
+                <div class="ct-lorebook-entry-body">${escapeHtml(entry.content || '')}</div>
+            </details>
+        `;
+    }).join('');
+}
+
+async function toggleCtLorebookInspector() {
+    const section = document.getElementById('ctCharLorebookSection');
+    const listEl = document.getElementById('ctCharLorebookList');
+    if (!section || !listEl || !ctSelectedChar?.path) return;
+
+    const isVisible = section.style.display !== 'none';
+    if (isVisible) {
+        section.style.display = 'none';
+        return;
+    }
+
+    section.style.display = 'block';
+    section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    if (ctSelectedChar._lorebookBook) {
+        renderCtLorebookEntries(ctSelectedChar._lorebookBook);
+        return;
+    }
+
+    if (ctPreviewLorebookLoading) return;
+    ctPreviewLorebookLoading = true;
+    const targetPath = ctSelectedChar.path;
+    listEl.innerHTML = '<div style="color: var(--text-secondary); padding: 8px 0;"><i class="fa-solid fa-spinner fa-spin"></i> Downloading card PNG to inspect lorebook...</div>';
+
+    try {
+        const resp = await fetchWithProxy(getCardPngUrl(targetPath), {
+            headers: { Accept: 'image/png,*/*;q=0.8' }
+        });
+        const buf = await resp.arrayBuffer();
+        if (ctSelectedChar?.path !== targetPath) return;
+
+        const header = buf.byteLength >= 8 ? new Uint8Array(buf, 0, 8) : null;
+        const isPng = header && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4E && header[3] === 0x47;
+        if (!isPng) {
+            listEl.innerHTML = '<div style="color: var(--text-secondary); font-size: var(--font-sm); padding: 6px 0;">CDN did not return a PNG file — cannot inspect embedded lorebook.</div>';
+            return;
+        }
+
+        const pngCard = CoreAPI.extractCharacterDataFromPng?.(buf);
+        const book = pngCard?.data?.character_book || { entries: [] };
+        ctSelectedChar._lorebookBook = book;
+        renderCtLorebookEntries(book);
+    } catch (e) {
+        if (ctSelectedChar?.path !== targetPath) return;
+        listEl.innerHTML = `<div style="color: var(--text-secondary); font-size: var(--font-sm); padding: 6px 0;">Failed to load lorebook: ${escapeHtml(e.message || String(e))}</div>`;
+    } finally {
+        ctPreviewLorebookLoading = false;
+    }
+}
+
 function cleanupCtCharModal() {
     BrowseView.closeAvatarViewer();
     CoreAPI.setBrowseAltGreetings(null);
+    const notesEl = document.getElementById('ctCharCreatorNotes');
+    if (notesEl) cleanupCreatorNotesContainer(notesEl);
+    const descEl = document.getElementById('ctCharDescription');
+    if (descEl) cleanupCreatorNotesContainer(descEl);
+
     const sectionIds = [
         'ctCharDescription',
+        'ctCharPersonality',
         'ctCharScenario',
         'ctCharFirstMsg',
         'ctCharExamples',
+        'ctCharLorebookList',
         'ctCharAltGreetings',
         'ctCharTags',
+        'ctCharWarnings',
     ];
     for (const id of sectionIds) {
         const el = document.getElementById(id);
         if (el) el.innerHTML = '';
     }
-    const notesEl = document.getElementById('ctCharCreatorNotes');
-    if (notesEl) cleanupCreatorNotesContainer(notesEl);
+    const lorebookSection = document.getElementById('ctCharLorebookSection');
+    if (lorebookSection) lorebookSection.style.display = 'none';
+    const warningsEl = document.getElementById('ctCharWarnings');
+    if (warningsEl) warningsEl.style.display = 'none';
+    ctPreviewLorebookLoading = false;
 }
 
 function closePreviewModal() {
@@ -785,7 +988,7 @@ async function importCharacter(charData) {
         const provider = CoreAPI.getProvider('chartavern');
         if (!provider?.importCharacter) throw new Error('CharacterTavern provider not available');
 
-        const charName = charData.name || charData.path.split('/').pop() || '';
+        const charName = getCtCharName(charData) || charData.path.split('/').pop() || '';
         const charCreator = charData.author || charData.path?.split('/')[0] || '';
 
         // === PRE-IMPORT DUPLICATE CHECK ===
@@ -793,10 +996,10 @@ async function importCharacter(charData) {
             name: charName,
             creator: charCreator,
             fullPath: charData.path,
-            description: charData.characterDescription || '',
-            first_mes: charData.characterFirstMessage || '',
-            personality: charData.characterPersonality || '',
-            scenario: charData.characterScenario || ''
+            description: charData.characterDefinition || charData._fullDetail?.definition_character_description || charData.definition_personality || '',
+            first_mes: charData.characterFirstMessage || charData._fullDetail?.definition_first_message || '',
+            personality: charData.characterPersonality || charData._fullDetail?.definition_personality || charData.definition_personality || '',
+            scenario: charData.characterScenario || charData._fullDetail?.definition_scenario || ''
         });
 
         if (duplicateMatches && duplicateMatches.length > 0) {
@@ -901,14 +1104,66 @@ function markCardAsImported(path) {
 // TAGS RENDERING
 // ========================================
 
-async function loadTopTags() {
-    if (ctTopTagsFetched) return;
+const ctTagReloadDebounced = debounce(() => {
+    ctCurrentPage = 1;
+    loadCharacters(false);
+}, 500);
+
+function addCustomCtTagFilter(tagText, exclude = false) {
+    const normalized = (tagText || '').trim();
+    if (!normalized || normalized.length < 2) return;
+
+    if (exclude) {
+        ctIncludeTags.delete(normalized);
+        ctExcludeTags.add(normalized);
+    } else {
+        ctExcludeTags.delete(normalized);
+        ctIncludeTags.add(normalized);
+    }
+
+    const searchInput = document.getElementById('ctTagsSearchInput');
+    if (searchInput) searchInput.value = '';
+    renderTagsList('');
+    updateCtTagsButton();
+    ctTagReloadDebounced();
+}
+
+function applyCtQuickTagFilter(tagText, exclude = false) {
+    const normalized = (tagText || '').trim();
+    if (!normalized) return;
+
+    if (exclude) {
+        ctIncludeTags.delete(normalized);
+        ctExcludeTags.add(normalized);
+    } else {
+        ctExcludeTags.delete(normalized);
+        ctIncludeTags.add(normalized);
+    }
+    updateCtTagsButton();
+    const dropdown = document.getElementById('ctTagsDropdown');
+    if (dropdown && !dropdown.classList.contains('hidden')) {
+        const searchInput = document.getElementById('ctTagsSearchInput');
+        renderTagsList(searchInput?.value || '');
+    }
+    showToast(exclude ? `Excluding tag: ${normalized}` : `Filtering by tag: ${normalized}`, 'info', 2000);
+    ctCurrentPage = 1;
+    loadCharacters(false);
+}
+
+async function loadTopTags(force = false) {
+    if (ctTopTagsLoading) return;
+    if (ctTopTagsFetched && !force) return;
+    ctTopTagsLoading = true;
+    ctTopTagsError = null;
     try {
-        ctTopTags = await fetchTopTags(apiRequest);
+        const res = await fetchTopTags(apiRequest);
+        ctTopTags = Array.isArray(res) ? res : [];
         ctTopTagsFetched = true;
     } catch (e) {
         console.warn('[CTBrowse] Failed to fetch top tags:', e.message);
-        ctTopTags = [];
+        ctTopTagsError = e.message || 'Failed to load tags';
+    } finally {
+        ctTopTagsLoading = false;
     }
 }
 
@@ -916,21 +1171,67 @@ function renderTagsList(filter = '') {
     const container = document.getElementById('ctTagsList');
     if (!container) return;
 
-    if (!ctTopTagsFetched) {
+    if (ctTopTagsLoading) {
         container.innerHTML = '<div class="browse-tags-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading tags...</div>';
         return;
     }
 
-    const filtered = filter
-        ? ctTopTags.filter(t => t.tag.toLowerCase().includes(filter.toLowerCase()))
-        : ctTopTags;
+    if (ctTopTagsError && ctTopTags.length === 0) {
+        container.innerHTML = `
+            <div class="ct-tags-error">
+                <span><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(ctTopTagsError)}</span>
+                <button type="button" id="ctTagsRetryBtn" class="glass-btn"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+            </div>
+        `;
+        container.querySelector('#ctTagsRetryBtn')?.addEventListener('click', async () => {
+            renderTagsList(filter);
+            await loadTopTags(true);
+            renderTagsList(document.getElementById('ctTagsSearchInput')?.value || '');
+        });
+        return;
+    }
 
-    if (filtered.length === 0) {
+    if (!ctTopTagsFetched && ctTopTags.length === 0) {
+        container.innerHTML = '<div class="browse-tags-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading tags...</div>';
+        return;
+    }
+
+    // Merge custom active tags not present in ctTopTags so they remain visible and toggleable
+    const knownLower = new Set(ctTopTags.map(t => t.tag.toLowerCase()));
+    const combined = [...ctTopTags];
+    for (const activeTag of [...ctIncludeTags, ...ctExcludeTags]) {
+        if (!knownLower.has(activeTag.toLowerCase())) {
+            combined.unshift({ tag: activeTag, count: null });
+            knownLower.add(activeTag.toLowerCase());
+        }
+    }
+
+    const filterTrim = filter.trim();
+    const filterLower = filterTrim.toLowerCase();
+    const filtered = filterTrim
+        ? combined.filter(t => t.tag.toLowerCase().includes(filterLower))
+        : combined;
+
+    const hasExactMatch = filterTrim && filtered.some(t => t.tag.toLowerCase() === filterLower);
+    const showCustomAdd = filterTrim.length >= 2 && !hasExactMatch;
+
+    if (filtered.length === 0 && !showCustomAdd) {
         container.innerHTML = '<div class="browse-tags-empty">No matching tags</div>';
         return;
     }
 
-    container.innerHTML = filtered.map(({ tag, count }) => {
+    // Sort active include/exclude tags to top, preserving popularity order for neutral tags
+    const rank = (tag) => ctIncludeTags.has(tag) ? 0 : ctExcludeTags.has(tag) ? 1 : 2;
+    const sorted = [...filtered].sort((a, b) => rank(a.tag) - rank(b.tag));
+
+    const customAddHtml = showCustomAdd ? `
+        <div class="browse-tag-filter-item browse-tag-custom-add" data-custom-tag="${escapeHtml(filterTrim)}">
+            <button class="browse-tag-state-btn state-include"><i class="fa-solid fa-plus"></i></button>
+            <span class="tag-label">Add <strong>${escapeHtml(filterTrim)}</strong> as filter</span>
+        </div>
+    ` : '';
+
+    container.innerHTML = customAddHtml + sorted.map(({ tag, count }) => {
         const isIncluded = ctIncludeTags.has(tag);
         const isExcluded = ctExcludeTags.has(tag);
         let stateClass, stateIcon, stateTitle;
@@ -953,13 +1254,17 @@ function renderTagsList(filter = '') {
             <div class="browse-tag-filter-item" data-tag-name="${escapeHtml(tag)}">
                 <button class="browse-tag-state-btn ${stateClass}" title="${stateTitle}">${stateIcon}</button>
                 <span class="tag-label">${escapeHtml(tag)}</span>
-                <span class="tag-count">${formatNumber(count)}</span>
+                ${count != null ? `<span class="tag-count">${formatNumber(count)}</span>` : ''}
             </div>
         `;
     }).join('');
 
-    // Bind click handlers on tag items
-    container.querySelectorAll('.browse-tag-filter-item').forEach(item => {
+    container.querySelector('.browse-tag-custom-add')?.addEventListener('click', () => {
+        addCustomCtTagFilter(filterTrim);
+    });
+
+    // Bind click handlers on tag items (500ms debounced reload)
+    container.querySelectorAll('.browse-tag-filter-item[data-tag-name]').forEach(item => {
         const tagName = item.dataset.tagName;
         const stateBtn = item.querySelector('.browse-tag-state-btn');
 
@@ -975,8 +1280,7 @@ function renderTagsList(filter = '') {
             }
             cycleTagState(stateBtn, tagName);
             updateCtTagsButton();
-            ctCurrentPage = 1;
-            loadCharacters(false);
+            ctTagReloadDebounced();
         });
     });
 }
@@ -1004,11 +1308,11 @@ function updateCtTagsButton() {
     if (!btn) return;
 
     const count = ctIncludeTags.size + ctExcludeTags.size;
+    const hasTokens = ctMinTokens > 0 || ctMaxTokens > 0;
+    btn.classList.toggle('has-filters', count > 0 || hasTokens);
     if (count > 0) {
-        btn.classList.add('has-filters');
         if (label) label.innerHTML = `Tags <span class="tag-count">(${count})</span>`;
     } else {
-        btn.classList.remove('has-filters');
         if (label) label.textContent = 'Tags';
     }
 }
@@ -1017,7 +1321,7 @@ function updateCtFiltersButton() {
     const btn = document.getElementById('ctFiltersBtn');
     if (!btn) return;
 
-    const count = [ctFilterHideOwned, ctFilterHidePossible, ctFilterHasLorebook, ctFilterIsOC].filter(Boolean).length;
+    const count = [ctFilterHideOwned, ctFilterHidePossible, ctFilterHasLorebook, ctFilterIsOC, ctFilterAltGreetings].filter(Boolean).length;
     btn.classList.toggle('has-filters', count > 0);
     const span = btn.querySelector('span');
     if (span) span.textContent = count > 0 ? `Features (${count})` : 'Features';
@@ -1041,6 +1345,12 @@ function initCtView() {
     const grid = document.getElementById('ctGrid');
     if (grid) {
         grid.addEventListener('click', (e) => {
+            const tagEl = e.target.closest('.browse-card-tag[data-tag]');
+            if (tagEl) {
+                e.stopPropagation();
+                applyCtQuickTagFilter(tagEl.dataset.tag, e.shiftKey);
+                return;
+            }
             const authorLink = e.target.closest('.browse-card-creator-link');
             if (authorLink) {
                 e.stopPropagation();
@@ -1076,6 +1386,7 @@ function initCtView() {
         if (input) input.value = '';
         if (clearBtn) clearBtn.classList.add('hidden');
         ctCurrentSearch = '';
+        ctAuthorFilter = null;
         ctCurrentPage = 1;
         // Also clear author banner if visible
         const authorBanner = document.getElementById('ctAuthorBanner');
@@ -1083,6 +1394,12 @@ function initCtView() {
         loadCharacters(false);
     });
     on('ctClearAuthorBtn', 'click', () => clearCtAuthorFilter());
+    on('ctExactAuthorToggle', 'change', (e) => {
+        ctExactAuthorOnly = e.target.checked;
+        updateCtAuthorBannerHint();
+        ctCurrentPage = 1;
+        loadCharacters(false);
+    });
 
     // Load More
     on('ctLoadMoreBtn', 'click', () => {
@@ -1129,11 +1446,15 @@ function initCtView() {
         e.stopPropagation();
         CoreAPI.closeAllTopbarDropdowns();
         if (filtersDropdown) filtersDropdown.classList.add('hidden');
+        const wasHidden = tagsDropdown?.classList.contains('hidden');
         if (tagsDropdown) tagsDropdown.classList.toggle('hidden');
-        // Lazy-load tags on first open
-        if (!ctTopTagsFetched) {
-            await loadTopTags();
-            renderTagsList();
+        // Lazy-load tags on first open (or retry after error)
+        if (wasHidden) {
+            if (!ctTopTagsFetched && !ctTopTagsLoading) {
+                renderTagsList(document.getElementById('ctTagsSearchInput')?.value || '');
+                await loadTopTags();
+            }
+            renderTagsList(document.getElementById('ctTagsSearchInput')?.value || '');
         }
     });
 
@@ -1145,12 +1466,27 @@ function initCtView() {
     if (tagSearchInput) {
         const debouncedFilter = debounce((val) => renderTagsList(val), 200);
         tagSearchInput.addEventListener('input', () => debouncedFilter(tagSearchInput.value));
+        tagSearchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const val = tagSearchInput.value.trim();
+                if (val.length >= 2) addCustomCtTagFilter(val, e.shiftKey);
+            }
+        });
     }
 
     on('ctTagsClearBtn', 'click', () => {
         ctIncludeTags.clear();
         ctExcludeTags.clear();
-        renderTagsList(document.getElementById('ctTagsSearchInput')?.value || '');
+        ctMinTokens = 0;
+        ctMaxTokens = 0;
+        const minEl = document.getElementById('ctMinTokens');
+        const maxEl = document.getElementById('ctMaxTokens');
+        const searchEl = document.getElementById('ctTagsSearchInput');
+        if (minEl) minEl.value = '0';
+        if (maxEl) maxEl.value = '0';
+        if (searchEl) searchEl.value = '';
+        renderTagsList('');
         updateCtTagsButton();
         ctCurrentPage = 1;
         loadCharacters(false);
@@ -1164,12 +1500,14 @@ function initCtView() {
 
     on('ctMinTokens', 'change', () => {
         const el = document.getElementById('ctMinTokens');
-        if (el) ctMinTokens = parseInt(el.value, 10) || 0;
+        if (el) ctMinTokens = Math.max(0, parseInt(el.value, 10) || 0);
+        updateCtTagsButton();
         tokenDebounce();
     });
     on('ctMaxTokens', 'change', () => {
         const el = document.getElementById('ctMaxTokens');
-        if (el) ctMaxTokens = parseInt(el.value, 10) || 0;
+        if (el) ctMaxTokens = Math.max(0, parseInt(el.value, 10) || 0);
+        updateCtTagsButton();
         tokenDebounce();
     });
 
@@ -1196,6 +1534,14 @@ function initCtView() {
     on('ctFilterIsOC', 'change', () => {
         const el = document.getElementById('ctFilterIsOC');
         if (el) ctFilterIsOC = el.checked;
+        updateCtFiltersButton();
+        ctCurrentPage = 1;
+        loadCharacters(false);
+    });
+
+    on('ctFilterAltGreetings', 'change', () => {
+        const el = document.getElementById('ctFilterAltGreetings');
+        if (el) ctFilterAltGreetings = el.checked;
         updateCtFiltersButton();
         ctCurrentPage = 1;
         loadCharacters(false);
@@ -1250,6 +1596,31 @@ function initCtView() {
             if (ctSelectedChar) importCharacter(ctSelectedChar);
         });
 
+        on('ctCopyUrlBtn', 'click', () => {
+            if (!ctSelectedChar?.path) return;
+            copyTextToClipboard(getCharacterPageUrl(ctSelectedChar.path), 'Character URL copied');
+        });
+
+        on('ctCharLorebookStat', 'click', () => toggleCtLorebookInspector());
+        on('ctCharLorebookStat', 'keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleCtLorebookInspector();
+            }
+        });
+        on('ctCharLorebookSectionHeader', 'click', () => toggleCtLorebookInspector());
+
+        on('ctCharTags', 'click', (e) => {
+            const tagEl = e.target.closest('.browse-tag[data-tag]');
+            if (!tagEl || tagEl.classList.contains('browse-tags-more')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const tag = tagEl.dataset.tag;
+            if (!tag) return;
+            closePreviewModal();
+            applyCtQuickTagFilter(tag, e.shiftKey);
+        });
+
         const modalOverlay = document.getElementById('ctCharModal');
         if (modalOverlay) {
             modalOverlay.addEventListener('click', (e) => {
@@ -1295,12 +1666,21 @@ function initCtView() {
     }
 }
 
+function updateCtAuthorBannerHint() {
+    const hint = document.getElementById('ctAuthorBannerHint');
+    if (!hint) return;
+    hint.textContent = ctExactAuthorOnly
+        ? '(exact author match)'
+        : '(keyword search — may include unrelated results)';
+}
+
 function doSearch() {
     const input = document.getElementById('ctSearchInput');
     const clearBtn = document.getElementById('ctClearSearchBtn');
     const val = (input?.value || '').trim();
 
     // Clear author banner if user typed a manual search
+    ctAuthorFilter = null;
     const authorBanner = document.getElementById('ctAuthorBanner');
     if (authorBanner) authorBanner.classList.add('hidden');
 
@@ -1315,6 +1695,8 @@ function doSearch() {
 }
 
 function filterByAuthor(authorName) {
+    ctAuthorFilter = authorName;
+    ctExactAuthorOnly = true;
     ctCurrentSearch = authorName;
     ctCurrentPage = 1;
 
@@ -1323,6 +1705,10 @@ function filterByAuthor(authorName) {
 
     const clearBtn = document.getElementById('ctClearSearchBtn');
     if (clearBtn) clearBtn.classList.toggle('hidden', !authorName);
+
+    const exactToggle = document.getElementById('ctExactAuthorToggle');
+    if (exactToggle) exactToggle.checked = true;
+    updateCtAuthorBannerHint();
 
     const banner = document.getElementById('ctAuthorBanner');
     const bannerName = document.getElementById('ctAuthorBannerName');
@@ -1339,6 +1725,7 @@ function filterByAuthor(authorName) {
 }
 
 function clearCtAuthorFilter() {
+    ctAuthorFilter = null;
     const banner = document.getElementById('ctAuthorBanner');
     if (banner) banner.classList.add('hidden');
 
@@ -1388,7 +1775,10 @@ async function openCtLoginModal() {
     }
 
     const modal = document.getElementById('ctLoginModal');
-    if (modal) modal.classList.remove('hidden');
+    if (modal) {
+        modal.classList.remove('hidden');
+        window.pushOverlayGuard?.();
+    }
 }
 
 function closeCtLoginModal() {
@@ -1663,6 +2053,7 @@ class ChartavernBrowseView extends BrowseView {
                 <div id="ctFiltersDropdown" class="dropdown-menu browse-features-dropdown hidden" style="width: 240px;">
                     <div class="dropdown-section-title">Character must have:</div>
                     <label class="filter-checkbox"><input type="checkbox" id="ctFilterHasLorebook"> <i class="fa-solid fa-book"></i> Lorebook</label>
+                    <label class="filter-checkbox"><input type="checkbox" id="ctFilterAltGreetings"> <i class="fa-solid fa-comments"></i> Alt Greetings</label>
                     <label class="filter-checkbox"><input type="checkbox" id="ctFilterIsOC"> <i class="fa-solid fa-star"></i> Original Character</label>
                     <hr style="margin: 8px 0; border-color: var(--glass-border);">
                     <div class="dropdown-section-title">Library:</div>
@@ -1703,10 +2094,13 @@ class ChartavernBrowseView extends BrowseView {
 
                 <div id="ctAuthorBanner" class="browse-author-banner hidden">
                     <div class="browse-author-banner-content">
-                        <i class="fa-solid fa-magnifying-glass"></i>
-                        <span>Searching for <strong id="ctAuthorBannerName">Author</strong> <span class="browse-author-banner-hint">(keyword search — may include unrelated results)</span></span>
+                        <i class="fa-solid fa-user"></i>
+                        <span>Showing characters by <strong id="ctAuthorBannerName">Author</strong> <span id="ctAuthorBannerHint" class="browse-author-banner-hint">(exact author match)</span></span>
                     </div>
                     <div class="browse-author-banner-actions">
+                        <label class="ct-exact-author-toggle" title="Only show cards whose author exactly matches">
+                            <input type="checkbox" id="ctExactAuthorToggle" checked> Exact author only
+                        </label>
                         <button id="ctClearAuthorBtn" class="glass-btn icon-only" title="Clear author filter">
                             <i class="fa-solid fa-times"></i>
                         </button>
@@ -1814,10 +2208,14 @@ class ChartavernBrowseView extends BrowseView {
                         <h2 id="ctCharName">Character Name</h2>
                         <p class="browse-char-meta">
                             by <a id="ctCharCreator" class="browse-meta-identity" href="#" title="Click to see all characters by this author">Creator</a>
+                            <a id="ctCreatorExternal" href="#" target="_blank" class="creator-external-link" title="Open author's CharacterTavern profile"><i class="fa-solid fa-external-link"></i></a>
                         </p>
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="ctCopyUrlBtn" class="action-btn secondary" title="Copy CharacterTavern URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="ctOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on CharacterTavern">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -1855,12 +2253,13 @@ class ChartavernBrowseView extends BrowseView {
                             <i class="fa-solid fa-comment-dots"></i>
                             <span id="ctCharGreetingsCount">0</span> greetings
                         </div>
-                        <div class="browse-stat" id="ctCharLorebookStat" style="display: none;">
+                        <div class="browse-stat ct-stat-clickable" id="ctCharLorebookStat" style="display: none;" role="button" tabindex="0" title="Click to inspect lorebook entries">
                             <i class="fa-solid fa-book"></i>
-                            Lorebook
+                            <span id="ctCharLorebookLabel">Lorebook</span>
                         </div>
                     </div>
                     <div class="browse-char-tags" id="ctCharTags"></div>
+                    <div class="ct-content-warnings" id="ctCharWarnings" style="display: none;"></div>
                 </div>
 
                 <!-- Creator's Notes -->
@@ -1879,6 +2278,14 @@ class ChartavernBrowseView extends BrowseView {
                     <div id="ctCharDescription" class="scrolling-text"></div>
                 </div>
 
+                <!-- Personality -->
+                <div class="browse-char-section" id="ctCharPersonalitySection" style="display: none;">
+                    <h3 class="browse-section-title" data-section="ctCharPersonality" data-label="Personality" data-icon="fa-solid fa-brain" title="Click to expand">
+                        <i class="fa-solid fa-brain"></i> Personality
+                    </h3>
+                    <div id="ctCharPersonality" class="scrolling-text"></div>
+                </div>
+
                 <!-- Scenario -->
                 <div class="browse-char-section" id="ctCharScenarioSection" style="display: none;">
                     <h3 class="browse-section-title" data-section="ctCharScenario" data-label="Scenario" data-icon="fa-solid fa-theater-masks" title="Click to expand">
@@ -1894,6 +2301,14 @@ class ChartavernBrowseView extends BrowseView {
                         <span class="browse-section-inline-toggle" title="Toggle inline"><i class="fa-solid fa-chevron-down"></i></span>
                     </h3>
                     <div id="ctCharExamples" class="scrolling-text"></div>
+                </div>
+
+                <!-- Lorebook Inspector -->
+                <div class="browse-char-section" id="ctCharLorebookSection" style="display: none;">
+                    <h3 class="browse-section-title" id="ctCharLorebookSectionHeader" title="Click to toggle lorebook entries">
+                        <i class="fa-solid fa-book"></i> Lorebook <span class="browse-section-count" id="ctCharLorebookCount"></span>
+                    </h3>
+                    <div id="ctCharLorebookList" class="ct-lorebook-list"></div>
                 </div>
 
                 <!-- First Message -->
@@ -1973,6 +2388,9 @@ class ChartavernBrowseView extends BrowseView {
             ctFilterHidePossible = false;
             ctFilterHasLorebook = false;
             ctFilterIsOC = false;
+            ctFilterAltGreetings = false;
+            ctAuthorFilter = null;
+            ctExactAuthorOnly = true;
             ctIncludeTags = new Set();
             ctExcludeTags = new Set();
             ctMinTokens = 0;
@@ -1990,7 +2408,10 @@ class ChartavernBrowseView extends BrowseView {
         const painted = !!grid?.querySelector('.browse-card');
         if (ctCharacters.length === 0) {
             // Session check first so a logged-in account fetches NSFW-inclusive results once, not twice.
-            tryCheckSession().then(() => loadCharacters(false));
+            tryCheckSession().then(() => {
+                if (!delegatesInitialized) return;
+                loadCharacters(false);
+            });
         } else if (!painted) {
             ctGridRenderedCount = 0;
             renderGrid(ctCharacters, false);
@@ -2001,9 +2422,19 @@ class ChartavernBrowseView extends BrowseView {
 
     // ── Library Lookup (BrowseView contract) ────────────────
 
+    _cardPossibleTier(card, name) {
+        const path = card.dataset.ctPath;
+        const hit = path ? ctCharacters.find(c => c.path === path) : null;
+        const charName = hit ? getCtCharName(hit) : name;
+        const creator = hit?.author_username || hit?.author || hit?.path?.split('/')[0] || card.querySelector('.browse-card-creator-link')?.dataset.author || '';
+        return this.getPossibleMatchTier(charName, creator);
+    }
+
     refreshInLibraryBadges() {
         super.refreshInLibraryBadges(card => {
             const path = card.dataset.ctPath;
+            const hit = path ? ctCharacters.find(c => c.path === path) : null;
+            if (hit) return isCharInLocalLibrary(hit);
             const name = card.querySelector('.browse-card-name')?.textContent || '';
             const author = card.querySelector('.browse-card-creator-link')?.textContent || '';
             return isCharInLocalLibrary({ path, name, author });

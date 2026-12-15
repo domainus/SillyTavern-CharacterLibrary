@@ -29,6 +29,24 @@ import {
 
 let api = null;
 
+function isPngBuffer(buf) {
+    if (!buf || buf.byteLength < 8) return false;
+    const b = new Uint8Array(buf, 0, 8);
+    return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47
+        && b[4] === 0x0D && b[5] === 0x0A && b[6] === 0x1A && b[7] === 0x0A;
+}
+
+async function fetchCtCardPng(pngUrl) {
+    const resp = await fetchWithProxy(pngUrl, { headers: { Accept: 'image/png,*/*;q=0.8' } });
+    const contentType = (resp.headers?.get?.('content-type') || '').toLowerCase();
+    const buffer = await resp.arrayBuffer();
+    const validPng = isPngBuffer(buffer);
+    if (!validPng) {
+        console.warn(`[ChartavernProvider] CDN returned non-PNG response (${contentType || 'unknown content-type'}) for ${pngUrl}; embedded V2 metadata unavailable`);
+    }
+    return { buffer, isPng: validPng, contentType };
+}
+
 // ========================================
 // V2 CARD BUILDING
 // ========================================
@@ -403,9 +421,8 @@ class ChartavernProvider extends ProviderBase {
             // The CT detail API doesn't return alternate_greetings, but the PNG embeds the complete card.
             const pngUrl = getCardPngUrl(linkInfo.fullPath);
             try {
-                const resp = await fetchWithProxy(pngUrl);
-                const buffer = await resp.arrayBuffer();
-                const cardData = api?.extractCharacterDataFromPng?.(buffer);
+                const { buffer, isPng } = await fetchCtCardPng(pngUrl);
+                const cardData = isPng ? api?.extractCharacterDataFromPng?.(buffer) : null;
                 if (cardData?.data) {
                     // Enrich with detail-API-only fields (tagline, system_prompt, etc.)
                     let detail = null;
@@ -562,11 +579,30 @@ class ChartavernProvider extends ProviderBase {
                 console.warn('[ChartavernProvider] Detail fetch failed, falling back to hit data:', e.message);
             }
 
-            const characterName = (cardData || hitData) ? getCtCharName(cardData || hitData) : slug;
+            // Download the PNG card from CDN up front so URL imports can still fall back
+            // to the embedded V2 card if /api/character/{author}/{slug} fails.
+            const pngUrl = getCardPngUrl(path);
+            let imageBuffer = null;
+            let pngCard = null;
+            try {
+                const { buffer, isPng } = await fetchCtCardPng(pngUrl);
+                imageBuffer = buffer;
+                if (isPng) {
+                    try {
+                        pngCard = api.extractCharacterDataFromPng?.(imageBuffer) || null;
+                    } catch (extractErr) {
+                        console.warn('[ChartavernProvider] PNG V2 extraction failed:', extractErr.message);
+                    }
+                }
+            } catch (e) {
+                console.warn('[ChartavernProvider] PNG download failed:', e.message);
+            }
 
             // Build the V2 card from the best available data
             const altGreetings = Array.isArray(hitData?.alternativeFirstMessage) ? hitData.alternativeFirstMessage : [];
             let characterCard;
+            let characterName = (cardData || hitData) ? getCtCharName(cardData || hitData) : (pngCard?.data?.name || slug);
+
             if (cardData) {
                 characterCard = buildV2FromDetail(cardData, author, altGreetings);
                 // Backfill tags from hitData or search if detail API returned none
@@ -583,51 +619,61 @@ class ChartavernProvider extends ProviderBase {
                 }
             } else if (hitData) {
                 characterCard = buildV2FromSearchHit(hitData);
+            } else if (pngCard?.data) {
+                characterCard = {
+                    spec: pngCard.spec || 'chara_card_v2',
+                    spec_version: pngCard.spec_version || '2.0',
+                    data: {
+                        ...pngCard.data,
+                        creator: pngCard.data.creator || author,
+                        extensions: { ...(pngCard.data.extensions || {}) },
+                    }
+                };
+                characterName = characterCard.data.name || slug;
             } else {
                 throw new Error('Could not fetch character data from CharacterTavern');
+            }
+
+            // Merge fields from PNG card data that the detail API / search hit omits
+            // (alt greetings, tags, character_book/lorebook, extensions, character_version)
+            if (pngCard?.data && (cardData || hitData)) {
+                if (!characterCard.data.alternate_greetings?.length && pngCard.data.alternate_greetings?.length) {
+                    characterCard.data.alternate_greetings = pngCard.data.alternate_greetings;
+                }
+                if (!characterCard.data.tags?.length && pngCard.data.tags?.length) {
+                    characterCard.data.tags = pngCard.data.tags;
+                }
+                if (pngCard.data.character_book && !characterCard.data.character_book) {
+                    characterCard.data.character_book = pngCard.data.character_book;
+                }
+                if (!characterCard.data.character_version && pngCard.data.character_version) {
+                    characterCard.data.character_version = pngCard.data.character_version;
+                }
+                if (pngCard.data.extensions && typeof pngCard.data.extensions === 'object') {
+                    const existingExt = characterCard.data.extensions || {};
+                    characterCard.data.extensions = {
+                        ...pngCard.data.extensions,
+                        ...existingExt,
+                        chartavern: {
+                            ...(pngCard.data.extensions.chartavern || {}),
+                            ...(existingExt.chartavern || {}),
+                        }
+                    };
+                }
             }
 
             // Ensure link metadata
             if (!characterCard.data.extensions) characterCard.data.extensions = {};
             characterCard.data.extensions.chartavern = {
                 ...(characterCard.data.extensions.chartavern || {}),
-                id: cardData?.id || hitData?.id || null,
+                id: cardData?.id || hitData?.id || characterCard.data.extensions.chartavern?.id || null,
                 path: path,
                 linkedAt: new Date().toISOString(),
-                tagline: cardData?.tagline || hitData?.tagline || '',
-                pageName: this.getListingName(cardData || hitData)
+                tagline: cardData?.tagline || hitData?.tagline || characterCard.data.extensions.chartavern?.tagline || '',
+                pageName: this.getListingName(cardData || hitData) || characterCard.data.extensions.chartavern?.pageName || null
             };
 
             assignGalleryId(characterCard, options, api);
-
-            // Download the PNG card from CDN (already has card data embedded)
-            const pngUrl = getCardPngUrl(path);
-            let imageBuffer = null;
-            try {
-                const resp = await fetchWithProxy(pngUrl);
-                imageBuffer = await resp.arrayBuffer();
-            } catch (e) {
-                console.warn('[ChartavernProvider] PNG download failed:', e.message);
-            }
-
-            // Extract fields from PNG card data that the detail API omits
-            // (alt greetings, tags, character_book/lorebook)
-            if (imageBuffer) {
-                try {
-                    const pngCard = api.extractCharacterDataFromPng?.(imageBuffer);
-                    if (pngCard?.data) {
-                        if (!characterCard.data.alternate_greetings?.length && pngCard.data.alternate_greetings?.length) {
-                            characterCard.data.alternate_greetings = pngCard.data.alternate_greetings;
-                        }
-                        if (!characterCard.data.tags?.length && pngCard.data.tags?.length) {
-                            characterCard.data.tags = pngCard.data.tags;
-                        }
-                        if (pngCard.data.character_book && !characterCard.data.character_book) {
-                            characterCard.data.character_book = pngCard.data.character_book;
-                        }
-                    }
-                } catch (_) { /* PNG extraction is best-effort */ }
-            }
 
             return await importFromPng({
                 characterCard, imageBuffer,

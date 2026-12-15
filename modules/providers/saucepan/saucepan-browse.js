@@ -21,6 +21,7 @@ import {
     finishBrowseImport,
     renderBrowseError,
     buildProviderNotice,
+    copyTextToClipboard,
 } from '../provider-utils.js';
 import {
     searchSaucepan,
@@ -86,13 +87,19 @@ let saucepanCreatorSortMode = 'chat_count';
 
 // Sort + text search + open-definition toggle
 let saucepanSortMode = 'saucepan_new';
+let saucepanSortAsc = false;
 let saucepanSearchQuery = '';
 let saucepanShowLocked = false;
+/** @type {''|'24h'|'7d'|'30d'} */
+let saucepanPostedWithin = '';
+/** @type {'all'|'exclude'|'only'} */
+let saucepanExtraSpicy = 'all';
 
 // Tri-state tag filtering
 let saucepanActiveTags = new Set();     // include slugs
 let saucepanExcludedTags = new Set();   // exclude slugs
 let saucepanDiscoveredTags = new Set(); // slugs harvested from result rows
+let saucepanMatchAllTags = true;
 
 // Content filters. NSFW defaults OFF and maps to the server `sus` param;
 // hide-extreme is an opt-OUT applying Saucepan's content-warning exclusion list.
@@ -100,12 +107,41 @@ let saucepanNsfwEnabled = false;
 let saucepanHideExtreme = false;
 let saucepanFilterHideOwned = false;
 let saucepanFilterHidePossible = false;
+let saucepanFilterHasGallery = false;
+let saucepanFilterMultiGreeting = false;
+let saucepanFilterHasLorebook = false;
 
 // Tri-state fandom filtering (franchise / source-material, a Saucepan dimension
 // distinct from regular tags, fetched from /api/v1/fandoms).
 let saucepanActiveFandoms = new Set();
 let saucepanExcludedFandoms = new Set();
+let saucepanMatchAllFandoms = false;
 let _saucepanFandomList = null; // cached fandom vocabulary
+
+// View mode & local following state
+let saucepanViewMode = 'browse';
+let saucepanFollowedCreators = [];
+let saucepanFollowingCharacters = [];
+let saucepanFollowingFiltered = [];
+let saucepanFollowingLoading = false;
+let saucepanFollowingSort = 'newest';
+let saucepanFollowingDisplayLimit = 60;
+let _saucepanReturnToFollowing = false;
+let _saucepanFollowSeedChecked = false;
+
+function computePostedAtFrom(windowKey) {
+    if (windowKey === '24h') return new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    if (windowKey === '7d') return new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+    if (windowKey === '30d') return new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+    return null;
+}
+
+function resolveExtraSpicyParam() {
+    if (!saucepanNsfwEnabled) return null;
+    if (saucepanExtraSpicy === 'only') return true;
+    if (saucepanExtraSpicy === 'exclude') return false;
+    return null;
+}
 
 // Preview modal detail-fetch coordination
 let saucepanDetailFetchToken = 0;
@@ -519,6 +555,15 @@ function createSaucepanCard(hit) {
     } else if (possibleMatch) {
         badges.push(`<span class="browse-feature-badge possible-library pl-${possibleTier.tier}" title="${possibleTier.tooltip}"><i class="fa-solid fa-check"></i></span>`);
     }
+    if ((hit.portrait_count || 0) > 0) {
+        badges.push(`<span class="browse-feature-badge has-gallery" title="${hit.portrait_count} gallery image${hit.portrait_count === 1 ? '' : 's'}"><i class="fa-solid fa-images"></i></span>`);
+    }
+    if ((hit.scenario_count || 0) > 1) {
+        badges.push(`<span class="browse-feature-badge has-greetings" title="${hit.scenario_count} starting scenarios"><i class="fa-solid fa-comments"></i></span>`);
+    }
+    if ((hit.lorebook_count || 0) > 0) {
+        badges.push(`<span class="browse-feature-badge has-lorebook" title="${hit.lorebook_count} lorebook${hit.lorebook_count === 1 ? '' : 's'}"><i class="fa-solid fa-book"></i></span>`);
+    }
 
     const nsfwBadge = isNsfw(hit) ? '<span class="browse-nsfw-badge">NSFW</span>' : '';
 
@@ -595,6 +640,15 @@ function renderGrid(characters, append = false) {
     }
     if (saucepanFilterHidePossible) {
         filtered = filtered.filter(c => !isCharPossibleMatchObj(c));
+    }
+    if (saucepanFilterHasGallery) {
+        filtered = filtered.filter(c => (c.portrait_count || 0) > 0);
+    }
+    if (saucepanFilterMultiGreeting) {
+        filtered = filtered.filter(c => (c.scenario_count || 0) > 1);
+    }
+    if (saucepanFilterHasLorebook) {
+        filtered = filtered.filter(c => (c.lorebook_count || 0) > 0);
     }
 
     // Client-side: persistent exclude tags from settings
@@ -681,10 +735,15 @@ async function loadCharacters(append = false) {
                 openDefinitionOnly: !saucepanShowLocked,
                 tags: [...saucepanActiveTags],
                 excludedTags: [...mergedExclude],
+                matchAllTags: saucepanMatchAllTags,
                 nsfw: saucepanNsfwEnabled,
                 hideExtreme: saucepanHideExtreme,
                 fandomTags: [...saucepanActiveFandoms],
                 excludedFandomTags: [...saucepanExcludedFandoms],
+                matchAllFandomTags: saucepanMatchAllFandoms,
+                asc: saucepanSortAsc,
+                postedAtFrom: computePostedAtFrom(saucepanPostedWithin),
+                extraSpicy: resolveExtraSpicyParam(),
             });
             list = data?.characters || [];
             total = data?.totalCount || 0;
@@ -807,10 +866,12 @@ function browseCreator(handle, opts = {}) {
     if (creatorSortEl) { creatorSortEl.value = 'chat_count'; creatorSortEl._customSelect?.refresh?.(); }
 
     updateSortOptions();
+    updateSortDirBtn();
+    updateSaucepanFollowBtn();
     loadCharacters(false);
 }
 
-function clearCreatorFilter() {
+function clearCreatorFilter(silent = false) {
     saucepanBrowseMode = 'recent';
     saucepanCreatorHandle = '';
     saucepanCreatorName = '';
@@ -823,9 +884,17 @@ function clearCreatorFilter() {
 
     const banner = document.getElementById('saucepanCreatorBanner');
     if (banner) banner.classList.add('hidden');
+    updateSaucepanFollowBtn();
+
+    if (!silent && _saucepanReturnToFollowing) {
+        _saucepanReturnToFollowing = false;
+        switchSaucepanViewMode('following');
+        return;
+    }
 
     updateSortOptions();
-    loadCharacters(false);
+    updateSortDirBtn();
+    if (!silent) loadCharacters(false);
 }
 
 // ========================================
@@ -857,7 +926,7 @@ function doSearch() {
             // leading @) as a creator handle.
             const seg = url.pathname.replace(/^\/+/, '').split('/')[0].replace(/^@/, '');
             if (seg && seg !== 'companion') {
-                if (saucepanBrowseMode === 'creator') clearCreatorFilter();
+                if (saucepanBrowseMode === 'creator') clearCreatorFilter(true);
                 browseCreator(seg);
                 return;
             }
@@ -865,7 +934,7 @@ function doSearch() {
     } catch { /* not a URL */ }
 
     // Plain text search
-    if (saucepanBrowseMode === 'creator') clearCreatorFilter();
+    if (saucepanBrowseMode === 'creator') clearCreatorFilter(true);
     saucepanSearchQuery = val;
     saucepanCurrentPage = 1;
     loadCharacters(false);
@@ -935,11 +1004,344 @@ function updateShowLockedToggle() {
 function updateFiltersButtonState() {
     const btn = document.getElementById('saucepanFiltersBtn');
     if (!btn) return;
-    const count = [saucepanFilterHideOwned, saucepanFilterHidePossible, saucepanShowLocked].filter(Boolean).length;
+    const count = [
+        saucepanFilterHideOwned,
+        saucepanFilterHidePossible,
+        saucepanHideExtreme,
+        saucepanShowLocked,
+        saucepanFilterHasGallery,
+        saucepanFilterMultiGreeting,
+        saucepanFilterHasLorebook,
+        saucepanPostedWithin !== '',
+        saucepanNsfwEnabled && saucepanExtraSpicy !== 'all',
+    ].filter(Boolean).length;
     btn.classList.toggle('has-filters', count > 0);
     btn.innerHTML = count > 0
         ? `<i class="fa-solid fa-sliders"></i> Features (${count})`
         : '<i class="fa-solid fa-sliders"></i> <span>Features</span>';
+}
+
+function updateSortDirBtn() {
+    const btn = document.getElementById('saucepanSortDirBtn');
+    if (!btn) return;
+    const show = saucepanViewMode === 'browse' && saucepanBrowseMode !== 'creator';
+    btn.style.display = show ? '' : 'none';
+    btn.classList.toggle('active', saucepanSortAsc);
+    btn.innerHTML = saucepanSortAsc
+        ? '<i class="fa-solid fa-arrow-up-short-wide"></i>'
+        : '<i class="fa-solid fa-arrow-down-wide-short"></i>';
+    btn.title = saucepanSortAsc
+        ? 'Sort direction: Ascending (click for Descending)'
+        : 'Sort direction: Descending (click for Ascending)';
+}
+
+function updateMatchModeButtons() {
+    const tagBtn = document.getElementById('saucepanTagsMatchModeBtn');
+    if (tagBtn) {
+        tagBtn.textContent = saucepanMatchAllTags ? 'ALL' : 'ANY';
+        tagBtn.classList.toggle('active', saucepanMatchAllTags);
+        tagBtn.title = saucepanMatchAllTags
+            ? 'Matching ALL included tags (click to match ANY)'
+            : 'Matching ANY included tag (click to match ALL)';
+    }
+    const fandomBtn = document.getElementById('saucepanFandomsMatchModeBtn');
+    if (fandomBtn) {
+        fandomBtn.textContent = saucepanMatchAllFandoms ? 'ALL' : 'ANY';
+        fandomBtn.classList.toggle('active', saucepanMatchAllFandoms);
+        fandomBtn.title = saucepanMatchAllFandoms
+            ? 'Matching ALL included fandoms (click to match ANY)'
+            : 'Matching ANY included fandom (click to match ALL)';
+    }
+}
+
+function updateExtraSpicyControl() {
+    const row = document.getElementById('saucepanExtraSpicyRow');
+    const select = document.getElementById('saucepanExtraSpicy');
+    if (select) {
+        select.disabled = !saucepanNsfwEnabled;
+        select.value = saucepanExtraSpicy;
+    }
+    if (row) {
+        row.classList.toggle('disabled', !saucepanNsfwEnabled);
+        row.title = saucepanNsfwEnabled
+            ? 'Filter Extra Spicy companions'
+            : 'Enable NSFW to filter Extra Spicy content';
+    }
+}
+
+// ========================================
+// LOCAL FOLLOWING (creators)
+// ========================================
+
+function loadSaucepanFollowedCreators() {
+    const saved = getSetting('saucepanFollowedCreators');
+    if (Array.isArray(saved) && saved.length > 0) {
+        saucepanFollowedCreators = saved
+            .filter(c => c && (c.handle || c.name || c.id))
+            .map(c => {
+                const handle = String(c.handle || c.name || c.id).trim();
+                return {
+                    id: String(c.id || handle).toLowerCase(),
+                    handle,
+                    name: String(c.name || handle).trim(),
+                };
+            });
+        _saucepanFollowSeedChecked = true;
+        return;
+    }
+
+    if (!_saucepanFollowSeedChecked) {
+        _saucepanFollowSeedChecked = true;
+        // One-time seed from any Saucepan creators already saved in datacatFollowedCreators
+        const dcSaved = getSetting('datacatFollowedCreators');
+        const seen = new Set();
+        const seeded = [];
+        if (Array.isArray(dcSaved)) {
+            for (const c of dcSaved) {
+                if (!c || c.source !== 'saucepan') continue;
+                const handle = String(c.handle || c.name || '').trim();
+                if (!handle) continue;
+                const key = handle.toLowerCase();
+                if (seen.has(key)) continue;
+                seen.add(key);
+                seeded.push({ id: key, handle, name: String(c.name || handle).trim() });
+            }
+        }
+        saucepanFollowedCreators = seeded;
+        if (seeded.length > 0) setSetting('saucepanFollowedCreators', seeded);
+        return;
+    }
+
+    saucepanFollowedCreators = [];
+}
+
+function saveSaucepanFollowedCreators() {
+    setSetting('saucepanFollowedCreators', saucepanFollowedCreators);
+}
+
+function isSaucepanCreatorFollowed(handleOrId) {
+    const key = String(handleOrId || '').trim().replace(/^@/, '').toLowerCase();
+    if (!key) return false;
+    return saucepanFollowedCreators.some(c => c.id === key || c.handle.toLowerCase() === key);
+}
+
+function followSaucepanCreatorLocal(handle, name = '') {
+    const cleanHandle = String(handle || '').trim().replace(/^@/, '');
+    if (!cleanHandle) return false;
+    const key = cleanHandle.toLowerCase();
+    if (isSaucepanCreatorFollowed(key)) return false;
+    saucepanFollowedCreators.push({ id: key, handle: cleanHandle, name: (name || cleanHandle).trim() });
+    saveSaucepanFollowedCreators();
+    updateSaucepanFollowBtn();
+    showToast(`Following @${cleanHandle}`, 'success');
+    return true;
+}
+
+function unfollowSaucepanCreatorLocal(handleOrId) {
+    const key = String(handleOrId || '').trim().replace(/^@/, '').toLowerCase();
+    const idx = saucepanFollowedCreators.findIndex(c => c.id === key || c.handle.toLowerCase() === key);
+    if (idx === -1) return false;
+    const removed = saucepanFollowedCreators[idx];
+    saucepanFollowedCreators.splice(idx, 1);
+    saveSaucepanFollowedCreators();
+    updateSaucepanFollowBtn();
+    showToast(`Unfollowed @${removed.handle}`, 'info');
+    if (saucepanViewMode === 'following') {
+        saucepanFollowingCharacters = saucepanFollowingCharacters.filter(
+            c => getCreatorName(c).toLowerCase() !== removed.handle.toLowerCase()
+        );
+        renderSaucepanFollowing(false);
+    }
+    return true;
+}
+
+function updateSaucepanFollowBtn() {
+    const btn = document.getElementById('saucepanFollowCreatorBtn');
+    if (!btn) return;
+    if (saucepanBrowseMode !== 'creator' || !saucepanCreatorHandle) {
+        btn.style.display = 'none';
+        return;
+    }
+    btn.style.display = '';
+    const followed = isSaucepanCreatorFollowed(saucepanCreatorHandle);
+    btn.classList.toggle('active', followed);
+    btn.innerHTML = followed
+        ? '<i class="fa-solid fa-heart"></i> <span>Following</span>'
+        : '<i class="fa-regular fa-heart"></i> <span>Follow</span>';
+    btn.title = followed ? 'Unfollow this creator' : 'Follow this creator';
+}
+
+function switchSaucepanViewMode(mode) {
+    saucepanViewMode = mode;
+    document.querySelectorAll('.chub-view-btn[data-saucepan-view]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.saucepanView === mode);
+    });
+
+    const browseSection = document.getElementById('saucepanBrowseSection');
+    const followingSection = document.getElementById('saucepanFollowingSection');
+    const sortSelect = document.getElementById('saucepanSortSelect');
+    const followingSortSelect = document.getElementById('saucepanFollowingSortSelect');
+    const tagsBtn = document.getElementById('saucepanTagsBtn');
+    const fandomsBtn = document.getElementById('saucepanFandomsBtn');
+
+    const sortWrap = sortSelect?.closest('.custom-select-container') || sortSelect;
+    const followSortWrap = followingSortSelect?.closest('.custom-select-container') || followingSortSelect;
+
+    if (mode === 'following') {
+        browseSection?.classList.add('hidden');
+        followingSection?.classList.remove('hidden');
+        sortWrap?.classList.add('hidden');
+        followSortWrap?.classList.remove('hidden');
+        if (tagsBtn) tagsBtn.style.display = 'none';
+        if (fandomsBtn) fandomsBtn.style.display = 'none';
+        document.getElementById('saucepanTagsDropdown')?.classList.add('hidden');
+        document.getElementById('saucepanFandomsDropdown')?.classList.add('hidden');
+        updateSortDirBtn();
+        if (saucepanFollowingCharacters.length === 0) {
+            loadSaucepanFollowingCharacters(false);
+        } else {
+            renderSaucepanFollowing(false);
+        }
+    } else {
+        followingSection?.classList.add('hidden');
+        browseSection?.classList.remove('hidden');
+        followSortWrap?.classList.add('hidden');
+        sortWrap?.classList.remove('hidden');
+        if (tagsBtn) tagsBtn.style.display = '';
+        if (fandomsBtn) fandomsBtn.style.display = '';
+        updateSortDirBtn();
+    }
+}
+
+async function loadSaucepanFollowingCharacters(force = false) {
+    if (saucepanFollowingLoading) return;
+    const grid = document.getElementById('saucepanFollowingGrid');
+    if (!grid) return;
+
+    loadSaucepanFollowedCreators();
+    if (saucepanFollowedCreators.length === 0) {
+        saucepanFollowingCharacters = [];
+        saucepanFollowingFiltered = [];
+        grid.innerHTML = `
+            <div style="grid-column: 1 / -1; padding: 48px 20px; text-align: center; color: var(--text-muted);">
+                <i class="fa-solid fa-user-group" style="font-size: 2.2rem; opacity: 0.45;"></i>
+                <p style="margin-top: 12px; font-weight: 600;">No followed Saucepan creators yet</p>
+                <p style="margin-top: 6px; font-size: 0.9em;">Click a creator on any card and press <strong>Follow</strong>, or use <strong>Manage</strong> above to add handles.</p>
+            </div>
+        `;
+        const lm = document.getElementById('saucepanFollowingLoadMore');
+        if (lm) lm.style.display = 'none';
+        return;
+    }
+
+    if (!force && saucepanFollowingCharacters.length > 0) {
+        renderSaucepanFollowing(false);
+        return;
+    }
+
+    saucepanFollowingLoading = true;
+    renderSkeletonGrid(grid);
+
+    try {
+        const all = [];
+        const seen = new Set();
+        const BATCH_SIZE = 4;
+
+        for (let i = 0; i < saucepanFollowedCreators.length; i += BATCH_SIZE) {
+            const batch = saucepanFollowedCreators.slice(i, i + BATCH_SIZE);
+            const settled = await Promise.allSettled(
+                batch.map(c => fetchSaucepanCompanionsOfUser(c.handle))
+            );
+            for (const s of settled) {
+                if (s.status !== 'fulfilled') continue;
+                for (const ch of (s.value?.characters || [])) {
+                    const id = getCharId(ch);
+                    if (!id || seen.has(id)) continue;
+                    seen.add(id);
+                    all.push(ch);
+                }
+            }
+        }
+
+        saucepanFollowingCharacters = all;
+        saucepanFollowingDisplayLimit = 60;
+        renderSaucepanFollowing(false);
+    } catch (err) {
+        console.error('[SaucepanBrowse] Following load failed:', err);
+        renderBrowseError(grid, {
+            provider: 'saucepan',
+            error: err,
+            view: 'following',
+            message: `Failed to load followed creators: ${err.message}`,
+            retry: () => loadSaucepanFollowingCharacters(true),
+        });
+    } finally {
+        saucepanFollowingLoading = false;
+    }
+}
+
+function renderSaucepanFollowing(append = false) {
+    const grid = document.getElementById('saucepanFollowingGrid');
+    if (!grid) return;
+
+    let list = saucepanNsfwEnabled
+        ? [...saucepanFollowingCharacters]
+        : saucepanFollowingCharacters.filter(c => !isNsfw(c));
+
+    if (saucepanFilterHideOwned) list = list.filter(c => !isCharInLocalLibrary(c));
+    if (saucepanFilterHidePossible) list = list.filter(c => !isCharPossibleMatchObj(c));
+    if (saucepanFilterHasGallery) list = list.filter(c => (c.portrait_count || 0) > 0);
+    if (saucepanFilterMultiGreeting) list = list.filter(c => (c.scenario_count || 0) > 1);
+    if (saucepanFilterHasLorebook) list = list.filter(c => (c.lorebook_count || 0) > 0);
+
+    const persistentExclude = getProviderExcludeTags('saucepan');
+    if (persistentExclude.length > 0) {
+        const lowerExclude = persistentExclude.map(t => t.toLowerCase());
+        list = list.filter(c => {
+            const names = (Array.isArray(c.tags) ? c.tags : []).map(n => String(n).toLowerCase());
+            return !lowerExclude.some(et => names.includes(et));
+        });
+    }
+
+    list.sort((a, b) => {
+        if (saucepanFollowingSort === 'oldest') {
+            return new Date(a.createdAt || a.created_at || 0) - new Date(b.createdAt || b.created_at || 0);
+        }
+        if (saucepanFollowingSort === 'chats') {
+            return getChatCount(b) - getChatCount(a) || getMsgCount(b) - getMsgCount(a);
+        }
+        if (saucepanFollowingSort === 'favorites') {
+            return getFavCount(b) - getFavCount(a) || getChatCount(b) - getChatCount(a);
+        }
+        if (saucepanFollowingSort === 'name_asc') {
+            return (a.display_name || a.name || '').localeCompare(b.display_name || b.name || '');
+        }
+        return new Date(b.createdAt || b.created_at || 0) - new Date(a.createdAt || a.created_at || 0);
+    });
+
+    saucepanFollowingFiltered = list;
+    const slice = list.slice(0, saucepanFollowingDisplayLimit);
+
+    if (slice.length === 0) {
+        grid.innerHTML = `
+            <div style="grid-column: 1 / -1; padding: 40px; text-align: center; color: var(--text-muted);">
+                <i class="fa-solid fa-bowl-food" style="font-size: 2rem; opacity: 0.5;"></i>
+                <p style="margin-top: 12px;">No matching characters from followed creators</p>
+            </div>
+        `;
+    } else if (append) {
+        const prevCount = grid.querySelectorAll('.browse-card').length;
+        grid.insertAdjacentHTML('beforeend', slice.slice(prevCount).map(createSaucepanCard).join(''));
+    } else {
+        grid.innerHTML = slice.map(createSaucepanCard).join('');
+    }
+
+    view.observeImages(grid);
+    view.updateLoadMoreVisibility(
+        'saucepanFollowingLoadMore',
+        saucepanFollowingDisplayLimit < saucepanFollowingFiltered.length,
+        saucepanFollowingFiltered.length > 0
+    );
 }
 
 // ========================================
@@ -1063,9 +1465,26 @@ function openPreviewModal(hit) {
     if (tokensEl) tokensEl.textContent = formatNumber(getTotalTokens(hit));
     if (dateEl) dateEl.textContent = getCreatedDate(hit) || 'Unknown';
 
-    // Tags
+    const lorebookStat = document.getElementById('saucepanCharLorebookStat');
+    const lorebookCount = parseInt(hit.lorebook_count, 10) || 0;
+    if (lorebookStat) {
+        if (lorebookCount > 0) {
+            lorebookStat.innerHTML = `<i class="fa-solid fa-book"></i> <span id="saucepanCharLorebookCount">${lorebookCount}</span> lorebook${lorebookCount === 1 ? '' : 's'}`;
+            lorebookStat.style.display = 'flex';
+        } else {
+            lorebookStat.style.display = 'none';
+        }
+    }
+
+    // Tags (clickable: click to include, Shift+click to exclude)
+    const rawTags = Array.isArray(hit.tags) ? hit.tags : [];
     const tagsEl = document.getElementById('saucepanCharTags');
-    if (tagsEl) tagsEl.innerHTML = tags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+    if (tagsEl) {
+        tagsEl.innerHTML = rawTags.map(slug => {
+            const label = formatSaucepanTag(slug);
+            return `<span class="browse-tag clickable" data-tag-slug="${escapeHtml(String(slug))}" title="Click to include tag · Shift+Click to exclude">${escapeHtml(label)}</span>`;
+        }).join('');
+    }
 
     // Creator notes skeleton
     const creatorNotesSection = document.getElementById('saucepanCharCreatorNotesSection');
@@ -1265,6 +1684,20 @@ async function fetchAndPopulateDetails(hit, token) {
             if (chatsEl && chats) chatsEl.textContent = formatNumber(chats);
             if (favsEl && favs) favsEl.textContent = formatNumber(favs);
             if (tokensEl && toks) tokensEl.textContent = formatNumber(toks);
+
+            const loreCount = parseInt(companion.lorebook_count, 10)
+                || (Array.isArray(companion.lorebooks) ? companion.lorebooks.length : 0)
+                || parseInt(hit.lorebook_count, 10)
+                || 0;
+            const loreStat = document.getElementById('saucepanCharLorebookStat');
+            if (loreStat) {
+                if (loreCount > 0) {
+                    loreStat.innerHTML = `<i class="fa-solid fa-book"></i> <span id="saucepanCharLorebookCount">${loreCount}</span> lorebook${loreCount === 1 ? '' : 's'}`;
+                    loreStat.style.display = 'flex';
+                } else {
+                    loreStat.style.display = 'none';
+                }
+            }
         }
 
         // Creator notes: the profile long-description (the creator's commentary) when served;
@@ -1317,7 +1750,12 @@ async function fetchAndPopulateDetails(hit, token) {
         paintBodySection('saucepanCharScenarioSection', 'saucepanCharScenario', data.scenario, name);
         paintBodySection('saucepanCharFirstMsgSection', 'saucepanCharFirstMsg', data.first_mes, name);
         paintBodySection('saucepanCharMesExampleSection', 'saucepanCharMesExample', data.mes_example, name);
-        renderAltGreetings(data.alternate_greetings, name);
+        const altTitles = Array.isArray(v2Card._greetingTitles)
+            ? v2Card._greetingTitles.slice(1)
+            : (Array.isArray(companion?.starting_scenarios_fragments)
+                ? companion.starting_scenarios_fragments.slice(1).map(s => (typeof s?.title === 'string' ? s.title : ''))
+                : []);
+        renderAltGreetings(data.alternate_greetings, name, altTitles);
 
         // Enable import now that a usable definition is confirmed.
         setImportButtonState(isCharInLocalLibrary(hit) ? 'inLibrary' : 'import', hit);
@@ -1331,7 +1769,7 @@ async function fetchAndPopulateDetails(hit, token) {
     }
 }
 
-function renderAltGreetings(greetings, charName) {
+function renderAltGreetings(greetings, charName, titles = []) {
     const section = document.getElementById('saucepanCharAltGreetingsSection');
     const listEl = document.getElementById('saucepanCharAltGreetings');
     const countEl = document.getElementById('saucepanCharAltGreetingsCount');
@@ -1361,7 +1799,8 @@ function renderAltGreetings(greetings, charName) {
 
     section.style.display = 'block';
     listEl.innerHTML = greetings.map((greeting, idx) => {
-        const label = `#${idx + 1}`;
+        const scenarioTitle = typeof titles[idx] === 'string' ? titles[idx].trim() : '';
+        const label = scenarioTitle ? escapeHtml(scenarioTitle) : `#${idx + 1}`;
         const preview = escapeHtml(buildPreview(greeting));
         return `
             <details class="browse-alt-greeting" data-greeting-idx="${idx}">
@@ -1396,6 +1835,8 @@ function renderAltGreetings(greetings, charName) {
 function cleanupCharModal() {
     BrowseView.closeAvatarViewer();
     CoreAPI.setBrowseAltGreetings(null);
+    const descEl = document.getElementById('saucepanCharDescription');
+    if (descEl) cleanupCreatorNotesContainer(descEl);
     const sectionIds = [
         'saucepanCharDescription',
         'saucepanCharScenario',
@@ -1544,24 +1985,26 @@ async function importSaucepanCharacter(hit, opts = {}) {
 }
 
 function markCardAsImported(charId) {
-    const grid = document.getElementById('saucepanGrid');
-    if (!grid) return;
-    const card = grid.querySelector(`[data-saucepan-id="${CSS.escape(String(charId))}"]`);
-    if (!card) return;
-    card.classList.add('in-library');
-    card.classList.remove('possible-library');
-    let badgesEl = card.querySelector('.browse-feature-badges');
-    if (!badgesEl) {
-        const imgWrap = card.querySelector('.browse-card-image');
-        if (imgWrap) {
-            imgWrap.insertAdjacentHTML('beforeend', '<div class="browse-feature-badges"></div>');
-            badgesEl = imgWrap.querySelector('.browse-feature-badges');
+    for (const gridId of ['saucepanGrid', 'saucepanFollowingGrid']) {
+        const grid = document.getElementById(gridId);
+        if (!grid) continue;
+        const card = grid.querySelector(`[data-saucepan-id="${CSS.escape(String(charId))}"]`);
+        if (!card) continue;
+        card.classList.add('in-library');
+        card.classList.remove('possible-library');
+        let badgesEl = card.querySelector('.browse-feature-badges');
+        if (!badgesEl) {
+            const imgWrap = card.querySelector('.browse-card-image');
+            if (imgWrap) {
+                imgWrap.insertAdjacentHTML('beforeend', '<div class="browse-feature-badges"></div>');
+                badgesEl = imgWrap.querySelector('.browse-feature-badges');
+            }
         }
-    }
-    if (badgesEl) {
-        badgesEl.querySelector('.possible-library')?.remove();
-        if (!badgesEl.querySelector('.in-library')) {
-            badgesEl.insertAdjacentHTML('afterbegin', '<span class="browse-feature-badge in-library" title="In Your Library"><i class="fa-solid fa-check"></i></span>');
+        if (badgesEl) {
+            badgesEl.querySelector('.possible-library')?.remove();
+            if (!badgesEl.querySelector('.in-library')) {
+                badgesEl.insertAdjacentHTML('afterbegin', '<span class="browse-feature-badge in-library" title="In Your Library"><i class="fa-solid fa-check"></i></span>');
+            }
         }
     }
 }
@@ -1599,6 +2042,7 @@ function initSaucepanView() {
     // Default OFF: NSFW is an explicit opt-in.
     saucepanNsfwEnabled = getSetting('saucepanNsfw') === true;
     saucepanHideExtreme = getSetting('saucepanHideExtreme') === true;
+    loadSaucepanFollowedCreators();
 
     if (delegatesInitialized) return;
     delegatesInitialized = true;
@@ -1608,11 +2052,87 @@ function initSaucepanView() {
         sortEl.value = saucepanSortMode;
         CoreAPI.initCustomSelect?.(sortEl);
     }
+    const followingSortEl = document.getElementById('saucepanFollowingSortSelect');
+    if (followingSortEl) {
+        followingSortEl.value = saucepanFollowingSort;
+        CoreAPI.initCustomSelect?.(followingSortEl);
+        const wrap = followingSortEl.closest('.custom-select-container') || followingSortEl;
+        if (saucepanViewMode !== 'following') wrap.classList.add('hidden');
+    }
     const creatorSortEl = document.getElementById('saucepanCreatorSortSelect');
     if (creatorSortEl) {
         creatorSortEl.value = saucepanCreatorSortMode;
         CoreAPI.initCustomSelect?.(creatorSortEl);
     }
+
+    // View mode toggle (Browse / Following)
+    document.querySelectorAll('.chub-view-btn[data-saucepan-view]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mode = btn.dataset.saucepanView;
+            if (mode && mode !== saucepanViewMode) {
+                _saucepanReturnToFollowing = false;
+                switchSaucepanViewMode(mode);
+            }
+        });
+    });
+
+    // Following grid click delegation
+    const followingGrid = document.getElementById('saucepanFollowingGrid');
+    if (followingGrid) {
+        followingGrid.addEventListener('click', (e) => {
+            const authorLink = e.target.closest('.browse-card-creator-link');
+            if (authorLink) {
+                e.stopPropagation();
+                const handle = authorLink.dataset.author;
+                if (handle) {
+                    _saucepanReturnToFollowing = true;
+                    switchSaucepanViewMode('browse');
+                    browseCreator(handle);
+                }
+                return;
+            }
+            const card = e.target.closest('.browse-card');
+            if (!card) return;
+            const charId = card.dataset.saucepanId;
+            if (!charId) return;
+            const hit = saucepanFollowingCharacters.find(c => String(getCharId(c)) === charId);
+            if (hit) openPreviewModal(hit);
+        });
+    }
+
+    on('saucepanFollowingSortSelect', 'change', () => {
+        const el = document.getElementById('saucepanFollowingSortSelect');
+        if (!el) return;
+        saucepanFollowingSort = el.value;
+        saucepanFollowingDisplayLimit = 60;
+        renderSaucepanFollowing(false);
+    });
+
+    on('saucepanFollowingLoadMoreBtn', 'click', () => {
+        saucepanFollowingDisplayLimit += 60;
+        renderSaucepanFollowing(true);
+    });
+
+    // Follow/Unfollow button in creator banner
+    on('saucepanFollowCreatorBtn', 'click', () => {
+        if (!saucepanCreatorHandle) return;
+        if (isSaucepanCreatorFollowed(saucepanCreatorHandle)) {
+            unfollowSaucepanCreatorLocal(saucepanCreatorHandle);
+        } else {
+            followSaucepanCreatorLocal(saucepanCreatorHandle, saucepanCreatorName);
+        }
+    });
+
+    // Sort direction toggle (ASC / DESC)
+    on('saucepanSortDirBtn', 'click', () => {
+        saucepanSortAsc = !saucepanSortAsc;
+        updateSortDirBtn();
+        if (saucepanBrowseMode !== 'creator') {
+            saucepanCurrentPage = 1;
+            loadCharacters(false);
+        }
+    });
+    updateSortDirBtn();
 
     // Grid card click -> open preview / browse creator (delegation)
     const grid = document.getElementById('saucepanGrid');
@@ -1710,7 +2230,11 @@ function initSaucepanView() {
         saucepanNsfwEnabled = !saucepanNsfwEnabled;
         setSetting('saucepanNsfw', saucepanNsfwEnabled);
         updateNsfwToggle();
-        if (saucepanBrowseMode === 'creator') {
+        updateExtraSpicyControl();
+        updateFiltersButtonState();
+        if (saucepanViewMode === 'following') {
+            renderSaucepanFollowing(false);
+        } else if (saucepanBrowseMode === 'creator') {
             renderGrid(saucepanCharacters, false);
         } else {
             saucepanCurrentPage = 1;
@@ -1718,6 +2242,7 @@ function initSaucepanView() {
         }
     });
     updateNsfwToggle();
+    updateExtraSpicyControl();
 
     // Locked-definition opt-in (Features dropdown); default browsing is open definitions only
     on('saucepanShowLocked', 'change', (e) => {
@@ -1730,6 +2255,12 @@ function initSaucepanView() {
 
     // Refresh
     on('saucepanRefreshBtn', 'click', () => {
+        if (saucepanViewMode === 'following') {
+            saucepanFollowingCharacters = [];
+            saucepanFollowingDisplayLimit = 60;
+            loadSaucepanFollowingCharacters(true);
+            return;
+        }
         if (saucepanBrowseMode === 'creator') {
             _saucepanCreatorFullList = [];
             saucepanCurrentOffset = 0;
@@ -1748,21 +2279,27 @@ function initSaucepanView() {
         document.getElementById('saucepanFiltersDropdown')?.classList.toggle('hidden');
     });
 
-    // Filter checkboxes
+    // Filter checkboxes (client-side)
     const filterCheckboxes = [
         { id: 'saucepanFilterHideOwned', setter: (v) => saucepanFilterHideOwned = v, getter: () => saucepanFilterHideOwned },
         { id: 'saucepanFilterHidePossible', setter: (v) => saucepanFilterHidePossible = v, getter: () => saucepanFilterHidePossible },
+        { id: 'saucepanFilterHasGallery', setter: (v) => saucepanFilterHasGallery = v, getter: () => saucepanFilterHasGallery },
+        { id: 'saucepanFilterMultiGreeting', setter: (v) => saucepanFilterMultiGreeting = v, getter: () => saucepanFilterMultiGreeting },
+        { id: 'saucepanFilterHasLorebook', setter: (v) => saucepanFilterHasLorebook = v, getter: () => saucepanFilterHasLorebook },
     ];
     filterCheckboxes.forEach(({ id, getter }) => {
         const cb = document.getElementById(id);
         if (cb) cb.checked = getter();
     });
-    updateFiltersButtonState();
     filterCheckboxes.forEach(({ id, setter }) => {
         document.getElementById(id)?.addEventListener('change', (e) => {
             setter(e.target.checked);
             updateFiltersButtonState();
-            renderGrid(saucepanCharacters, false);
+            if (saucepanViewMode === 'following') {
+                renderSaucepanFollowing(false);
+            } else {
+                renderGrid(saucepanCharacters, false);
+            }
         });
     });
 
@@ -1773,12 +2310,63 @@ function initSaucepanView() {
         hideExtremeCb.addEventListener('change', (e) => {
             saucepanHideExtreme = e.target.checked;
             setSetting('saucepanHideExtreme', saucepanHideExtreme);
-            if (saucepanBrowseMode !== 'creator') {
+            updateFiltersButtonState();
+            if (saucepanBrowseMode !== 'creator' && saucepanViewMode === 'browse') {
                 saucepanCurrentPage = 1;
                 loadCharacters(false);
             }
         });
     }
+
+    // Posted Date Recency Filter (posted_at_from)
+    const postedWithinEl = document.getElementById('saucepanPostedWithin');
+    if (postedWithinEl) {
+        postedWithinEl.value = saucepanPostedWithin;
+        postedWithinEl.addEventListener('change', (e) => {
+            saucepanPostedWithin = e.target.value || '';
+            updateFiltersButtonState();
+            if (saucepanBrowseMode !== 'creator' && saucepanViewMode === 'browse') {
+                saucepanCurrentPage = 1;
+                loadCharacters(false);
+            }
+        });
+    }
+
+    // Extra Spicy Filter (extra_spicy when NSFW is on)
+    const extraSpicyEl = document.getElementById('saucepanExtraSpicy');
+    if (extraSpicyEl) {
+        extraSpicyEl.value = saucepanExtraSpicy;
+        extraSpicyEl.addEventListener('change', (e) => {
+            saucepanExtraSpicy = e.target.value || 'all';
+            updateFiltersButtonState();
+            if (saucepanNsfwEnabled && saucepanBrowseMode !== 'creator' && saucepanViewMode === 'browse') {
+                saucepanCurrentPage = 1;
+                loadCharacters(false);
+            }
+        });
+    }
+    updateFiltersButtonState();
+
+    // Tag & Fandom Match Mode toggles (ALL / ANY)
+    on('saucepanTagsMatchModeBtn', 'click', (e) => {
+        e.stopPropagation();
+        saucepanMatchAllTags = !saucepanMatchAllTags;
+        updateMatchModeButtons();
+        if (saucepanActiveTags.size > 0 && saucepanBrowseMode !== 'creator' && saucepanViewMode === 'browse') {
+            saucepanCurrentPage = 1;
+            loadCharacters(false);
+        }
+    });
+    on('saucepanFandomsMatchModeBtn', 'click', (e) => {
+        e.stopPropagation();
+        saucepanMatchAllFandoms = !saucepanMatchAllFandoms;
+        updateMatchModeButtons();
+        if (saucepanActiveFandoms.size > 0 && saucepanBrowseMode !== 'creator' && saucepanViewMode === 'browse') {
+            saucepanCurrentPage = 1;
+            loadCharacters(false);
+        }
+    });
+    updateMatchModeButtons();
 
     // Tags dropdown toggle
     on('saucepanTagsBtn', 'click', (e) => {
@@ -1878,6 +2466,44 @@ function ensureModalEventsAttached() {
 
     on('saucepanCharClose', 'click', () => closePreviewModal());
 
+    // Copy character URL button
+    on('saucepanCopyUrlBtn', 'click', () => {
+        if (!saucepanSelectedChar) return;
+        const charId = getCharId(saucepanSelectedChar);
+        if (!charId) return;
+        copyTextToClipboard(saucepanCompanionUrl(charId), 'Character URL copied');
+    });
+
+    // Clickable tag chips in preview modal (click = include, Shift+click = exclude)
+    const charTagsEl = document.getElementById('saucepanCharTags');
+    if (charTagsEl) {
+        charTagsEl.addEventListener('click', (e) => {
+            const chip = e.target.closest('.browse-tag[data-tag-slug]');
+            if (!chip) return;
+            const slug = chip.dataset.tagSlug;
+            if (!slug) return;
+            saucepanDiscoveredTags.add(slug);
+            const label = formatSaucepanTag(slug);
+
+            if (e.shiftKey) {
+                saucepanActiveTags.delete(slug);
+                saucepanExcludedTags.add(slug);
+                showToast(`Excluded tag "${label}"`, 'info');
+            } else {
+                saucepanExcludedTags.delete(slug);
+                saucepanActiveTags.add(slug);
+                showToast(`Filtering by tag "${label}"`, 'info');
+            }
+            updateTagsButton();
+            renderSaucepanTagsList(document.getElementById('saucepanTagsSearchInput')?.value || '');
+            closePreviewModal();
+            if (saucepanViewMode === 'following') switchSaucepanViewMode('browse');
+            if (saucepanBrowseMode === 'creator') clearCreatorFilter(true);
+            saucepanCurrentPage = 1;
+            loadCharacters(false);
+        });
+    }
+
     const galleryGrid = document.getElementById('saucepanCharGalleryGrid');
     if (galleryGrid) {
         galleryGrid.addEventListener('click', (e) => {
@@ -1897,6 +2523,10 @@ function ensureModalEventsAttached() {
             const handle = getCreatorName(saucepanSelectedChar);
             if (handle) {
                 closePreviewModal();
+                if (saucepanViewMode === 'following') {
+                    _saucepanReturnToFollowing = true;
+                    switchSaucepanViewMode('browse');
+                }
                 browseCreator(handle);
             }
         });
@@ -1961,7 +2591,76 @@ class SaucepanBrowseView extends BrowseView {
             const creatorEl = card.querySelector('.browse-card-creator-link');
             const creatorName = creatorEl?.dataset.author || creatorEl?.textContent || '';
             return isCharInLocalLibrary({ character_id: id, name, creator_name: creatorName });
-        }, ['saucepanGrid']);
+        }, ['saucepanGrid', 'saucepanFollowingGrid']);
+    }
+
+    // -- Following Manager --
+
+    get supportsFollowingManager() { return true; }
+    get hasModeToggle() { return true; }
+
+    async getFollowedCreators() {
+        loadSaucepanFollowedCreators();
+        return saucepanFollowedCreators.map((c, i) => ({
+            id: c.id,
+            name: c.name,
+            handle: c.handle,
+            username: c.handle,
+            followedAt: i,
+        }));
+    }
+
+    async followCreator(query) {
+        if (!query) return null;
+        let handle = String(query).trim();
+        const urlMatch = handle.match(/saucepan\.ai\/@?([A-Za-z0-9_.-]+)/i);
+        if (urlMatch) handle = urlMatch[1];
+        handle = handle.replace(/^@/, '').trim();
+        if (!handle) return null;
+
+        if (isSaucepanCreatorFollowed(handle)) {
+            showToast('Already following this creator', 'info');
+            return null;
+        }
+
+        try {
+            const data = await fetchSaucepanCompanionsOfUser(handle);
+            const list = data?.characters || [];
+            if (list.length === 0) {
+                showToast(`Saucepan creator "${handle}" not found or has no companions`, 'warning');
+                return null;
+            }
+            const resolvedHandle = getCreatorName(list[0]) || handle;
+            followSaucepanCreatorLocal(resolvedHandle, resolvedHandle);
+            if (saucepanViewMode === 'following') {
+                saucepanFollowingCharacters = [];
+                loadSaucepanFollowingCharacters(true);
+            }
+            return { id: resolvedHandle.toLowerCase(), name: resolvedHandle };
+        } catch (e) {
+            debugLog('[SaucepanFollowing] Follow lookup failed:', e.message);
+            showToast('Failed to look up Saucepan creator', 'error');
+            return null;
+        }
+    }
+
+    async unfollowCreator(id) {
+        unfollowSaucepanCreatorLocal(id);
+        return true;
+    }
+
+    browseCreatorFromManager(creator) {
+        _saucepanReturnToFollowing = true;
+        switchSaucepanViewMode('browse');
+        browseCreator(creator.handle || creator.name);
+    }
+
+    getFollowingManagerSortOptions() {
+        return [
+            { value: 'name_asc', label: 'Name A-Z' },
+            { value: 'name_desc', label: 'Name Z-A' },
+            { value: 'recent', label: 'Recently Added' },
+        ];
     }
 
     // -- Mobile / registry contract --
@@ -1970,16 +2669,20 @@ class SaucepanBrowseView extends BrowseView {
 
     closePreview() { closePreviewModal(); }
 
-    _getImageGridIds() { return ['saucepanGrid']; }
+    _getImageGridIds() { return ['saucepanGrid', 'saucepanFollowingGrid']; }
 
     get mobileFilterIds() {
         return {
             sort: 'saucepanSortSelect',
+            timelineSort: 'saucepanFollowingSortSelect',
             tags: 'saucepanTagsBtn',
             fandoms: 'saucepanFandomsBtn',
             filters: 'saucepanFiltersBtn',
             nsfw: 'saucepanNsfwToggle',
             refresh: 'saucepanRefreshBtn',
+            modeBrowseSelector: '.chub-view-btn[data-saucepan-view="browse"]',
+            modeFollowSelector: '.chub-view-btn[data-saucepan-view="following"]',
+            modeBtnClass: 'chub-view-btn',
         };
     }
 
@@ -1990,8 +2693,17 @@ class SaucepanBrowseView extends BrowseView {
                 { value: 'saucepan_trending', label: 'Trending' },
                 { value: 'saucepan_popular', label: 'Popular' },
             ],
-            followingSortOptions: [],
-            viewModes: [],
+            followingSortOptions: [
+                { value: 'newest', label: 'Newest' },
+                { value: 'oldest', label: 'Oldest' },
+                { value: 'chats', label: 'Most Chats' },
+                { value: 'favorites', label: 'Most Favorites' },
+                { value: 'name_asc', label: 'Name A–Z' },
+            ],
+            viewModes: [
+                { value: 'browse', label: 'Browse' },
+                { value: 'following', label: 'Following' },
+            ],
         };
     }
 
@@ -2006,10 +2718,18 @@ class SaucepanBrowseView extends BrowseView {
     // -- Infinite scroll --
 
     canLoadMore() {
-        return saucepanHasMore && !saucepanIsLoading;
+        if (saucepanViewMode === 'following') {
+            return saucepanFollowingDisplayLimit < saucepanFollowingFiltered.length;
+        }
+        return saucepanHasMore && !saucepanIsLoading && saucepanViewMode === 'browse';
     }
 
     loadMore() {
+        if (saucepanViewMode === 'following') {
+            saucepanFollowingDisplayLimit += 60;
+            renderSaucepanFollowing(true);
+            return;
+        }
         if (saucepanIsLoading) return;
         saucepanAutoTopUps = 0;
         saucepanTopUpVisible = 0;
@@ -2022,10 +2742,30 @@ class SaucepanBrowseView extends BrowseView {
 
     renderFilterBar() {
         return `
+            <!-- Mode Toggle -->
+            <div class="chub-view-toggle">
+                <button class="chub-view-btn active" data-saucepan-view="browse" title="Browse all companions">
+                    <i class="fa-solid fa-compass"></i> <span>Browse</span>
+                </button>
+                <button class="chub-view-btn" data-saucepan-view="following" title="Companions from creators you follow">
+                    <i class="fa-solid fa-users"></i> <span>Following</span>
+                </button>
+            </div>
+
             <!-- Sort -->
-            <div class="browse-sort-container">
+            <div class="browse-sort-container saucepan-sort-wrap">
                 <select id="saucepanSortSelect" class="glass-select" title="Sort order">
                     ${buildSortOptionsHtml(saucepanSortMode)}
+                </select>
+                <button id="saucepanSortDirBtn" class="glass-btn icon-only saucepan-sort-dir-btn" title="Sort direction: Descending (click for Ascending)">
+                    <i class="fa-solid fa-arrow-down-wide-short"></i>
+                </button>
+                <select id="saucepanFollowingSortSelect" class="glass-select hidden" title="Sort following timeline">
+                    <option value="newest" selected>🆕 Newest</option>
+                    <option value="oldest">🕐 Oldest</option>
+                    <option value="chats">💬 Most Chats</option>
+                    <option value="favorites">❤️ Most Favorites</option>
+                    <option value="name_asc">📝 Name A–Z</option>
                 </select>
             </div>
 
@@ -2037,6 +2777,7 @@ class SaucepanBrowseView extends BrowseView {
                 <div id="saucepanTagsDropdown" class="dropdown-menu browse-tags-dropdown hidden">
                     <div class="browse-tags-search-row">
                         <input type="search" id="saucepanTagsSearchInput" placeholder="Search tags..." autocomplete="one-time-code">
+                        <button id="saucepanTagsMatchModeBtn" class="glass-btn saucepan-match-mode-btn active" title="Matching ALL included tags (click to match ANY)">ALL</button>
                         <button id="saucepanTagsClearBtn" class="glass-btn icon-only" title="Clear all tag filters">
                             <i class="fa-solid fa-rotate-left"></i>
                         </button>
@@ -2053,6 +2794,7 @@ class SaucepanBrowseView extends BrowseView {
                 <div id="saucepanFandomsDropdown" class="dropdown-menu browse-tags-dropdown hidden">
                     <div class="browse-tags-search-row">
                         <input type="search" id="saucepanFandomsSearchInput" placeholder="Search fandoms..." autocomplete="one-time-code">
+                        <button id="saucepanFandomsMatchModeBtn" class="glass-btn saucepan-match-mode-btn" title="Matching ANY included fandom (click to match ALL)">ANY</button>
                         <button id="saucepanFandomsClearBtn" class="glass-btn icon-only" title="Clear all fandom filters">
                             <i class="fa-solid fa-rotate-left"></i>
                         </button>
@@ -2066,13 +2808,34 @@ class SaucepanBrowseView extends BrowseView {
                 <button id="saucepanFiltersBtn" class="glass-btn" title="Filter by character features">
                     <i class="fa-solid fa-sliders"></i> <span>Features</span>
                 </button>
-                <div id="saucepanFiltersDropdown" class="dropdown-menu browse-features-dropdown hidden" style="width: 260px;">
+                <div id="saucepanFiltersDropdown" class="dropdown-menu browse-features-dropdown hidden" style="width: 270px;">
                     <div class="dropdown-section-title">Library:</div>
                     <label class="filter-checkbox"><input type="checkbox" id="saucepanFilterHideOwned"> <i class="fa-solid fa-check"></i> Hide Owned Characters</label>
                     <label class="filter-checkbox"><input type="checkbox" id="saucepanFilterHidePossible"> <i class="fa-solid fa-check" style="color: #f0a500;"></i> Hide Possible Matches</label>
+                    <div class="dropdown-section-title">Card Features:</div>
+                    <label class="filter-checkbox"><input type="checkbox" id="saucepanFilterHasGallery"> <i class="fa-solid fa-images"></i> Has Gallery</label>
+                    <label class="filter-checkbox"><input type="checkbox" id="saucepanFilterMultiGreeting"> <i class="fa-solid fa-comments"></i> Multi-Greeting</label>
+                    <label class="filter-checkbox"><input type="checkbox" id="saucepanFilterHasLorebook"> <i class="fa-solid fa-book"></i> Has Lorebook</label>
                     <div class="dropdown-section-title">Content:</div>
                     <label class="filter-checkbox" title="Exclude gore, noncon, self-harm and other extreme-content tags (Saucepan's default content-warning list)"><input type="checkbox" id="saucepanHideExtreme"> <i class="fa-solid fa-triangle-exclamation" style="color: var(--cl-error-bright);"></i> Hide Extreme Content</label>
                     <label class="filter-checkbox" title="Also list characters whose definition is locked by the creator; these can only be imported as incomplete cards"><input type="checkbox" id="saucepanShowLocked"> <i class="fa-solid fa-lock"></i> Show Locked Definitions</label>
+                    <div class="saucepan-filter-select-row">
+                        <label for="saucepanPostedWithin"><i class="fa-solid fa-calendar-days"></i> Posted</label>
+                        <select id="saucepanPostedWithin" class="glass-select saucepan-filter-select">
+                            <option value="">Any time</option>
+                            <option value="24h">Last 24h</option>
+                            <option value="7d">Last 7 days</option>
+                            <option value="30d">Last 30 days</option>
+                        </select>
+                    </div>
+                    <div class="saucepan-filter-select-row" id="saucepanExtraSpicyRow">
+                        <label for="saucepanExtraSpicy"><i class="fa-solid fa-pepper-hot"></i> Extra Spicy</label>
+                        <select id="saucepanExtraSpicy" class="glass-select saucepan-filter-select">
+                            <option value="all">All</option>
+                            <option value="exclude">Exclude Extra Spicy</option>
+                            <option value="only">Extra Spicy Only</option>
+                        </select>
+                    </div>
                 </div>
             </div>
 
@@ -2125,6 +2888,9 @@ class SaucepanBrowseView extends BrowseView {
                         <select id="saucepanCreatorSortSelect" class="glass-select" title="Sort creator's characters">
                             ${CREATOR_SORT_OPTIONS.map(o => `<option value="${o.value}">${o.label}</option>`).join('')}
                         </select>
+                        <button id="saucepanFollowCreatorBtn" class="glass-btn" title="Follow this creator" style="display: none;">
+                            <i class="fa-regular fa-heart"></i> <span>Follow</span>
+                        </button>
                         <button id="saucepanClearCreatorBtn" class="glass-btn icon-only" title="Clear creator filter">
                             <i class="fa-solid fa-times"></i>
                         </button>
@@ -2137,6 +2903,29 @@ class SaucepanBrowseView extends BrowseView {
                 <!-- Load More -->
                 <div class="browse-load-more" id="saucepanLoadMore" style="display: none;">
                     <button id="saucepanLoadMoreBtn" class="glass-btn">
+                        <i class="fa-solid fa-plus"></i> Load More
+                    </button>
+                </div>
+            </div>
+
+            <!-- Following Section -->
+            <div id="saucepanFollowingSection" class="browse-section hidden">
+                <div class="chub-timeline-header">
+                    <div class="chub-timeline-header-left">
+                        <h3><i class="fa-solid fa-clock"></i> Timeline</h3>
+                        <p>Companions from Saucepan creators you follow</p>
+                    </div>
+                    <div class="chub-timeline-header-right">
+                        <button class="follow-mgr-toggle-btn glass-btn" id="saucepanFollowMgrToggle"
+                                title="Manage followed creators">
+                            <i class="fa-solid fa-users-gear"></i> Manage
+                        </button>
+                    </div>
+                </div>
+                ${this.renderFollowingManagerPanel()}
+                <div id="saucepanFollowingGrid" class="browse-grid"></div>
+                <div class="browse-load-more" id="saucepanFollowingLoadMore" style="display: none;">
+                    <button id="saucepanFollowingLoadMoreBtn" class="glass-btn">
                         <i class="fa-solid fa-plus"></i> Load More
                     </button>
                 </div>
@@ -2161,6 +2950,9 @@ class SaucepanBrowseView extends BrowseView {
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="saucepanCopyUrlBtn" class="action-btn secondary icon-only" title="Copy character URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="saucepanOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on Saucepan">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -2192,6 +2984,10 @@ class SaucepanBrowseView extends BrowseView {
                         <div class="browse-stat" id="saucepanCharGreetingsStat" style="display: none;">
                             <i class="fa-solid fa-comment-dots"></i>
                             <span id="saucepanCharGreetingsCount">0</span> greetings
+                        </div>
+                        <div class="browse-stat" id="saucepanCharLorebookStat" style="display: none;">
+                            <i class="fa-solid fa-book"></i>
+                            <span id="saucepanCharLorebookCount">0</span> lorebooks
                         </div>
                         <div class="browse-stat">
                             <i class="fa-solid fa-calendar"></i>
@@ -2271,6 +3067,7 @@ class SaucepanBrowseView extends BrowseView {
 
     init() {
         super.init();
+        loadSaucepanFollowedCreators();
         this.buildLocalLibraryLookup();
         initSaucepanView();
         const grid = document.getElementById('saucepanGrid');
@@ -2281,10 +3078,19 @@ class SaucepanBrowseView extends BrowseView {
     }
 
     applyDefaults(defaults) {
+        if (defaults?.view === 'following') {
+            switchSaucepanViewMode('following');
+        }
         if (defaults?.sort) {
-            saucepanSortMode = defaults.sort;
-            const el = document.getElementById('saucepanSortSelect');
-            if (el) { el.value = defaults.sort; el._customSelect?.refresh?.(); }
+            if (saucepanViewMode === 'following') {
+                saucepanFollowingSort = defaults.sort;
+                const el = document.getElementById('saucepanFollowingSortSelect');
+                if (el) { el.value = defaults.sort; el._customSelect?.refresh?.(); }
+            } else {
+                saucepanSortMode = defaults.sort;
+                const el = document.getElementById('saucepanSortSelect');
+                if (el) { el.value = defaults.sort; el._customSelect?.refresh?.(); }
+            }
         }
         if (defaults?.hideOwned) {
             saucepanFilterHideOwned = true;
@@ -2316,6 +3122,10 @@ class SaucepanBrowseView extends BrowseView {
             saucepanCreatorSortMode = 'chat_count';
             saucepanSearchQuery = '';
             saucepanSortMode = 'saucepan_new';
+            saucepanViewMode = 'browse';
+            saucepanFollowingCharacters = [];
+            saucepanFollowingFiltered = [];
+            saucepanFollowingDisplayLimit = 60;
             saucepanActiveTags.clear();
             saucepanExcludedTags.clear();
             saucepanActiveFandoms.clear();
@@ -2327,7 +3137,9 @@ class SaucepanBrowseView extends BrowseView {
         delegatesInitialized = true;
         this.buildLocalLibraryLookup();
         const grid = document.getElementById('saucepanGrid');
-        if (saucepanCharacters.length === 0) {
+        if (saucepanViewMode === 'following') {
+            if (saucepanFollowingCharacters.length === 0) loadSaucepanFollowingCharacters(false);
+        } else if (saucepanCharacters.length === 0) {
             loadCharacters(false);
         } else if (grid && grid.children.length === 0) {
             saucepanGridRenderedCount = 0;

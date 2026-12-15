@@ -3,7 +3,7 @@
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
 import { isJanitorBridgeAvailable, warmJanitorClearance } from '../janitor-bridge.js';
-import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError, copyTextToClipboard } from '../provider-utils.js';
 import {
     JANNY_IMAGE_BASE,
     JANNY_SITE_BASE,
@@ -52,7 +52,8 @@ let jannyHasMore = true;
 let jannyIsLoading = false;
 let jannyLoadToken = 0;
 let jannyCurrentSearch = '';
-let jannyNsfwEnabled = false;
+/** @type {'sfw'|'all'|'nsfw'} 3-state content mode */
+let jannyContentMode = 'sfw';
 let jannySortMode = 'newest';
 let jannySelectedChar = null;
 let jannyGridRenderedCount = 0;
@@ -65,27 +66,77 @@ let jannyFilterHideOwned = false;
 let jannyFilterHidePossible = false;
 /** @type {Set<number>} Active include tag IDs */
 let jannyIncludeTags = new Set();
+/** @type {Set<number>} Active exclude tag IDs */
+let jannyExcludeTags = new Set();
+/** @type {Record<string, number>} Live facetDistribution.tagIds from MeiliSearch */
+let jannyTagFacets = {};
 let jannyAuthorFilter = null;
 
+// View mode & local following state
+let jannyViewMode = 'browse';
+let jannyFollowedCreators = [];
+let jannyFollowingCharacters = [];
+let jannyFollowingFiltered = [];
+let jannyFollowingLoading = false;
+let jannyFollowingSort = 'newest';
+let jannyFollowingDisplayLimit = 60;
+let _jannyReturnToFollowing = false;
+
 let view; // module-scoped BrowseView instance reference (set once in constructor)
+
+const TAG_NAME_TO_ID = new Map(
+    Object.entries(TAG_MAP).map(([id, name]) => [name.toLowerCase(), Number(id)])
+);
+
+function parseJannyContentMode(raw) {
+    if (raw === 'nsfw') return 'nsfw';
+    if (raw === true || raw === 'all') return 'all';
+    return 'sfw';
+}
+
+function getServerAndClientExcludeTags() {
+    const persistent = getProviderExcludeTags('janny') || [];
+    const serverIds = new Set(jannyExcludeTags);
+    const clientOnlyNames = [];
+    for (const raw of persistent) {
+        const lower = String(raw || '').trim().toLowerCase();
+        if (!lower) continue;
+        const id = TAG_NAME_TO_ID.get(lower);
+        if (id != null) {
+            serverIds.add(id);
+        } else {
+            clientOnlyNames.push(lower);
+        }
+    }
+    return { serverIds, clientOnlyNames };
+}
 
 // ========================================
 // SEARCH API
 // ========================================
 
-async function searchJanny(opts = {}) {
-    const { search = '', page = 1, limit = 80, sort = 'newest' } = opts;
-
-    // Build MeiliSearch filter array from state
+function buildJannyFilters({ includeTags = jannyIncludeTags } = {}) {
     const filters = [];
     filters.push(`totalToken >= ${jannyMinTokens}`);
     filters.push(`totalToken <= ${jannyMaxTokens}`);
-    if (!jannyNsfwEnabled) filters.push('isNsfw = false');
+    if (jannyContentMode === 'sfw') filters.push('isNsfw = false');
+    else if (jannyContentMode === 'nsfw') filters.push('isNsfw = true');
     if (!jannyShowLowQuality) filters.push('isLowQuality = false');
-    if (jannyIncludeTags.size > 0) {
-        const tagClauses = [...jannyIncludeTags].map(id => `tagIds = ${id}`);
+    if (includeTags.size > 0) {
+        const tagClauses = [...includeTags].map(id => `tagIds = ${id}`);
         filters.push(tagClauses.join(' AND '));
     }
+    const { serverIds } = getServerAndClientExcludeTags();
+    for (const id of serverIds) {
+        if (!includeTags.has(id)) filters.push(`tagIds != ${id}`);
+    }
+    return filters;
+}
+
+async function searchJanny(opts = {}) {
+    const { search = '', page = 1, limit = 80, sort = 'newest' } = opts;
+
+    const filters = buildJannyFilters();
 
     // MeiliSearch sort
     const sortMap = {
@@ -310,13 +361,21 @@ async function loadCharacters(append = false) {
         let hits = result?.hits || [];
         const totalPages = result?.totalPages || 1;
 
-        // Client-side: persistent exclude tags from settings
-        const jannyPersistentExclude = getProviderExcludeTags('janny');
-        if (jannyPersistentExclude.length > 0) {
-            const lowerExclude = jannyPersistentExclude.map(t => t.toLowerCase());
+        // Capture live MeiliSearch tag facet counts and refresh tag picker if open
+        if (result?.facetDistribution?.tagIds) {
+            jannyTagFacets = result.facetDistribution.tagIds;
+            const tagsDropdown = document.getElementById('jannyTagsDropdown');
+            if (tagsDropdown && !tagsDropdown.classList.contains('hidden')) {
+                renderTagsList(document.getElementById('jannyTagsSearchInput')?.value || '');
+            }
+        }
+
+        // Client-side: only persistent exclude tags that didn't map to a MeiliSearch tagId
+        const { clientOnlyNames } = getServerAndClientExcludeTags();
+        if (clientOnlyNames.length > 0) {
             hits = hits.filter(h => {
                 const names = resolveTagNames(h.tagIds).map(n => n.toLowerCase());
-                return !lowerExclude.some(et => names.includes(et));
+                return !clientOnlyNames.some(et => names.includes(et));
             });
         }
 
@@ -329,7 +388,7 @@ async function loadCharacters(append = false) {
         }
 
         // Auto-fetch when client-side filters remove too many results
-        const hasClientFilters = jannyFilterHideOwned || jannyFilterHidePossible || jannyPersistentExclude.length > 0;
+        const hasClientFilters = jannyFilterHideOwned || jannyFilterHidePossible || clientOnlyNames.length > 0;
         if (hasClientFilters && jannyCurrentPage < totalPages) {
             let autoFetches = 0;
             while (hits.length < 80 && jannyCurrentPage < totalPages && autoFetches < 3 && delegatesInitialized) {
@@ -344,11 +403,10 @@ async function loadCharacters(append = false) {
                 if (thisToken !== jannyLoadToken || !delegatesInitialized) return;
                 const moreResult = moreData?.results?.[0];
                 let moreHits = moreResult?.hits || [];
-                if (jannyPersistentExclude.length > 0) {
-                    const lowerExclude = jannyPersistentExclude.map(t => t.toLowerCase());
+                if (clientOnlyNames.length > 0) {
                     moreHits = moreHits.filter(h => {
                         const names = resolveTagNames(h.tagIds).map(n => n.toLowerCase());
-                        return !lowerExclude.some(et => names.includes(et));
+                        return !clientOnlyNames.some(et => names.includes(et));
                     });
                 }
                 if (jannyFilterHideOwned) moreHits = moreHits.filter(h => !isCharInLocalLibrary(h));
@@ -392,7 +450,7 @@ async function loadCharacters(append = false) {
                 provider: 'janny',
                 error: err,
                 message: `Search failed: ${err.message}`,
-                flags: { nsfw: jannyNsfwEnabled },
+                flags: { contentMode: jannyContentMode },
                 retry: () => loadCharacters(false),
             });
         }
@@ -449,9 +507,14 @@ function openPreviewModal(hit) {
     document.getElementById('jannyCharTokens').textContent = tokens;
     document.getElementById('jannyCharDate').textContent = createdDate || 'Unknown';
 
-    // Tags
+    // Tags (clickable: click to include, Shift+click to exclude)
     const tagsEl = document.getElementById('jannyCharTags');
-    tagsEl.innerHTML = tags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+    const tagPairs = Array.isArray(hit.tagIds) && hit.tagIds.length > 0
+        ? hit.tagIds.map(id => ({ id: Number(id), name: TAG_MAP[id] || `Tag ${id}` }))
+        : tags.map(t => ({ id: TAG_NAME_TO_ID.get(t.toLowerCase()) || 0, name: t }));
+    tagsEl.innerHTML = tagPairs.map(t =>
+        `<span class="browse-tag clickable" style="cursor:pointer;" data-tag-id="${t.id}" data-tag-name="${escapeHtml(t.name)}" title="Click to include tag · Shift+Click to exclude">${escapeHtml(t.name)}</span>`
+    ).join('');
     requestAnimationFrame(() => applyTagsClamp(tagsEl));
 
     // Creator's Notes (website description - may include inline images from ella.janitorai.com)
@@ -483,6 +546,8 @@ function openPreviewModal(hit) {
 
     // Import button state
     const importBtn = document.getElementById('jannyImportBtn');
+    delete importBtn.dataset.stubOnly;
+    importBtn.title = 'Download to SillyTavern';
     if (inLibrary) {
         importBtn.innerHTML = '<i class="fa-solid fa-check"></i> In Library';
         importBtn.classList.add('secondary');
@@ -527,6 +592,22 @@ async function fetchAndPopulateDetails(hit, token) {
         // Stale check - user may have opened a different card
         if (token !== jannyDetailFetchToken) return;
 
+        const markStubImportState = () => {
+            ['jannyCharScenarioSection', 'jannyCharFirstMsgSection', 'jannyCharExamplesSection'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.style.display = 'none';
+            });
+            const importBtn = document.getElementById('jannyImportBtn');
+            if (importBtn) {
+                importBtn.dataset.stubOnly = '1';
+                importBtn.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Import Stub Only';
+                importBtn.classList.remove('primary', 'secondary');
+                importBtn.classList.add('warning');
+                importBtn.title = 'Full definition could not be loaded — click to confirm importing metadata stub only';
+                importBtn.disabled = false;
+            }
+        };
+
         if (!charData) {
             const descSection = document.getElementById('jannyCharDescriptionSection');
             const descEl = document.getElementById('jannyCharDescription');
@@ -534,8 +615,9 @@ async function fetchAndPopulateDetails(hit, token) {
                 descSection.style.display = 'block';
                 descEl.innerHTML = isJanitorBridgeAvailable()
                     ? '<em style="color: var(--text-secondary, #888)">JannyAI\'s Cloudflare wall blocked the definition fetch. Your Cloudflare pass may have expired: open jannyai.com in this browser, let it load, then reopen this preview. Importing now would save a card with no definition or greeting.</em>'
-                    : '<em style="color: var(--text-secondary, #888)">JannyAI now Cloudflare-gates card definitions. Install or update the companion userscript (extras/cl-janitor-bridge.user.js) for reliable access. Importing without it would save a card with no definition or greeting.</em>';
+                    : '<em style="color: var(--text-secondary, #888)">JannyAI now Cloudflare-gates card definitions. Install or update the companion userscript (extras/cl-janitor-bridge.user.js) or cl-helper plugin for reliable access. Importing without it would save a card with no definition or greeting.</em>';
             }
+            markStubImportState();
             return;
         }
 
@@ -603,6 +685,19 @@ async function fetchAndPopulateDetails(hit, token) {
         if (token === jannyDetailFetchToken) {
             const descEl = document.getElementById('jannyCharDescription');
             if (descEl) descEl.innerHTML = '<em style="color: var(--text-secondary, #888)">Could not load character definition. Importing now would save a card with no definition or greeting; retry before importing.</em>';
+            ['jannyCharScenarioSection', 'jannyCharFirstMsgSection', 'jannyCharExamplesSection'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.style.display = 'none';
+            });
+            const importBtn = document.getElementById('jannyImportBtn');
+            if (importBtn) {
+                importBtn.dataset.stubOnly = '1';
+                importBtn.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Import Stub Only';
+                importBtn.classList.remove('primary', 'secondary');
+                importBtn.classList.add('warning');
+                importBtn.title = 'Full definition could not be loaded — click to confirm importing metadata stub only';
+                importBtn.disabled = false;
+            }
         }
     }
 }
@@ -612,6 +707,8 @@ function cleanupJannyCharModal() {
     CoreAPI.setBrowseAltGreetings(null);
     const creatorEl = document.getElementById('jannyCharCreator');
     if (creatorEl) creatorEl.textContent = '';
+    const descEl = document.getElementById('jannyCharDescription');
+    if (descEl) cleanupCreatorNotesContainer(descEl);
     const sectionIds = [
         'jannyCharDescription',
         'jannyCharScenario',
@@ -759,35 +856,43 @@ async function importCharacter(charData) {
 }
 
 function markCardAsImported(charId) {
-    const grid = document.getElementById('jannyGrid');
-    if (!grid) return;
-    const card = grid.querySelector(`[data-janny-id="${CSS.escape(String(charId))}"]`);
-    if (!card) return;
-    card.classList.add('in-library');
-    card.classList.remove('possible-library');
-    let badgesEl = card.querySelector('.browse-feature-badges');
-    if (!badgesEl) {
-        const imgWrap = card.querySelector('.browse-card-image');
-        if (imgWrap) {
-            imgWrap.insertAdjacentHTML('beforeend', '<div class="browse-feature-badges"></div>');
-            badgesEl = imgWrap.querySelector('.browse-feature-badges');
+    for (const gridId of ['jannyGrid', 'jannyFollowingGrid']) {
+        const grid = document.getElementById(gridId);
+        if (!grid) continue;
+        const card = grid.querySelector(`[data-janny-id="${CSS.escape(String(charId))}"]`);
+        if (!card) continue;
+        card.classList.add('in-library');
+        card.classList.remove('possible-library');
+        let badgesEl = card.querySelector('.browse-feature-badges');
+        if (!badgesEl) {
+            const imgWrap = card.querySelector('.browse-card-image');
+            if (imgWrap) {
+                imgWrap.insertAdjacentHTML('beforeend', '<div class="browse-feature-badges"></div>');
+                badgesEl = imgWrap.querySelector('.browse-feature-badges');
+            }
         }
-    }
-    if (badgesEl) {
-        badgesEl.querySelector('.possible-library')?.remove();
-        if (!badgesEl.querySelector('.in-library')) {
-            badgesEl.insertAdjacentHTML('afterbegin', '<span class="browse-feature-badge in-library" title="In Your Library"><i class="fa-solid fa-check"></i></span>');
+        if (badgesEl) {
+            badgesEl.querySelector('.possible-library')?.remove();
+            if (!badgesEl.querySelector('.in-library')) {
+                badgesEl.insertAdjacentHTML('afterbegin', '<span class="browse-feature-badge in-library" title="In Your Library"><i class="fa-solid fa-check"></i></span>');
+            }
         }
     }
 }
 
 // ========================================
-// TAGS RENDERING
+// TAGS RENDERING (Tri-State + Live Facet Counts)
 // ========================================
 
 const ALL_TAGS = Object.entries(TAG_MAP)
     .map(([id, name]) => ({ id: Number(id), name }))
     .sort((a, b) => a.name.localeCompare(b.name));
+
+function getTagState(tagId) {
+    if (jannyIncludeTags.has(tagId)) return 'include';
+    if (jannyExcludeTags.has(tagId)) return 'exclude';
+    return 'neutral';
+}
 
 function renderTagsList(filter = '') {
     const container = document.getElementById('jannyTagsList');
@@ -802,31 +907,49 @@ function renderTagsList(filter = '') {
         return;
     }
 
+    const hasFacets = Object.keys(jannyTagFacets).length > 0;
+
     container.innerHTML = filtered.map(tag => {
-        const included = jannyIncludeTags.has(tag.id);
-        const stateClass = included ? 'state-include' : 'state-neutral';
-        const stateIcon = included ? '<i class="fa-solid fa-plus"></i>' : '';
-        const stateTitle = included ? 'Included (click to remove)' : 'Click to include';
+        const state = getTagState(tag.id);
+        const stateClass = state === 'include' ? 'state-include' : state === 'exclude' ? 'state-exclude' : 'state-neutral';
+        const stateIcon = state === 'include'
+            ? '<i class="fa-solid fa-plus"></i>'
+            : state === 'exclude'
+                ? '<i class="fa-solid fa-minus"></i>'
+                : '';
+        const stateTitle = state === 'include'
+            ? 'Included (click to exclude)'
+            : state === 'exclude'
+                ? 'Excluded (click to clear)'
+                : 'Click to include';
+        const facetCount = hasFacets ? (jannyTagFacets[String(tag.id)] ?? 0) : null;
+        const countHtml = facetCount != null ? ` <span class="tag-count" style="opacity:0.6;font-size:0.85em;">(${formatNumber(facetCount)})</span>` : '';
         return `
             <div class="browse-tag-filter-item" data-tag-id="${tag.id}">
                 <button class="browse-tag-state-btn ${stateClass}" title="${stateTitle}">${stateIcon}</button>
-                <span class="tag-label">${escapeHtml(tag.name)}</span>
+                <span class="tag-label">${escapeHtml(tag.name)}${countHtml}</span>
             </div>
         `;
     }).join('');
 
-    // Bind click handlers on tag items
+    // Bind tri-state click handlers on tag items (neutral -> include -> exclude -> neutral)
     container.querySelectorAll('.browse-tag-filter-item').forEach(item => {
         const tagId = Number(item.dataset.tagId);
         const stateBtn = item.querySelector('.browse-tag-state-btn');
 
         item.addEventListener('click', () => {
-            if (jannyIncludeTags.has(tagId)) {
-                jannyIncludeTags.delete(tagId);
-            } else {
+            const current = getTagState(tagId);
+            if (current === 'neutral') {
                 jannyIncludeTags.add(tagId);
+                jannyExcludeTags.delete(tagId);
+            } else if (current === 'include') {
+                jannyIncludeTags.delete(tagId);
+                jannyExcludeTags.add(tagId);
+            } else {
+                jannyIncludeTags.delete(tagId);
+                jannyExcludeTags.delete(tagId);
             }
-            cycleTagState(stateBtn, jannyIncludeTags.has(tagId));
+            cycleTagState(stateBtn, getTagState(tagId));
             updateJannyTagsButton();
             jannyCurrentPage = 1;
             loadCharacters(false);
@@ -834,12 +957,16 @@ function renderTagsList(filter = '') {
     });
 }
 
-function cycleTagState(btn, included) {
+function cycleTagState(btn, state) {
     btn.className = 'browse-tag-state-btn';
-    if (included) {
+    if (state === 'include') {
         btn.classList.add('state-include');
         btn.innerHTML = '<i class="fa-solid fa-plus"></i>';
-        btn.title = 'Included (click to remove)';
+        btn.title = 'Included (click to exclude)';
+    } else if (state === 'exclude') {
+        btn.classList.add('state-exclude');
+        btn.innerHTML = '<i class="fa-solid fa-minus"></i>';
+        btn.title = 'Excluded (click to clear)';
     } else {
         btn.classList.add('state-neutral');
         btn.innerHTML = '';
@@ -852,7 +979,7 @@ function updateJannyTagsButton() {
     const label = document.getElementById('jannyTagsBtnLabel');
     if (!btn) return;
 
-    const count = jannyIncludeTags.size;
+    const count = jannyIncludeTags.size + jannyExcludeTags.size;
     if (count > 0) {
         btn.classList.add('has-filters');
         if (label) label.innerHTML = `Tags <span class="tag-count">(${count})</span>`;
@@ -860,6 +987,244 @@ function updateJannyTagsButton() {
         btn.classList.remove('has-filters');
         if (label) label.textContent = 'Tags';
     }
+}
+
+// ========================================
+// LOCAL FOLLOWING (creators)
+// ========================================
+
+function loadJannyFollowedCreators() {
+    const saved = getSetting('jannyFollowedCreators');
+    jannyFollowedCreators = Array.isArray(saved)
+        ? saved.filter(c => c && (c.id || c.name)).map(c => ({
+            id: String(c.id || c.name).toLowerCase(),
+            name: String(c.name || c.id),
+            creatorId: c.creatorId || null,
+        }))
+        : [];
+}
+
+function saveJannyFollowedCreators() {
+    setSetting('jannyFollowedCreators', jannyFollowedCreators);
+}
+
+function isJannyCreatorFollowed(nameOrId) {
+    const key = String(nameOrId || '').trim().toLowerCase();
+    if (!key) return false;
+    return jannyFollowedCreators.some(c => c.id === key || c.name.toLowerCase() === key);
+}
+
+function followJannyCreatorLocal(name, creatorId = null) {
+    const cleanName = String(name || '').trim().replace(/^@/, '');
+    if (!cleanName) return false;
+    const key = cleanName.toLowerCase();
+    if (isJannyCreatorFollowed(key)) return false;
+    jannyFollowedCreators.push({ id: key, name: cleanName, creatorId: creatorId || null });
+    saveJannyFollowedCreators();
+    updateJannyFollowBtn();
+    showToast(`Following ${cleanName}`, 'success');
+    return true;
+}
+
+function unfollowJannyCreatorLocal(idOrName) {
+    const key = String(idOrName || '').trim().toLowerCase();
+    const idx = jannyFollowedCreators.findIndex(c => c.id === key || c.name.toLowerCase() === key);
+    if (idx === -1) return false;
+    const removed = jannyFollowedCreators[idx];
+    jannyFollowedCreators.splice(idx, 1);
+    saveJannyFollowedCreators();
+    updateJannyFollowBtn();
+    showToast(`Unfollowed ${removed.name}`, 'info');
+    if (jannyViewMode === 'following') {
+        jannyFollowingCharacters = jannyFollowingCharacters.filter(c => {
+            const cName = (c.creatorUsername || c._followedCreator || '').toLowerCase();
+            return cName !== removed.name.toLowerCase();
+        });
+        renderJannyFollowing(false);
+    }
+    return true;
+}
+
+function updateJannyFollowBtn() {
+    const btn = document.getElementById('jannyFollowAuthorBtn');
+    if (!btn) return;
+    if (!jannyAuthorFilter) {
+        btn.style.display = 'none';
+        return;
+    }
+    btn.style.display = '';
+    const followed = isJannyCreatorFollowed(jannyAuthorFilter);
+    btn.classList.toggle('active', followed);
+    btn.innerHTML = followed
+        ? '<i class="fa-solid fa-heart"></i> <span>Following</span>'
+        : '<i class="fa-regular fa-heart"></i> <span>Follow</span>';
+    btn.title = followed ? 'Unfollow this creator' : 'Follow this creator';
+}
+
+function switchJannyViewMode(mode) {
+    jannyViewMode = mode;
+    document.querySelectorAll('.chub-view-btn[data-janny-view]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.jannyView === mode);
+    });
+
+    const browseSection = document.getElementById('jannyBrowseSection');
+    const followingSection = document.getElementById('jannyFollowingSection');
+    const sortSelect = document.getElementById('jannySortSelect');
+    const followingSortSelect = document.getElementById('jannyFollowingSortSelect');
+    const tagsBtn = document.getElementById('jannyTagsBtn');
+
+    const sortWrap = sortSelect?.closest('.custom-select-container') || sortSelect;
+    const followSortWrap = followingSortSelect?.closest('.custom-select-container') || followingSortSelect;
+
+    if (mode === 'following') {
+        browseSection?.classList.add('hidden');
+        followingSection?.classList.remove('hidden');
+        sortWrap?.classList.add('hidden');
+        followSortWrap?.classList.remove('hidden');
+        if (tagsBtn) tagsBtn.style.display = 'none';
+        document.getElementById('jannyTagsDropdown')?.classList.add('hidden');
+        if (jannyFollowingCharacters.length === 0) {
+            loadJannyFollowingCharacters(false);
+        } else {
+            renderJannyFollowing(false);
+        }
+    } else {
+        followingSection?.classList.add('hidden');
+        browseSection?.classList.remove('hidden');
+        followSortWrap?.classList.add('hidden');
+        sortWrap?.classList.remove('hidden');
+        if (tagsBtn) tagsBtn.style.display = '';
+    }
+}
+
+async function loadJannyFollowingCharacters(force = false) {
+    if (jannyFollowingLoading) return;
+    const grid = document.getElementById('jannyFollowingGrid');
+    if (!grid) return;
+
+    loadJannyFollowedCreators();
+    if (jannyFollowedCreators.length === 0) {
+        jannyFollowingCharacters = [];
+        jannyFollowingFiltered = [];
+        grid.innerHTML = `
+            <div style="grid-column: 1 / -1; padding: 48px 20px; text-align: center; color: var(--text-muted);">
+                <i class="fa-solid fa-user-group" style="font-size: 2.2rem; opacity: 0.45;"></i>
+                <p style="margin-top: 12px; font-weight: 600;">No followed JannyAI creators yet</p>
+                <p style="margin-top: 6px; font-size: 0.9em;">Click a creator on any card and press <strong>Follow</strong>, or use <strong>Manage</strong> above to add creators.</p>
+            </div>
+        `;
+        const lm = document.getElementById('jannyFollowingLoadMore');
+        if (lm) lm.style.display = 'none';
+        return;
+    }
+
+    if (!force && jannyFollowingCharacters.length > 0) {
+        renderJannyFollowing(false);
+        return;
+    }
+
+    jannyFollowingLoading = true;
+    renderSkeletonGrid(grid);
+
+    try {
+        const filters = buildJannyFilters({ includeTags: new Set() });
+        const all = [];
+        const seen = new Set();
+        const BATCH_SIZE = 4;
+
+        for (let i = 0; i < jannyFollowedCreators.length; i += BATCH_SIZE) {
+            const batch = jannyFollowedCreators.slice(i, i + BATCH_SIZE);
+            const settled = await Promise.allSettled(batch.map(creator =>
+                meiliMultiSearch({
+                    search: creator.name,
+                    page: 1,
+                    limit: 40,
+                    filters,
+                    sort: ['createdAtStamp:desc'],
+                }).then(data => ({ creator, hits: data?.results?.[0]?.hits || [] }))
+            ));
+            for (const s of settled) {
+                if (s.status !== 'fulfilled') continue;
+                const { creator, hits } = s.value;
+                const targetLower = creator.name.toLowerCase();
+                for (const h of hits) {
+                    if (!h?.id || seen.has(h.id)) continue;
+                    // Prefer strict creator match when creatorUsername/creatorId is available
+                    const hitUser = (h.creatorUsername || '').toLowerCase();
+                    if (hitUser && hitUser !== targetLower) continue;
+                    if (creator.creatorId && h.creatorId && h.creatorId !== creator.creatorId) continue;
+                    seen.add(h.id);
+                    all.push({ ...h, _followedCreator: creator.name });
+                }
+            }
+        }
+
+        jannyFollowingCharacters = all;
+        jannyFollowingDisplayLimit = 60;
+        renderJannyFollowing(false);
+    } catch (err) {
+        console.error('[JannyBrowse] Following load failed:', err);
+        renderBrowseError(grid, {
+            provider: 'janny',
+            error: err,
+            view: 'following',
+            message: `Failed to load followed creators: ${err.message}`,
+            retry: () => loadJannyFollowingCharacters(true),
+        });
+    } finally {
+        jannyFollowingLoading = false;
+    }
+}
+
+function renderJannyFollowing(append = false) {
+    const grid = document.getElementById('jannyFollowingGrid');
+    if (!grid) return;
+
+    let list = [...jannyFollowingCharacters];
+    if (jannyContentMode === 'sfw') list = list.filter(h => !h.isNsfw);
+    else if (jannyContentMode === 'nsfw') list = list.filter(h => !!h.isNsfw);
+    if (jannyFilterHideOwned) list = list.filter(h => !isCharInLocalLibrary(h));
+    if (jannyFilterHidePossible) list = list.filter(h => !isCharPossibleMatchObj(h));
+
+    const { clientOnlyNames } = getServerAndClientExcludeTags();
+    if (clientOnlyNames.length > 0) {
+        list = list.filter(h => {
+            const names = resolveTagNames(h.tagIds).map(n => n.toLowerCase());
+            return !clientOnlyNames.some(et => names.includes(et));
+        });
+    }
+
+    list.sort((a, b) => {
+        if (jannyFollowingSort === 'oldest') return (a.createdAtStamp || 0) - (b.createdAtStamp || 0);
+        if (jannyFollowingSort === 'tokens_desc') return (b.totalToken || 0) - (a.totalToken || 0);
+        if (jannyFollowingSort === 'name_asc') return (a.name || '').localeCompare(b.name || '');
+        if (jannyFollowingSort === 'name_desc') return (b.name || '').localeCompare(a.name || '');
+        return (b.createdAtStamp || 0) - (a.createdAtStamp || 0);
+    });
+
+    jannyFollowingFiltered = list;
+    const slice = list.slice(0, jannyFollowingDisplayLimit);
+
+    if (slice.length === 0) {
+        grid.innerHTML = `
+            <div style="grid-column: 1 / -1; padding: 40px; text-align: center; color: var(--text-muted);">
+                <i class="fa-solid fa-ghost" style="font-size: 2rem; opacity: 0.5;"></i>
+                <p style="margin-top: 12px;">No matching characters from followed creators</p>
+            </div>
+        `;
+    } else if (append) {
+        const prevCount = grid.querySelectorAll('.browse-card').length;
+        grid.insertAdjacentHTML('beforeend', slice.slice(prevCount).map(createJannyCard).join(''));
+    } else {
+        grid.innerHTML = slice.map(createJannyCard).join('');
+    }
+
+    jannyBrowseView.observeImages(grid);
+    jannyBrowseView.updateLoadMoreVisibility(
+        'jannyFollowingLoadMore',
+        jannyFollowingDisplayLimit < jannyFollowingFiltered.length,
+        jannyFollowingFiltered.length > 0
+    );
 }
 
 function updateJannyFiltersButton() {
@@ -880,7 +1245,8 @@ let delegatesInitialized = false;
 let modalEventsAttached = false;
 
 function initJannyView() {
-    jannyNsfwEnabled = getSetting('jannyNsfw') === true;
+    jannyContentMode = parseJannyContentMode(getSetting('jannyNsfw'));
+    loadJannyFollowedCreators();
 
     if (delegatesInitialized) return;
     delegatesInitialized = true;
@@ -888,6 +1254,74 @@ function initJannyView() {
     // Convert native selects to styled custom dropdowns
     const sortEl = document.getElementById('jannySortSelect');
     if (sortEl) CoreAPI.initCustomSelect?.(sortEl);
+
+    const followingSortEl = document.getElementById('jannyFollowingSortSelect');
+    if (followingSortEl) {
+        CoreAPI.initCustomSelect?.(followingSortEl);
+        const wrap = followingSortEl.closest('.custom-select-container') || followingSortEl;
+        if (jannyViewMode !== 'following') wrap.classList.add('hidden');
+    }
+
+    // View mode toggle (Browse / Following)
+    document.querySelectorAll('.chub-view-btn[data-janny-view]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mode = btn.dataset.jannyView;
+            if (mode && mode !== jannyViewMode) {
+                _jannyReturnToFollowing = false;
+                switchJannyViewMode(mode);
+            }
+        });
+    });
+
+    // Following grid card click → open preview / author filter
+    const followingGrid = document.getElementById('jannyFollowingGrid');
+    if (followingGrid) {
+        followingGrid.addEventListener('click', (e) => {
+            const authorLink = e.target.closest('.browse-card-creator-link');
+            if (authorLink) {
+                e.stopPropagation();
+                const author = authorLink.dataset.author;
+                if (author) {
+                    _jannyReturnToFollowing = true;
+                    switchJannyViewMode('browse');
+                    filterByAuthor(author);
+                }
+                return;
+            }
+            const card = e.target.closest('.browse-card');
+            if (!card) return;
+            const charId = card.dataset.jannyId;
+            if (!charId) return;
+            const hit = jannyFollowingCharacters.find(c => String(c.id) === charId);
+            if (hit) openPreviewModal(hit);
+        });
+    }
+
+    on('jannyFollowingSortSelect', 'change', () => {
+        const el = document.getElementById('jannyFollowingSortSelect');
+        if (!el) return;
+        jannyFollowingSort = el.value;
+        jannyFollowingDisplayLimit = 60;
+        renderJannyFollowing(false);
+    });
+
+    on('jannyFollowingLoadMoreBtn', 'click', () => {
+        jannyFollowingDisplayLimit += 60;
+        renderJannyFollowing(true);
+    });
+
+    // Follow/Unfollow button in author banner
+    on('jannyFollowAuthorBtn', 'click', () => {
+        if (!jannyAuthorFilter) return;
+        if (isJannyCreatorFollowed(jannyAuthorFilter)) {
+            unfollowJannyCreatorLocal(jannyAuthorFilter);
+        } else {
+            const matchingHit = jannyCharacters.find(
+                c => (c.creatorUsername || '').toLowerCase() === jannyAuthorFilter.toLowerCase()
+            );
+            followJannyCreatorLocal(jannyAuthorFilter, matchingHit?.creatorId || null);
+        }
+    });
 
     // Grid card click → open preview (delegation)
     const grid = document.getElementById('jannyGrid');
@@ -941,13 +1375,18 @@ function initJannyView() {
         loadCharacters(true);
     });
 
-    // NSFW toggle
+    // 3-state content mode toggle: SFW Only -> All -> NSFW Only -> SFW Only
     on('jannyNsfwToggle', 'click', () => {
-        jannyNsfwEnabled = !jannyNsfwEnabled;
-        setSetting('jannyNsfw', jannyNsfwEnabled);
+        jannyContentMode = jannyContentMode === 'sfw' ? 'all' : jannyContentMode === 'all' ? 'nsfw' : 'sfw';
+        setSetting('jannyNsfw', jannyContentMode === 'all' ? true : jannyContentMode === 'sfw' ? false : 'nsfw');
         updateNsfwToggle();
-        jannyCurrentPage = 1;
-        loadCharacters(false);
+        if (jannyViewMode === 'following') {
+            jannyFollowingCharacters = [];
+            loadJannyFollowingCharacters(true);
+        } else {
+            jannyCurrentPage = 1;
+            loadCharacters(false);
+        }
     });
     updateNsfwToggle();
 
@@ -969,8 +1408,14 @@ function initJannyView() {
     on('jannyClearAuthorBtn', 'click', () => clearAuthorFilter());
 
     on('jannyRefreshBtn', 'click', () => {
-        jannyCurrentPage = 1;
-        loadCharacters(false);
+        if (jannyViewMode === 'following') {
+            jannyFollowingCharacters = [];
+            jannyFollowingDisplayLimit = 60;
+            loadJannyFollowingCharacters(true);
+        } else {
+            jannyCurrentPage = 1;
+            loadCharacters(false);
+        }
     });
 
     // ── Tags dropdown ──
@@ -980,7 +1425,12 @@ function initJannyView() {
         e.stopPropagation();
         CoreAPI.closeAllTopbarDropdowns();
         if (filtersDropdown) filtersDropdown.classList.add('hidden');
-        if (tagsDropdown) tagsDropdown.classList.toggle('hidden');
+        if (tagsDropdown) {
+            tagsDropdown.classList.toggle('hidden');
+            if (!tagsDropdown.classList.contains('hidden')) {
+                renderTagsList(document.getElementById('jannyTagsSearchInput')?.value || '');
+            }
+        }
     });
 
     if (tagsDropdown) tagsDropdown.addEventListener('click', (e) => e.stopPropagation());
@@ -995,6 +1445,7 @@ function initJannyView() {
 
     on('jannyTagsClearBtn', 'click', () => {
         jannyIncludeTags.clear();
+        jannyExcludeTags.clear();
         renderTagsList(document.getElementById('jannyTagsSearchInput')?.value || '');
         updateJannyTagsButton();
         jannyCurrentPage = 1;
@@ -1042,16 +1493,24 @@ function initJannyView() {
         const el = document.getElementById('jannyFilterHideOwned');
         if (el) jannyFilterHideOwned = el.checked;
         updateJannyFiltersButton();
-        jannyCurrentPage = 1;
-        loadCharacters(false);
+        if (jannyViewMode === 'following') {
+            renderJannyFollowing(false);
+        } else {
+            jannyCurrentPage = 1;
+            loadCharacters(false);
+        }
     });
 
     on('jannyFilterHidePossible', 'change', () => {
         const el = document.getElementById('jannyFilterHidePossible');
         if (el) jannyFilterHidePossible = el.checked;
         updateJannyFiltersButton();
-        jannyCurrentPage = 1;
-        loadCharacters(false);
+        if (jannyViewMode === 'following') {
+            renderJannyFollowing(false);
+        } else {
+            jannyCurrentPage = 1;
+            loadCharacters(false);
+        }
     });
 
     // Close dropdowns when clicking outside
@@ -1069,6 +1528,43 @@ function initJannyView() {
 
         on('jannyCharClose', 'click', () => closePreviewModal());
 
+        // Copy character URL button
+        on('jannyCopyUrlBtn', 'click', () => {
+            if (!jannySelectedChar?.id) return;
+            const slug = slugify(jannySelectedChar.name || 'character');
+            const url = `${JANNY_SITE_BASE}/characters/${jannySelectedChar.id}_character-${slug}`;
+            copyTextToClipboard(url, 'Character URL copied');
+        });
+
+        // Clickable tag chips in preview modal (click = include, Shift+click = exclude)
+        const charTagsEl = document.getElementById('jannyCharTags');
+        if (charTagsEl) {
+            charTagsEl.addEventListener('click', (e) => {
+                if (e.target.closest('.browse-tags-more')) return;
+                const chip = e.target.closest('.browse-tag[data-tag-name]');
+                if (!chip) return;
+                const tagName = chip.dataset.tagName;
+                const tagId = Number(chip.dataset.tagId) || TAG_NAME_TO_ID.get((tagName || '').toLowerCase());
+                if (!tagId) return;
+
+                if (e.shiftKey) {
+                    jannyIncludeTags.delete(tagId);
+                    jannyExcludeTags.add(tagId);
+                    showToast(`Excluded tag "${tagName}"`, 'info');
+                } else {
+                    jannyExcludeTags.delete(tagId);
+                    jannyIncludeTags.add(tagId);
+                    showToast(`Filtering by tag "${tagName}"`, 'info');
+                }
+                updateJannyTagsButton();
+                renderTagsList(document.getElementById('jannyTagsSearchInput')?.value || '');
+                closePreviewModal();
+                if (jannyViewMode === 'following') switchJannyViewMode('browse');
+                jannyCurrentPage = 1;
+                loadCharacters(false);
+            });
+        }
+
         const creatorLink = document.getElementById('jannyCharCreator');
         if (creatorLink) {
             creatorLink.addEventListener('click', (e) => {
@@ -1076,6 +1572,10 @@ function initJannyView() {
                 const name = creatorLink.textContent.trim();
                 if (name && name !== 'Unknown') {
                     closePreviewModal();
+                    if (jannyViewMode === 'following') {
+                        _jannyReturnToFollowing = true;
+                        switchJannyViewMode('browse');
+                    }
                     filterByAuthor(name);
                 }
             });
@@ -1094,7 +1594,15 @@ function initJannyView() {
         }
 
         on('jannyImportBtn', 'click', () => {
-            if (jannySelectedChar) importCharacter(jannySelectedChar);
+            if (!jannySelectedChar) return;
+            const importBtn = document.getElementById('jannyImportBtn');
+            if (importBtn?.dataset.stubOnly === '1') {
+                const confirmed = window.confirm(
+                    'The full character definition could not be loaded (blocked by Cloudflare). Import a metadata-only stub card with no definition or greeting?'
+                );
+                if (!confirmed) return;
+            }
+            importCharacter(jannySelectedChar);
         });
 
         const modalOverlay = document.getElementById('jannyCharModal');
@@ -1132,6 +1640,7 @@ function doSearch() {
     if (val && sortSelect && jannySortMode === 'newest') {
         jannySortMode = 'relevant';
         sortSelect.value = 'relevant';
+        sortSelect._customSelect?.update?.();
     }
 
     loadCharacters(false);
@@ -1145,7 +1654,10 @@ function filterByAuthor(authorName) {
     jannySortMode = 'relevant';
 
     const sortSelect = document.getElementById('jannySortSelect');
-    if (sortSelect) sortSelect.value = 'relevant';
+    if (sortSelect) {
+        sortSelect.value = 'relevant';
+        sortSelect._customSelect?.update?.();
+    }
 
     const searchInput = document.getElementById('jannySearchInput');
     if (searchInput) searchInput.value = '';
@@ -1159,6 +1671,7 @@ function filterByAuthor(authorName) {
         banner.classList.remove('hidden');
         window.pushOverlayGuard?.();
     }
+    updateJannyFollowBtn();
 
     loadCharacters(false);
 }
@@ -1168,6 +1681,13 @@ function clearAuthorFilter() {
 
     const banner = document.getElementById('jannyAuthorBanner');
     if (banner) banner.classList.add('hidden');
+    updateJannyFollowBtn();
+
+    if (_jannyReturnToFollowing) {
+        _jannyReturnToFollowing = false;
+        switchJannyViewMode('following');
+        return;
+    }
 
     jannyCharacters = [];
     jannyCurrentPage = 1;
@@ -1178,14 +1698,18 @@ function updateNsfwToggle() {
     const btn = document.getElementById('jannyNsfwToggle');
     if (!btn) return;
 
-    if (jannyNsfwEnabled) {
+    if (jannyContentMode === 'nsfw') {
         btn.classList.add('active');
-        btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>NSFW On</span>';
-        btn.title = 'NSFW content enabled - click to show SFW only';
+        btn.innerHTML = '<i class="fa-solid fa-fire-flame-curved"></i> <span>NSFW Only</span>';
+        btn.title = 'Showing NSFW only — click to switch to SFW Only';
+    } else if (jannyContentMode === 'all') {
+        btn.classList.add('active');
+        btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>All</span>';
+        btn.title = 'Showing SFW & NSFW — click to switch to NSFW Only';
     } else {
         btn.classList.remove('active');
         btn.innerHTML = '<i class="fa-solid fa-shield-halved"></i> <span>SFW Only</span>';
-        btn.title = 'Showing SFW only - click to include NSFW';
+        btn.title = 'Showing SFW only — click to show All (SFW + NSFW)';
     }
 }
 
@@ -1207,6 +1731,75 @@ class JannyBrowseView extends BrowseView {
 
     get previewModalId() { return 'jannyCharModal'; }
 
+    // ── Following Manager ───────────────────────────────────
+
+    get supportsFollowingManager() { return true; }
+    get hasModeToggle() { return true; }
+
+    async getFollowedCreators() {
+        loadJannyFollowedCreators();
+        return jannyFollowedCreators.map((c, i) => ({
+            id: c.id,
+            name: c.name,
+            creatorId: c.creatorId || null,
+            followedAt: i,
+        }));
+    }
+
+    async followCreator(query) {
+        if (!query) return null;
+        let clean = String(query).trim();
+        // Accept JannyAI creator/search URL or @handle
+        const urlMatch = clean.match(/jannyai\.com\/(?:creators?|users?)\/([^/?#]+)/i);
+        if (urlMatch) clean = decodeURIComponent(urlMatch[1]);
+        clean = clean.replace(/^@/, '').trim();
+        if (!clean) return null;
+
+        if (isJannyCreatorFollowed(clean)) {
+            showToast('Already following this creator', 'info');
+            return null;
+        }
+
+        // Best-effort lookup to normalize casing/creatorId
+        let resolvedName = clean;
+        let resolvedCreatorId = null;
+        try {
+            const res = await meiliMultiSearch({ search: clean, page: 1, limit: 10 });
+            const hits = res?.results?.[0]?.hits || [];
+            const match = hits.find(h => (h.creatorUsername || '').toLowerCase() === clean.toLowerCase());
+            if (match) {
+                resolvedName = match.creatorUsername || clean;
+                resolvedCreatorId = match.creatorId || null;
+            }
+        } catch { /* save name directly */ }
+
+        followJannyCreatorLocal(resolvedName, resolvedCreatorId);
+        if (jannyViewMode === 'following') {
+            jannyFollowingCharacters = [];
+            loadJannyFollowingCharacters(true);
+        }
+        return { id: resolvedName.toLowerCase(), name: resolvedName };
+    }
+
+    async unfollowCreator(id) {
+        unfollowJannyCreatorLocal(id);
+        return true;
+    }
+
+    browseCreatorFromManager(creator) {
+        _jannyReturnToFollowing = true;
+        switchJannyViewMode('browse');
+        filterByAuthor(creator.name);
+    }
+
+    getFollowingManagerSortOptions() {
+        return [
+            { value: 'name_asc', label: 'Name A-Z' },
+            { value: 'name_desc', label: 'Name Z-A' },
+            { value: 'recent', label: 'Recently Added' },
+        ];
+    }
+
     getSettingsConfig() {
         return {
             browseSortOptions: [
@@ -1215,8 +1808,17 @@ class JannyBrowseView extends BrowseView {
                 { value: 'tokens_desc', label: 'Most Tokens' },
                 { value: 'tokens_asc', label: 'Least Tokens' },
             ],
-            followingSortOptions: [],
-            viewModes: [],
+            followingSortOptions: [
+                { value: 'newest', label: 'Newest Created' },
+                { value: 'oldest', label: 'Oldest First' },
+                { value: 'tokens_desc', label: 'Most Tokens' },
+                { value: 'name_asc', label: 'Name A-Z' },
+                { value: 'name_desc', label: 'Name Z-A' },
+            ],
+            viewModes: [
+                { value: 'browse', label: 'Browse' },
+                { value: 'following', label: 'Following' },
+            ],
         };
     }
 
@@ -1227,10 +1829,14 @@ class JannyBrowseView extends BrowseView {
     get mobileFilterIds() {
         return {
             sort: 'jannySortSelect',
+            timelineSort: 'jannyFollowingSortSelect',
             tags: 'jannyTagsBtn',
             filters: 'jannyFiltersBtn',
             nsfw: 'jannyNsfwToggle',
-            refresh: 'jannyRefreshBtn'
+            refresh: 'jannyRefreshBtn',
+            modeBrowseSelector: '.chub-view-btn[data-janny-view="browse"]',
+            modeFollowSelector: '.chub-view-btn[data-janny-view="following"]',
+            modeBtnClass: 'chub-view-btn',
         };
     }
 
@@ -1238,6 +1844,16 @@ class JannyBrowseView extends BrowseView {
 
     renderFilterBar() {
         return `
+            <!-- Mode Toggle -->
+            <div class="chub-view-toggle">
+                <button class="chub-view-btn active" data-janny-view="browse" title="Browse all characters">
+                    <i class="fa-solid fa-compass"></i> <span>Browse</span>
+                </button>
+                <button class="chub-view-btn" data-janny-view="following" title="Characters from creators you follow">
+                    <i class="fa-solid fa-users"></i> <span>Following</span>
+                </button>
+            </div>
+
             <!-- Sort -->
             <div class="browse-sort-container">
                 <select id="jannySortSelect" class="glass-select" title="Sort order">
@@ -1252,6 +1868,13 @@ class JannyBrowseView extends BrowseView {
                     <optgroup label="Search">
                         <option value="relevant" ${jannySortMode === 'relevant' ? 'selected' : ''}>🔍 Relevance</option>
                     </optgroup>
+                </select>
+                <select id="jannyFollowingSortSelect" class="glass-select hidden" title="Sort following timeline">
+                    <option value="newest" selected>🆕 Newest Created</option>
+                    <option value="oldest">🕐 Oldest First</option>
+                    <option value="tokens_desc">📊 Most Tokens</option>
+                    <option value="name_asc">📝 Name A-Z</option>
+                    <option value="name_desc">📝 Name Z-A</option>
                 </select>
             </div>
 
@@ -1333,6 +1956,9 @@ class JannyBrowseView extends BrowseView {
                         <span>Searching for <strong id="jannyAuthorBannerName">Author</strong> <span class="browse-author-banner-hint">(keyword search, may include unrelated results)</span></span>
                     </div>
                     <div class="browse-author-banner-actions">
+                        <button id="jannyFollowAuthorBtn" class="glass-btn" title="Follow this creator" style="display: none;">
+                            <i class="fa-regular fa-heart"></i> <span>Follow</span>
+                        </button>
                         <button id="jannyClearAuthorBtn" class="glass-btn icon-only" title="Clear author filter">
                             <i class="fa-solid fa-times"></i>
                         </button>
@@ -1345,6 +1971,29 @@ class JannyBrowseView extends BrowseView {
                 <!-- Load More -->
                 <div class="browse-load-more" id="jannyLoadMore" style="display: none;">
                     <button id="jannyLoadMoreBtn" class="glass-btn">
+                        <i class="fa-solid fa-plus"></i> Load More
+                    </button>
+                </div>
+            </div>
+
+            <!-- Following Section -->
+            <div id="jannyFollowingSection" class="browse-section hidden">
+                <div class="chub-timeline-header">
+                    <div class="chub-timeline-header-left">
+                        <h3><i class="fa-solid fa-clock"></i> Timeline</h3>
+                        <p>Characters from JannyAI creators you follow</p>
+                    </div>
+                    <div class="chub-timeline-header-right">
+                        <button class="follow-mgr-toggle-btn glass-btn" id="jannyaiFollowMgrToggle"
+                                title="Manage followed creators">
+                            <i class="fa-solid fa-users-gear"></i> Manage
+                        </button>
+                    </div>
+                </div>
+                ${this.renderFollowingManagerPanel()}
+                <div id="jannyFollowingGrid" class="browse-grid"></div>
+                <div class="browse-load-more" id="jannyFollowingLoadMore" style="display: none;">
+                    <button id="jannyFollowingLoadMoreBtn" class="glass-btn">
                         <i class="fa-solid fa-plus"></i> Load More
                     </button>
                 </div>
@@ -1369,6 +2018,9 @@ class JannyBrowseView extends BrowseView {
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="jannyCopyUrlBtn" class="action-btn secondary icon-only" title="Copy character URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="jannyOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on JannyAI">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -1440,17 +2092,28 @@ class JannyBrowseView extends BrowseView {
 
     // ── Lifecycle ───────────────────────────────────────────
 
-    _getImageGridIds() { return ['jannyGrid']; }
+    _getImageGridIds() { return ['jannyGrid', 'jannyFollowingGrid']; }
 
-    canLoadMore() { return jannyHasMore && !jannyIsLoading; }
+    canLoadMore() {
+        if (jannyViewMode === 'following') {
+            return jannyFollowingDisplayLimit < jannyFollowingFiltered.length;
+        }
+        return jannyHasMore && !jannyIsLoading && jannyViewMode === 'browse';
+    }
 
     loadMore() {
+        if (jannyViewMode === 'following') {
+            jannyFollowingDisplayLimit += 60;
+            renderJannyFollowing(true);
+            return;
+        }
         jannyCurrentPage++;
         loadCharacters(true);
     }
 
     init() {
         super.init();
+        loadJannyFollowedCreators();
         this.buildLocalLibraryLookup();
         initJannyView();
         const grid = document.getElementById('jannyGrid');
@@ -1463,10 +2126,25 @@ class JannyBrowseView extends BrowseView {
     }
 
     applyDefaults(defaults) {
+        if (defaults.view === 'following') {
+            switchJannyViewMode('following');
+        }
         if (defaults.sort) {
-            jannySortMode = defaults.sort;
-            const el = document.getElementById('jannySortSelect');
-            if (el) el.value = defaults.sort;
+            if (jannyViewMode === 'browse') {
+                jannySortMode = defaults.sort;
+                const el = document.getElementById('jannySortSelect');
+                if (el) {
+                    el.value = defaults.sort;
+                    el._customSelect?.update?.();
+                }
+            } else {
+                jannyFollowingSort = defaults.sort;
+                const el = document.getElementById('jannyFollowingSortSelect');
+                if (el) {
+                    el.value = defaults.sort;
+                    el._customSelect?.update?.();
+                }
+            }
         }
         if (defaults.hideOwned) {
             jannyFilterHideOwned = true;
@@ -1490,6 +2168,10 @@ class JannyBrowseView extends BrowseView {
             jannyHasMore = true;
             jannyIsLoading = false;
             jannyGridRenderedCount = 0;
+            jannyViewMode = 'browse';
+            jannyFollowingCharacters = [];
+            jannyFollowingFiltered = [];
+            jannyFollowingDisplayLimit = 60;
         }
         const wasInitialized = this._initialized;
         super.activate(container, options);
@@ -1503,7 +2185,9 @@ class JannyBrowseView extends BrowseView {
         // Test for real cards, not child nodes: an aborted load leaves skeletons.
         const grid = document.getElementById('jannyGrid');
         const painted = !!grid?.querySelector('.browse-card');
-        if (jannyCharacters.length === 0) {
+        if (jannyViewMode === 'following') {
+            if (jannyFollowingCharacters.length === 0) loadJannyFollowingCharacters(false);
+        } else if (jannyCharacters.length === 0) {
             loadCharacters(false);
         } else if (!painted) {
             jannyGridRenderedCount = 0;
@@ -1514,7 +2198,7 @@ class JannyBrowseView extends BrowseView {
         // Cloudflare-gated page fetch. Clear it now, while the user is still scanning the grid,
         // so the first card they open does not sit through a refresh. Probe-first, so a valid
         // clearance costs one request and no tab; fire-and-forget so activation never blocks.
-        warmJanitorClearance(`${JANNY_SITE_BASE}/characters/`).catch(() => {});
+        warmJanitorClearance(`${JANNY_SITE_BASE}/characters/search`).catch(() => {});
     }
 
     // ── Library Lookup (BrowseView contract) ────────────────

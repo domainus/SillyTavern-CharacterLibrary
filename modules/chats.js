@@ -410,7 +410,7 @@ function initChatsView() {
         id: 'editMessageModal',
         tier: 3,
         static: false,
-        close: (el) => el.remove(),
+        close: (el) => el?._closeFn ? el._closeFn() : el?.remove(),
     });
 
     // Search input should also filter chats when in chats view (debounced)
@@ -1875,6 +1875,21 @@ function openCharacterDetailsFromChats(char) {
 // MESSAGE EDITING / DELETING
 // ========================================
 
+function bindBackdropClose(overlayEl, onClose) {
+    if (!overlayEl || typeof onClose !== 'function') return;
+    let mousedownTarget = null;
+    overlayEl.addEventListener('mousedown', (e) => {
+        mousedownTarget = e.target;
+    });
+    overlayEl.addEventListener('click', (e) => {
+        const startedOnOverlay = mousedownTarget === overlayEl;
+        mousedownTarget = null;
+        if (startedOnOverlay && e.target === overlayEl) {
+            onClose();
+        }
+    });
+}
+
 async function editChatMessage(messageIndex) {
     if (!currentPreviewChat || !currentChatMessages[messageIndex]) {
         CoreAPI.showToast('Message not found', 'error');
@@ -1912,14 +1927,33 @@ async function editChatMessage(messageIndex) {
 
     const editModal = document.getElementById('editMessageModal');
     const textarea = document.getElementById('editMessageText');
+    const initialText = textarea.value;
 
     setTimeout(() => textarea.focus(), 50);
 
     const closeEditModal = () => editModal.remove();
+    let closing = false;
+    const maybeCloseEditModal = async () => {
+        if (closing) return;
+        if (textarea.value !== initialText) {
+            closing = true;
+            const ok = await CoreAPI.showConfirm({
+                title: 'Discard unsaved edits?',
+                message: 'You have unsaved changes to this message. Discard them and close?',
+                confirmLabel: 'Discard',
+                cancelLabel: 'Keep Editing',
+                danger: true,
+            });
+            closing = false;
+            if (!ok) return;
+        }
+        closeEditModal();
+    };
+    editModal._closeFn = maybeCloseEditModal;
 
-    document.getElementById('editMessageClose').onclick = closeEditModal;
-    document.getElementById('editMessageCancel').onclick = closeEditModal;
-    editModal.onclick = (e) => { if (e.target === editModal) closeEditModal(); };
+    document.getElementById('editMessageClose').onclick = maybeCloseEditModal;
+    document.getElementById('editMessageCancel').onclick = maybeCloseEditModal;
+    bindBackdropClose(editModal, maybeCloseEditModal);
 
     document.getElementById('editMessageSave').onclick = async () => {
         const newText = textarea.value;
@@ -1976,9 +2010,11 @@ async function deleteChatMessage(messageIndex) {
         return;
     }
 
+    const deletedMsg = currentChatMessages[messageIndex];
+    let spliced = false;
     try {
-        const deletedMsg = currentChatMessages[messageIndex];
         currentChatMessages.splice(messageIndex, 1);
+        spliced = true;
 
         const success = await saveChatToServer(currentPreviewChat, currentChatMessages);
 
@@ -1994,9 +2030,13 @@ async function deleteChatMessage(messageIndex) {
             clearChatCache();
         } else {
             currentChatMessages.splice(messageIndex, 0, deletedMsg);
+            spliced = false;
             CoreAPI.showToast('Failed to delete message', 'error');
         }
     } catch (e) {
+        if (spliced) {
+            currentChatMessages.splice(messageIndex, 0, deletedMsg);
+        }
         CoreAPI.showToast('Error: ' + e.message, 'error');
     }
 }

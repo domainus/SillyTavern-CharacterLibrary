@@ -75,3 +75,4 @@
 /* Mobile overrides */
 
 html.cl-mobile .pyg-plugin-status { font-size: var(--font-sm); }
+html.cl-mobile #pygManualTokenInput { font-size: var(--mobile-input-size); }

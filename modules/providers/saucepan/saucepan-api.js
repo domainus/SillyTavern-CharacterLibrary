@@ -253,6 +253,7 @@ export async function searchSaucepan(opts = {}) {
         openDefinitionOnly = true,
         tags = [],
         excludedTags = [],
+        matchAllTags = true,
         // SFW by default (user opts in via the browse toggle); maps to `sus`.
         nsfw = false,
         // Off by default: exclude nothing. When true, apply Saucepan's built-in
@@ -261,6 +262,9 @@ export async function searchSaucepan(opts = {}) {
         fandomTags = [],
         excludedFandomTags = [],
         matchAllFandomTags = false,
+        asc = false,
+        postedAtFrom = null,
+        extraSpicy = null,
     } = opts;
     const orderBy = SAUCEPAN_ORDER_MAP[sort] || 'created';
     const offset = Math.max(0, (page - 1) * limit);
@@ -280,12 +284,12 @@ export async function searchSaucepan(opts = {}) {
         limit,
         offset,
         sus: !!nsfw,
-        extra_spicy: null,
+        extra_spicy: (nsfw && typeof extraSpicy === 'boolean') ? extraSpicy : null,
         order_by: orderBy,
-        asc: false,
-        posted_at_from: null,
+        asc: !!asc,
+        posted_at_from: postedAtFrom || null,
         posted_at_to: null,
-        match_all_tags: true,
+        match_all_tags: !!matchAllTags,
         hide_hidden_content: false,
         open_definition_only: openDefinitionOnly,
     };
@@ -377,7 +381,9 @@ export function hitFromCompanion(companion, fallbackId) {
         chat_count: companion?.chat_count || 0,
         message_count: companion?.interaction_count || 0,
         favorite_count: companion?.favorite_count || 0,
-        portrait_count: Array.isArray(companion?.portraits) ? companion.portraits.length : 0,
+        portrait_count: Array.isArray(companion?.portraits) ? companion.portraits.length : (companion?.portrait_count || 0),
+        scenario_count: Array.isArray(companion?.starting_scenarios_fragments) ? companion.starting_scenarios_fragments.length : (companion?.scenario_count || 0),
+        lorebook_count: companion?.lorebook_count || (Array.isArray(companion?.lorebooks) ? companion.lorebooks.length : 0),
         primary_content_source_kind: 'saucepan',
         _source: 'saucepan',
         _fullCompanion: companion,
@@ -669,9 +675,11 @@ export function buildV2FromSaucepan(hit, extractData) {
 
     // Starting scenarios become greetings: the first is first_mes, the rest
     // are alternate greetings; submitSaucepanExtraction already assembled and filtered them.
-    const greetingTexts = Array.isArray(extractData.greetings)
-        ? extractData.greetings.map(g => g?.text || '').filter(Boolean)
+    const validGreetings = Array.isArray(extractData.greetings)
+        ? extractData.greetings.filter(g => g?.text)
         : [];
+    const greetingTexts = validGreetings.map(g => g.text);
+    const greetingTitles = validGreetings.map(g => g.title || '');
     const firstMes = greetingTexts[0] || '';
     const alternateGreetings = greetingTexts.slice(1);
 
@@ -680,6 +688,7 @@ export function buildV2FromSaucepan(hit, extractData) {
     return {
         spec: 'chara_card_v2',
         spec_version: '2.0',
+        _greetingTitles: greetingTitles,
         data: {
             // The card gets the clean character name; the listing title travels as pageName.
             name: hit.name || hit.display_name || 'Unknown',

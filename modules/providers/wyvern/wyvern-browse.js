@@ -2,7 +2,7 @@
 
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
-import { IMG_PLACEHOLDER, formatNumber, fetchWithProxy, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, readJsonClassified, renderBrowseError } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, fetchWithProxy, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, readJsonClassified, renderBrowseError, copyTextToClipboard } from '../provider-utils.js';
 import {
     WYVERN_API_BASE,
     WYVERN_SITE_BASE,
@@ -60,12 +60,16 @@ let wyvernHasMore = true;
 let wyvernIsLoading = false;
 let wyvernLoadGeneration = 0;
 let wyvernCurrentSort = 'popular';
+let wyvernSortOrder = 'DESC'; // 'DESC' or 'ASC'
+let wyvernContentRating = 'none'; // 'none' (SFW) | 'mature' | 'all' (incl. Explicit)
 let wyvernCurrentSearch = '';
 let wyvernSelectedChar = null;
 let wyvernToken = null;
 let wyvernNsfwEnabled = false;
 let wyvernRefreshTimer = null;
 let wyvernLoginInProgress = false;
+let wyvernActiveToken = 0;
+let wyvernPreviewLorebooks = [];
 
 let wyvernTagFilters = new Map(); // Map<tagName, 'include' | 'exclude'>
 let wyvernFilterHideOwned = false;
@@ -76,6 +80,7 @@ let wyvernFilterHasAltGreetings = false;
 let wyvernViewMode = 'browse';
 let wyvernFollowingCharacters = [];
 let wyvernFollowingLoading = false;
+let wyvernFollowingSort = 'newest'; // 'newest' | 'votes' | 'messages' | 'name_asc'
 let _returnToFollowing = false;
 let wyvernCreatorFilter = null; // { uid, displayName, vanityUrl }
 let wyvernCreatorSort = 'created_at';
@@ -247,6 +252,7 @@ class WyvernBrowseView extends BrowseView {
             filters: 'wyvernFiltersBtn',
             nsfw: 'wyvernNsfwToggle',
             refresh: 'refreshWyvernBtn',
+            timelineSort: 'wyvernFollowingSortSelect',
             modeBrowseSelector: '.wyvern-view-btn[data-wyvern-view="browse"]',
             modeFollowSelector: '.wyvern-view-btn[data-wyvern-view="following"]',
             modeBtnClass: 'wyvern-view-btn',
@@ -270,6 +276,12 @@ class WyvernBrowseView extends BrowseView {
                 { value: 'votes', label: 'Most Likes' },
                 { value: 'messages', label: 'Most Messages' },
             ],
+            followingSortOptions: [
+                { value: 'newest', label: 'Newest' },
+                { value: 'votes', label: 'Most Likes' },
+                { value: 'messages', label: 'Most Messages' },
+                { value: 'name_asc', label: 'Name A-Z' },
+            ],
             viewModes: [
                 { value: 'browse', label: 'Browse' },
                 { value: 'following', label: 'Following' },
@@ -289,7 +301,7 @@ class WyvernBrowseView extends BrowseView {
             loadWyvernCharacters();
         } else if (wyvernViewMode === 'following') {
             wyvernFollowingPage++;
-            loadWyvernFollowing(false);
+            loadWyvernFollowing(false, true);
         }
     }
 
@@ -317,6 +329,12 @@ class WyvernBrowseView extends BrowseView {
                     <option value="votes">❤️ Most Likes</option>
                     <option value="messages">💬 Most Messages</option>
                 </select>
+                <select id="wyvernFollowingSortSelect" class="glass-select browse-filter-hidden" title="Sort following feed">
+                    <option value="newest" selected>🆕 Newest</option>
+                    <option value="votes">❤️ Most Likes</option>
+                    <option value="messages">💬 Most Messages</option>
+                    <option value="name_asc">📝 Name A-Z</option>
+                </select>
             </div>
 
             <!-- Tag Filter -->
@@ -340,10 +358,27 @@ class WyvernBrowseView extends BrowseView {
                 <button id="wyvernFiltersBtn" class="glass-btn" title="Filter options">
                     <i class="fa-solid fa-sliders"></i> <span>Features</span>
                 </button>
-                <div id="wyvernFiltersDropdown" class="dropdown-menu browse-features-dropdown hidden" style="width: 240px;">
+                <div id="wyvernFiltersDropdown" class="dropdown-menu browse-features-dropdown hidden" style="width: 260px;">
                     <div class="dropdown-section-title">Character must have:</div>
                     <label class="filter-checkbox"><input type="checkbox" id="wyvernFilterLorebook"> <i class="fa-solid fa-book"></i> Lorebook</label>
                     <label class="filter-checkbox"><input type="checkbox" id="wyvernFilterGreetings"> <i class="fa-solid fa-comments"></i> Alt Greetings</label>
+                    <hr style="margin: 8px 0; border-color: var(--glass-border);">
+                    <div class="dropdown-section-title">Search Options:</div>
+                    <div class="browse-advanced-option">
+                        <label><i class="fa-solid fa-arrow-down-wide-short"></i> Sort Order</label>
+                        <select id="wyvernSortOrder" class="glass-select-small">
+                            <option value="DESC" selected>Descending</option>
+                            <option value="ASC">Ascending</option>
+                        </select>
+                    </div>
+                    <div class="browse-advanced-option">
+                        <label><i class="fa-solid fa-shield-halved"></i> Rating</label>
+                        <select id="wyvernRatingSelect" class="glass-select-small">
+                            <option value="none">SFW Only</option>
+                            <option value="mature">Mature</option>
+                            <option value="all">All incl. Explicit</option>
+                        </select>
+                    </div>
                     <hr style="margin: 8px 0; border-color: var(--glass-border);">
                     <div class="dropdown-section-title">Library:</div>
                     <label class="filter-checkbox"><input type="checkbox" id="wyvernFilterHideOwned"> <i class="fa-solid fa-check"></i> Hide Owned Characters</label>
@@ -438,6 +473,11 @@ class WyvernBrowseView extends BrowseView {
                 </div>
                 ${this.renderFollowingManagerPanel()}
                 <div id="wyvernFollowingGrid" class="browse-grid"></div>
+                <div class="browse-load-more" id="wyvernFollowingLoadMore" style="display: none;">
+                    <button id="wyvernFollowingLoadMoreBtn" class="glass-btn">
+                        <i class="fa-solid fa-plus"></i> Load More
+                    </button>
+                </div>
             </div>
         `;
     }
@@ -508,13 +548,17 @@ class WyvernBrowseView extends BrowseView {
                     <div>
                         <h2 id="wyvernCharName">Character Name</h2>
                         <p class="browse-char-meta">
-                            by <a id="wyvernCharCreator" class="browse-meta-identity" href="#" title="Click to see all characters by this author">Creator</a> •
+                            by <a id="wyvernCharCreator" class="browse-meta-identity" href="#" title="Click to see all characters by this author">Creator</a>
+                            <a id="wyvernCreatorExternal" href="#" target="_blank" class="creator-external-link" title="Open creator's Wyvern profile"><i class="fa-solid fa-external-link"></i></a> •
                             <span id="wyvernCharMessages" title="Messages"><i class="fa-solid fa-message"></i> 0</span> •
                             <span id="wyvernCharLikes" title="Likes"><i class="fa-solid fa-heart"></i> 0</span>
                         </p>
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="wyvernCopyUrlBtn" class="action-btn secondary" title="Copy Wyvern URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="wyvernOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on Wyvern">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -543,6 +587,10 @@ class WyvernBrowseView extends BrowseView {
                         <div class="browse-stat" id="wyvernCharGreetingsStat" style="display: none;">
                             <i class="fa-solid fa-comment-dots"></i>
                             <span id="wyvernCharGreetingsCount">0</span> greetings
+                        </div>
+                        <div class="browse-stat wyvern-stat-clickable" id="wyvernCharLorebookStat" style="display: none;" role="button" tabindex="0" title="Click to inspect lorebook entries">
+                            <i class="fa-solid fa-book"></i>
+                            <span id="wyvernCharLorebookLabel">Lorebook</span>
                         </div>
                         <div class="browse-stat" id="wyvernCharGalleryStat" style="display: none;">
                             <i class="fa-solid fa-images"></i>
@@ -598,6 +646,32 @@ class WyvernBrowseView extends BrowseView {
                     <div id="wyvernCharExamples" class="scrolling-text"></div>
                 </div>
 
+                <!-- Shared Info -->
+                <div class="browse-char-section browse-section-collapsed" id="wyvernCharSharedInfoSection" style="display: none;">
+                    <h3 class="browse-section-title" data-section="wyvernCharSharedInfo" data-label="Shared Info" data-icon="fa-solid fa-circle-info" title="Click to expand">
+                        <i class="fa-solid fa-circle-info"></i> Shared Info
+                        <span class="browse-section-inline-toggle" title="Toggle inline"><i class="fa-solid fa-chevron-down"></i></span>
+                    </h3>
+                    <div id="wyvernCharSharedInfo" class="scrolling-text"></div>
+                </div>
+
+                <!-- Character Note -->
+                <div class="browse-char-section browse-section-collapsed" id="wyvernCharNoteSection" style="display: none;">
+                    <h3 class="browse-section-title" data-section="wyvernCharNote" data-label="Character Note" data-icon="fa-solid fa-note-sticky" title="Click to expand">
+                        <i class="fa-solid fa-note-sticky"></i> Character Note
+                        <span class="browse-section-inline-toggle" title="Toggle inline"><i class="fa-solid fa-chevron-down"></i></span>
+                    </h3>
+                    <div id="wyvernCharNote" class="scrolling-text"></div>
+                </div>
+
+                <!-- Lorebook Inspector -->
+                <div class="browse-char-section" id="wyvernCharLorebookSection" style="display: none;">
+                    <h3 class="browse-section-title" id="wyvernCharLorebookSectionHeader" title="Click to toggle lorebook entries">
+                        <i class="fa-solid fa-book"></i> Lorebook <span class="browse-section-count" id="wyvernCharLorebookCount"></span>
+                    </h3>
+                    <div id="wyvernCharLorebookList" class="wyvern-lorebook-list"></div>
+                </div>
+
                 <!-- First Message -->
                 <div class="browse-char-section" id="wyvernCharFirstMsgSection" style="display: none;">
                     <h3 class="browse-section-title" data-section="wyvernCharFirstMsg" data-label="First Message" data-icon="fa-solid fa-message" title="Click to expand">
@@ -646,10 +720,16 @@ class WyvernBrowseView extends BrowseView {
         if (defaults.view === 'following') {
             wyvernViewMode = 'following';
         }
-        if (defaults.sort && wyvernViewMode === 'browse') {
-            wyvernCurrentSort = defaults.sort;
-            const el = document.getElementById('wyvernSortSelect');
-            if (el) el.value = defaults.sort;
+        if (defaults.sort) {
+            if (wyvernViewMode === 'browse') {
+                wyvernCurrentSort = defaults.sort;
+                const el = document.getElementById('wyvernSortSelect');
+                if (el) el.value = defaults.sort;
+            } else {
+                wyvernFollowingSort = defaults.sort;
+                const el = document.getElementById('wyvernFollowingSortSelect');
+                if (el) el.value = defaults.sort;
+            }
         }
         if (defaults.hideOwned) {
             wyvernFilterHideOwned = true;
@@ -682,16 +762,22 @@ class WyvernBrowseView extends BrowseView {
             wyvernFilterHasLorebook = false;
             wyvernFilterHasAltGreetings = false;
             wyvernNsfwEnabled = false;
+            wyvernContentRating = 'none';
+            wyvernSortOrder = 'DESC';
             wyvernCurrentSort = 'popular';
+            wyvernFollowingSort = 'newest';
             wyvernViewMode = 'browse';
             wyvernCreatorFilter = null;
             wyvernSelectedChar = null;
+            wyvernPreviewLorebooks = [];
         }
         super.activate(container, options);
 
+        const activeToken = ++wyvernActiveToken;
         this.buildLocalLibraryLookup();
 
-        await tryWyvernAutoLogin();
+        await tryWyvernAutoLogin({ skipReload: true });
+        if (activeToken !== wyvernActiveToken) return;
         wyvernDelegatesInitialized = true;
 
         if (wyvernViewMode === 'browse') {
@@ -826,6 +912,7 @@ class WyvernBrowseView extends BrowseView {
     }
 
     deactivate() {
+        wyvernActiveToken++;
         super.deactivate();
         wyvernDelegatesInitialized = false;
         // Reset in-flight flags so a stuck flag from a hung fetch can't block
@@ -853,15 +940,23 @@ class WyvernBrowseView extends BrowseView {
 
 function initWyvernView() {
     const sortEl = document.getElementById('wyvernSortSelect');
-    if (sortEl) {
-        sortEl.value = wyvernCurrentSort;
-        CoreAPI.initCustomSelect?.(sortEl);
-    }
-
+    const followingSortEl = document.getElementById('wyvernFollowingSortSelect');
     const creatorSortEl = document.getElementById('wyvernCreatorSortSelect');
-    if (creatorSortEl) {
-        creatorSortEl.value = wyvernCreatorSort;
-        CoreAPI.initCustomSelect?.(creatorSortEl);
+    const sortOrderEl = document.getElementById('wyvernSortOrder');
+    const ratingEl = document.getElementById('wyvernRatingSelect');
+
+    if (sortEl) sortEl.value = wyvernCurrentSort;
+    if (followingSortEl) followingSortEl.value = wyvernFollowingSort;
+    if (creatorSortEl) creatorSortEl.value = wyvernCreatorSort;
+    if (sortOrderEl) sortOrderEl.value = wyvernSortOrder;
+
+    for (const el of [sortEl, followingSortEl, creatorSortEl]) {
+        if (!el) continue;
+        const wasHidden = el.classList.contains('browse-filter-hidden');
+        CoreAPI.initCustomSelect?.(el);
+        if (wasHidden && el._customSelect?.container) {
+            el._customSelect.container.classList.add('browse-filter-hidden');
+        }
     }
 
     setupWyvernGridDelegates();
@@ -881,12 +976,19 @@ function initWyvernView() {
         });
     });
 
-    // Sort change
+    // Sort change (clears stale creator filter)
     on('wyvernSortSelect', 'change', (e) => {
         wyvernCurrentSort = e.target.value;
+        dismissWyvernCreatorBannerSilently();
         wyvernCharacters = [];
         wyvernCurrentPage = 1;
         loadWyvernCharacters();
+    });
+
+    // Following sort change
+    on('wyvernFollowingSortSelect', 'change', (e) => {
+        wyvernFollowingSort = e.target.value;
+        renderWyvernFollowing(false);
     });
 
     // Filters dropdown toggle
@@ -895,6 +997,47 @@ function initWyvernView() {
         CoreAPI.closeAllTopbarDropdowns();
         document.getElementById('wyvernTagsDropdown')?.classList.add('hidden');
         document.getElementById('wyvernFiltersDropdown')?.classList.toggle('hidden');
+    });
+
+    document.getElementById('wyvernFiltersDropdown')?.addEventListener('click', (e) => e.stopPropagation());
+
+    // Sort order (ASC/DESC)
+    sortOrderEl?.addEventListener('change', (e) => {
+        wyvernSortOrder = e.target.value === 'ASC' ? 'ASC' : 'DESC';
+        updateWyvernFiltersButtonState();
+        if (wyvernViewMode === 'browse') {
+            dismissWyvernCreatorBannerSilently();
+            wyvernCharacters = [];
+            wyvernCurrentPage = 1;
+            loadWyvernCharacters();
+        }
+    });
+
+    // Granular content rating (SFW / Mature / All incl. Explicit)
+    ratingEl?.addEventListener('change', (e) => {
+        const val = e.target.value;
+        wyvernContentRating = (val === 'mature' || val === 'all') ? val : 'none';
+        wyvernNsfwEnabled = wyvernContentRating !== 'none';
+        setSettings({ wyvernNsfw: wyvernNsfwEnabled, wyvernContentRating });
+        updateWyvernNsfwToggle();
+        updateWyvernFiltersButtonState();
+        reloadCurrentWyvernView();
+    });
+
+    // NSFW toggle (kept outside wyvernModalEventsAttached so it survives provider switches!)
+    on('wyvernNsfwToggle', 'click', () => {
+        if (wyvernNsfwEnabled) {
+            wyvernNsfwEnabled = false;
+            wyvernContentRating = 'none';
+        } else {
+            wyvernNsfwEnabled = true;
+            const savedRating = getSetting('wyvernContentRating');
+            wyvernContentRating = savedRating === 'mature' ? 'mature' : 'all';
+        }
+        setSettings({ wyvernNsfw: wyvernNsfwEnabled, wyvernContentRating });
+        updateWyvernNsfwToggle();
+        updateWyvernFiltersButtonState();
+        reloadCurrentWyvernView();
     });
 
     // Hide owned checkbox
@@ -940,23 +1083,53 @@ function initWyvernView() {
     // Tags dropdown
     initWyvernTagsDropdown();
 
-    // Refresh
+    // Refresh (respects Following view and active creator filter)
     on('refreshWyvernBtn', 'click', () => {
-        wyvernCharacters = [];
-        wyvernCurrentPage = 1;
-        loadWyvernCharacters(true);
+        if (wyvernViewMode === 'following') {
+            loadWyvernFollowing(true);
+        } else if (wyvernCreatorFilter) {
+            loadWyvernCreatorCharacters(wyvernCreatorFilter.uid, wyvernCreatorFilter.displayName, wyvernCreatorFilter.vanityUrl);
+        } else {
+            wyvernCharacters = [];
+            wyvernCurrentPage = 1;
+            loadWyvernCharacters(true);
+        }
     });
 
-    // Load more
+    // Load more (browse)
     on('wyvernLoadMoreBtn', 'click', () => {
         if (wyvernIsLoading) return;
         wyvernCurrentPage++;
         loadWyvernCharacters();
     });
 
+    // Load more (following)
+    on('wyvernFollowingLoadMoreBtn', 'click', async () => {
+        if (wyvernFollowingLoading || !wyvernFollowingHasMore) return;
+        const btn = document.getElementById('wyvernFollowingLoadMoreBtn');
+        const originalHtml = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading...';
+        }
+        try {
+            wyvernFollowingPage++;
+            await loadWyvernFollowing(false, true);
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = originalHtml || '<i class="fa-solid fa-plus"></i> Load More';
+            }
+        }
+    });
+
     // Search
     on('wyvernSearchInput', 'keypress', (e) => {
         if (e.key === 'Enter') performWyvernSearch();
+    });
+    on('wyvernSearchInput', 'input', (e) => {
+        const clearBtn = document.getElementById('wyvernClearSearchBtn');
+        if (clearBtn) clearBtn.classList.toggle('hidden', !e.target.value.trim());
     });
     on('wyvernSearchBtn', 'click', () => performWyvernSearch());
     on('wyvernClearSearchBtn', 'click', () => {
@@ -993,6 +1166,28 @@ function initWyvernView() {
 
         on('wyvernCharClose', 'click', closeWyvernCharPreview);
         on('wyvernDownloadBtn', 'click', () => downloadWyvernCharacter());
+        on('wyvernCopyUrlBtn', 'click', () => {
+            if (!wyvernSelectedChar?.id) return;
+            copyTextToClipboard(getCharacterPageUrl(wyvernSelectedChar.id), 'Character URL copied');
+        });
+        on('wyvernCharLorebookStat', 'click', () => toggleWyvernLorebookInspector());
+        on('wyvernCharLorebookStat', 'keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleWyvernLorebookInspector();
+            }
+        });
+        on('wyvernCharLorebookSectionHeader', 'click', () => toggleWyvernLorebookInspector());
+        on('wyvernCharTags', 'click', (e) => {
+            const tagEl = e.target.closest('.browse-tag[data-tag]');
+            if (!tagEl || tagEl.classList.contains('browse-tags-more')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const tag = tagEl.dataset.tag;
+            if (!tag) return;
+            closeWyvernCharPreview();
+            applyWyvernQuickTagFilter(tag, e.shiftKey);
+        });
 
         const wyvernGalleryGrid = document.getElementById('wyvernCharGalleryGrid');
         if (wyvernGalleryGrid) {
@@ -1022,24 +1217,35 @@ function initWyvernView() {
         document.getElementById('wyvernLoginEmail')?.addEventListener('keypress', loginKeyHandler);
         document.getElementById('wyvernLoginPassword')?.addEventListener('keypress', loginKeyHandler);
 
-        // NSFW toggle
-        on('wyvernNsfwToggle', 'click', () => {
-            wyvernNsfwEnabled = !wyvernNsfwEnabled;
-            setSetting('wyvernNsfw', wyvernNsfwEnabled);
-            updateWyvernNsfwToggle();
-            wyvernCharacters = [];
-            wyvernCurrentPage = 1;
-            loadWyvernCharacters();
-        });
-
         window.registerOverlay?.({ id: 'wyvernCharModal', tier: 7, close: closeWyvernCharPreview });
         window.registerOverlay?.({ id: 'wyvernLoginModal', tier: 6, close: () => hideModal('wyvernLoginModal') });
         window.registerOverlay?.({ id: 'wyvernCreatorBanner', tier: 9, close: () => clearWyvernCreatorFilter() });
     }
 
     loadWyvernToken();
+    updateWyvernFiltersButtonState();
 
     debugLog('Wyvern view initialized');
+}
+
+function dismissWyvernCreatorBannerSilently() {
+    if (!wyvernCreatorFilter) return;
+    wyvernCreatorFilter = null;
+    wyvernCreatorSort = 'created_at';
+    const banner = document.getElementById('wyvernCreatorBanner');
+    if (banner) banner.classList.add('hidden');
+}
+
+function reloadCurrentWyvernView() {
+    if (wyvernViewMode === 'following') {
+        loadWyvernFollowing(true);
+    } else if (wyvernCreatorFilter) {
+        loadWyvernCreatorCharacters(wyvernCreatorFilter.uid, wyvernCreatorFilter.displayName, wyvernCreatorFilter.vanityUrl);
+    } else {
+        wyvernCharacters = [];
+        wyvernCurrentPage = 1;
+        loadWyvernCharacters();
+    }
 }
 
 // ========================================
@@ -1053,6 +1259,14 @@ function loadWyvernToken() {
         debugLog('[WyvernAuth] Loaded token from settings');
     }
     wyvernNsfwEnabled = getSetting('wyvernNsfw') === true;
+    const savedRating = getSetting('wyvernContentRating');
+    if (!wyvernNsfwEnabled) {
+        wyvernContentRating = 'none';
+    } else if (savedRating === 'mature' || savedRating === 'all') {
+        wyvernContentRating = savedRating;
+    } else {
+        wyvernContentRating = 'all';
+    }
     updateWyvernNsfwToggle();
     updateWyvernLoginUI();
 }
@@ -1129,11 +1343,13 @@ function wyvernLogout() {
     clearWyvernTokenRefresh();
     wyvernToken = null;
     wyvernNsfwEnabled = false;
+    wyvernContentRating = 'none';
     setSettings({
         wyvernToken: null,
         wyvernRefreshToken: null,
         wyvernRememberToken: false,
         wyvernNsfw: false,
+        wyvernContentRating: 'none',
         wyvernEmail: null,
         wyvernPassword: null,
         wyvernUid: null,
@@ -1246,7 +1462,7 @@ async function attemptWyvernTokenRecovery() {
     }
 }
 
-async function tryWyvernAutoLogin() {
+async function tryWyvernAutoLogin({ skipReload = false } = {}) {
     if (wyvernToken && getTokenTTL(wyvernToken) > 60) {
         // Token is valid - schedule refresh
         const refreshToken = getSetting('wyvernRefreshToken');
@@ -1259,7 +1475,7 @@ async function tryWyvernAutoLogin() {
     if (recovered) {
         updateWyvernNsfwToggle();
         updateWyvernLoginUI();
-        if (wyvernNsfwEnabled) {
+        if (!skipReload && wyvernNsfwEnabled && wyvernDelegatesInitialized) {
             wyvernCharacters = [];
             wyvernCurrentPage = 1;
             loadWyvernCharacters();
@@ -1269,20 +1485,29 @@ async function tryWyvernAutoLogin() {
 
 function updateWyvernNsfwToggle() {
     const btn = document.getElementById('wyvernNsfwToggle');
-    if (!btn) return;
-
-    if (wyvernNsfwEnabled) {
-        btn.classList.add('active');
-        btn.style.opacity = '1';
-        btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>NSFW On</span>';
-        btn.title = wyvernToken
-            ? 'NSFW content enabled — click to disable'
-            : 'NSFW content enabled (limited without login) — click to disable';
-    } else {
-        btn.classList.remove('active');
-        btn.style.opacity = '0.7';
-        btn.innerHTML = '<i class="fa-solid fa-shield-halved"></i> <span>SFW Only</span>';
-        btn.title = 'Click to enable NSFW content';
+    if (btn) {
+        if (wyvernContentRating === 'mature') {
+            btn.classList.add('active');
+            btn.style.opacity = '1';
+            btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>Mature</span>';
+            btn.title = 'Mature content enabled — click to show SFW only';
+        } else if (wyvernNsfwEnabled) {
+            btn.classList.add('active');
+            btn.style.opacity = '1';
+            btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>NSFW On</span>';
+            btn.title = wyvernToken
+                ? 'NSFW content enabled — click to disable'
+                : 'NSFW content enabled (limited without login) — click to disable';
+        } else {
+            btn.classList.remove('active');
+            btn.style.opacity = '0.7';
+            btn.innerHTML = '<i class="fa-solid fa-shield-halved"></i> <span>SFW Only</span>';
+            btn.title = 'Click to enable NSFW content';
+        }
+    }
+    const ratingEl = document.getElementById('wyvernRatingSelect');
+    if (ratingEl && ratingEl.value !== wyvernContentRating) {
+        ratingEl.value = wyvernContentRating;
     }
 }
 
@@ -1323,9 +1548,10 @@ function openWyvernLoginModal() {
     if (!modal) return;
     // Sync remember checkbox from saved setting
     const rememberCheckbox = document.getElementById('wyvernRememberKey');
-    if (rememberCheckbox) rememberCheckbox.checked = getSetting('wyvernRememberCredentials') ?? true;
+    if (rememberCheckbox) rememberCheckbox.checked = getSetting('wyvernRememberToken') ?? true;
     updateWyvernLoginUI();
     modal.classList.remove('hidden');
+    window.pushOverlayGuard?.();
 }
 
 // ========================================
@@ -1362,8 +1588,9 @@ function initWyvernTagsDropdown() {
         if (e.key === 'Enter') {
             e.preventDefault();
             const value = searchInput.value.trim().toLowerCase();
-            if (value && !wyvernTagFilters.has(value)) {
-                wyvernTagFilters.set(value, 'include');
+            if (value) {
+                wyvernTagFilters.set(value, e.shiftKey ? 'exclude' : 'include');
+                if (!wyvernPopularTags.includes(value)) wyvernPopularTags.unshift(value);
                 searchInput.value = '';
                 updateWyvernTagsButtonState();
                 renderWyvernTagsList('');
@@ -1377,43 +1604,73 @@ function initWyvernTagsDropdown() {
         if (searchInput) searchInput.value = '';
         renderWyvernTagsList('');
         updateWyvernTagsButtonState();
-        wyvernCharacters = [];
-        wyvernCurrentPage = 1;
-        loadWyvernCharacters();
+        triggerWyvernTagReloadImmediate();
     });
 }
 
 let wyvernTagFilterDebounceTimeout = null;
 
+function triggerWyvernTagReloadImmediate() {
+    if (wyvernViewMode === 'following') {
+        renderWyvernFollowing(false);
+    } else if (wyvernCreatorFilter) {
+        renderWyvernGrid(false);
+    } else {
+        wyvernCharacters = [];
+        wyvernCurrentPage = 1;
+        loadWyvernCharacters();
+    }
+}
+
 function triggerWyvernReloadDebounced() {
     if (wyvernTagFilterDebounceTimeout) clearTimeout(wyvernTagFilterDebounceTimeout);
     wyvernTagFilterDebounceTimeout = setTimeout(() => {
         wyvernTagFilterDebounceTimeout = null;
-        wyvernCharacters = [];
-        wyvernCurrentPage = 1;
-        loadWyvernCharacters();
+        triggerWyvernTagReloadImmediate();
     }, 500);
+}
+
+function applyWyvernQuickTagFilter(tagText, exclude = false) {
+    const normalized = (tagText || '').toLowerCase().trim();
+    if (!normalized) return;
+
+    if (!wyvernPopularTags.includes(normalized)) {
+        wyvernPopularTags.unshift(normalized);
+    }
+    wyvernTagFilters.set(normalized, exclude ? 'exclude' : 'include');
+    updateWyvernTagsButtonState();
+    const dropdown = document.getElementById('wyvernTagsDropdown');
+    if (dropdown && !dropdown.classList.contains('hidden')) {
+        const searchInput = document.getElementById('wyvernTagsSearchInput');
+        renderWyvernTagsList(searchInput?.value || '');
+    }
+    showToast(exclude ? `Excluding tag: ${normalized}` : `Filtering by tag: ${normalized}`, 'info', 2000);
+    triggerWyvernTagReloadImmediate();
 }
 
 function renderWyvernTagsList(filter = '') {
     const container = document.getElementById('wyvernTagsList');
     if (!container) return;
 
-    if (wyvernPopularTags.length === 0) {
-        container.innerHTML = '<div class="browse-tags-empty">Type a tag name and press Enter to filter</div>';
-        return;
+    // Combine popular tags with any custom active filter tags so custom tags always show up
+    const combinedSet = new Set(wyvernPopularTags);
+    for (const activeTag of wyvernTagFilters.keys()) {
+        combinedSet.add(activeTag);
     }
+    const allTags = [...combinedSet];
 
-    const filterLower = filter.toLowerCase();
-    const filteredTags = filter
-        ? wyvernPopularTags.filter(tag => tag.toLowerCase().includes(filterLower))
-        : wyvernPopularTags;
+    const filterLower = filter.trim().toLowerCase();
+    const filteredTags = filterLower
+        ? allTags.filter(tag => tag.toLowerCase().includes(filterLower))
+        : allTags;
 
-    const hasExactMatch = filter && filteredTags.some(t => t.toLowerCase() === filterLower);
-    const showCustomAdd = filter && filterLower.length >= 2 && !hasExactMatch;
+    const hasExactMatch = filterLower && filteredTags.some(t => t.toLowerCase() === filterLower);
+    const showCustomAdd = filterLower.length >= 2 && !hasExactMatch;
 
     if (filteredTags.length === 0 && !showCustomAdd) {
-        container.innerHTML = '<div class="browse-tags-empty">No matching tags — press Enter to add as filter</div>';
+        container.innerHTML = allTags.length === 0
+            ? '<div class="browse-tags-empty">Type a tag name and press Enter to filter</div>'
+            : '<div class="browse-tags-empty">No matching tags — press Enter to add as filter</div>';
         return;
     }
 
@@ -1451,14 +1708,13 @@ function renderWyvernTagsList(filter = '') {
     }).join('');
 
     container.querySelector('.browse-tag-custom-add')?.addEventListener('click', () => {
-        if (!wyvernTagFilters.has(filterLower)) {
-            wyvernTagFilters.set(filterLower, 'include');
-            updateWyvernTagsButtonState();
-            renderWyvernTagsList('');
-            const searchInput = document.getElementById('wyvernTagsSearchInput');
-            if (searchInput) searchInput.value = '';
-            triggerWyvernReloadDebounced();
-        }
+        wyvernTagFilters.set(filterLower, 'include');
+        if (!wyvernPopularTags.includes(filterLower)) wyvernPopularTags.unshift(filterLower);
+        updateWyvernTagsButtonState();
+        renderWyvernTagsList('');
+        const searchInput = document.getElementById('wyvernTagsSearchInput');
+        if (searchInput) searchInput.value = '';
+        triggerWyvernReloadDebounced();
     });
 
     container.querySelectorAll('.browse-tag-filter-item[data-tag]').forEach(item => {
@@ -1531,7 +1787,11 @@ function updateWyvernTagsButtonState() {
 function updateWyvernFiltersButtonState() {
     const btn = document.getElementById('wyvernFiltersBtn');
     if (!btn) return;
-    const count = (wyvernFilterHideOwned ? 1 : 0) + (wyvernFilterHidePossible ? 1 : 0) + (wyvernFilterHasLorebook ? 1 : 0) + (wyvernFilterHasAltGreetings ? 1 : 0);
+    const count = (wyvernFilterHideOwned ? 1 : 0)
+        + (wyvernFilterHidePossible ? 1 : 0)
+        + (wyvernFilterHasLorebook ? 1 : 0)
+        + (wyvernFilterHasAltGreetings ? 1 : 0)
+        + (wyvernSortOrder === 'ASC' ? 1 : 0);
     btn.classList.toggle('has-filters', count > 0);
     btn.innerHTML = count > 0
         ? `<i class="fa-solid fa-sliders"></i> Features (${count})`
@@ -1573,6 +1833,7 @@ function performWyvernSearch() {
     wyvernCurrentSearch = searchInput?.value.trim() || '';
     const clearBtn = document.getElementById('wyvernClearSearchBtn');
     if (clearBtn) clearBtn.classList.toggle('hidden', !wyvernCurrentSearch);
+    dismissWyvernCreatorBannerSilently();
     wyvernCharacters = [];
     wyvernCurrentPage = 1;
     loadWyvernCharacters();
@@ -1626,6 +1887,28 @@ async function loadWyvernCharacters(forceRefresh = false) {
 
     const loadMoreBtn = document.getElementById('wyvernLoadMoreBtn');
 
+    // Recommended requires authentication — render a clean login prompt instead of a stuck skeleton
+    if (wyvernCurrentSort === 'recommended' && !wyvernToken) {
+        wyvernCharacters = [];
+        wyvernHasMore = false;
+        wyvernBrowseView.updateLoadMoreVisibility('wyvernLoadMore', false, false);
+        if (grid) {
+            grid.innerHTML = `
+                <div class="chub-timeline-empty">
+                    <i class="fa-solid fa-star"></i>
+                    <h3>Login Required</h3>
+                    <p>Log in to your Wyvern account to see personalized recommendations.</p>
+                    <button class="action-btn primary" id="wyvernRecommendedLoginBtn">
+                        <i class="fa-solid fa-sign-in-alt"></i> Log In
+                    </button>
+                </div>
+            `;
+            grid.querySelector('#wyvernRecommendedLoginBtn')?.addEventListener('click', () => openWyvernLoginModal());
+        }
+        showToast('Login required for recommendations', 'warning');
+        return;
+    }
+
     if (wyvernCurrentPage === 1) {
         renderSkeletonGrid(grid);
     }
@@ -1641,12 +1924,6 @@ async function loadWyvernCharacters(forceRefresh = false) {
     try {
         // Recommended: separate endpoint, single batch, requires auth
         if (wyvernCurrentSort === 'recommended') {
-            if (!wyvernToken) {
-                showToast('Login required for recommendations', 'warning');
-                wyvernIsLoading = false;
-                return;
-            }
-
             const headers = getWyvernHeaders(true);
             const response = await fetchWithProxy(`${WYVERN_API_BASE}/recommendations/characters?limit=48`, {
                 method: 'GET',
@@ -1661,7 +1938,6 @@ async function loadWyvernCharacters(forceRefresh = false) {
             wyvernHasMore = false;
             renderWyvernGrid(false);
             wyvernBrowseView.updateLoadMoreVisibility('wyvernLoadMore', false, true);
-            wyvernIsLoading = false;
             return;
         }
 
@@ -1683,21 +1959,21 @@ async function loadWyvernCharacters(forceRefresh = false) {
             params.set('q', wyvernCurrentSearch);
         } else {
             params.set('sort', wyvernCurrentSort);
-            params.set('order', 'DESC');
+            params.set('order', wyvernSortOrder);
         }
 
-        // NSFW rating filter
-        if (wyvernNsfwEnabled && wyvernToken) {
-            // Authenticated + NSFW on: omit rating to get all content
-        } else if (wyvernCurrentSort === 'nsfw-popular') {
-            // nsfw-popular sort returns explicit content without auth
-        } else {
+        // Granular content rating filter: 'none' (SFW), 'mature', or 'all' (incl. Explicit)
+        if (wyvernContentRating === 'mature') {
+            params.set('rating', 'mature');
+        } else if (wyvernContentRating === 'all') {
+            // Omit rating to include all ratings permitted by auth/sort
+        } else if (wyvernCurrentSort !== 'nsfw-popular') {
             params.set('rating', 'none');
         }
 
         debugLog('[Wyvern] Loading characters:', params.toString());
 
-        const headers = getWyvernHeaders(wyvernNsfwEnabled && !!wyvernToken);
+        const headers = getWyvernHeaders(wyvernContentRating !== 'none' && !!wyvernToken);
         const response = await fetchWithProxy(`${WYVERN_API_BASE}/exploreSearch/characters?${params}`, {
             method: 'GET',
             headers
@@ -1759,9 +2035,11 @@ async function loadWyvernCharacters(forceRefresh = false) {
                 const moreRes = await fetchWithProxy(`${WYVERN_API_BASE}/exploreSearch/characters?${params}`, {
                     method: 'GET', headers
                 });
+                if (!wyvernDelegatesInitialized || gen !== wyvernLoadGeneration) return;
                 if (!moreRes.ok) break;
 
                 const moreData = await moreRes.json();
+                if (!wyvernDelegatesInitialized || gen !== wyvernLoadGeneration) return;
                 const moreNodes = moreData.results || [];
                 const existingAutoIds = new Set(wyvernCharacters.map(c => c.id));
                 for (const node of moreNodes) {
@@ -1775,11 +2053,14 @@ async function loadWyvernCharacters(forceRefresh = false) {
             }
         }
 
+        if (!wyvernDelegatesInitialized || gen !== wyvernLoadGeneration) return;
+
         renderWyvernGrid(wasAppend);
 
         wyvernBrowseView.updateLoadMoreVisibility('wyvernLoadMore', wyvernHasMore, wyvernCharacters.length > 0);
 
     } catch (e) {
+        if (gen !== wyvernLoadGeneration) return;
         console.error('[Wyvern] Load error:', e);
         if (wyvernCurrentPage === 1) {
             renderBrowseError(grid, {
@@ -1793,10 +2074,12 @@ async function loadWyvernCharacters(forceRefresh = false) {
             showToast('Failed to load more: ' + e.message, 'error');
         }
     } finally {
-        wyvernIsLoading = false;
-        if (loadMoreBtn) {
-            loadMoreBtn.disabled = false;
-            loadMoreBtn.innerHTML = '<i class="fa-solid fa-plus"></i> Load More';
+        if (gen === wyvernLoadGeneration) {
+            wyvernIsLoading = false;
+            if (loadMoreBtn) {
+                loadMoreBtn.disabled = false;
+                loadMoreBtn.innerHTML = '<i class="fa-solid fa-plus"></i> Load More';
+            }
         }
     }
 }
@@ -1815,13 +2098,17 @@ async function switchWyvernViewMode(mode) {
     const browseSection = document.getElementById('wyvernBrowseSection');
     const followingSection = document.getElementById('wyvernFollowingSection');
 
-    const sortContainer = document.getElementById('wyvernSortSelect')?.closest('.browse-sort-container');
+    const browseSortEl = document.getElementById('wyvernSortSelect');
+    const followingSortEl = document.getElementById('wyvernFollowingSortSelect');
+    const browseSortTarget = browseSortEl?._customSelect?.container || browseSortEl;
+    const followingSortTarget = followingSortEl?._customSelect?.container || followingSortEl;
 
     if (mode === 'browse') {
         browseSection?.classList.remove('hidden');
         followingSection?.classList.add('hidden');
 
-        if (sortContainer) sortContainer.style.display = '';
+        if (browseSortTarget) browseSortTarget.classList.remove('browse-filter-hidden');
+        if (followingSortTarget) followingSortTarget.classList.add('browse-filter-hidden');
 
         if (wyvernCharacters.length === 0) {
             loadWyvernCharacters();
@@ -1832,12 +2119,13 @@ async function switchWyvernViewMode(mode) {
         browseSection?.classList.add('hidden');
         followingSection?.classList.remove('hidden');
 
-        if (sortContainer) sortContainer.style.display = 'none';
+        if (browseSortTarget) browseSortTarget.classList.add('browse-filter-hidden');
+        if (followingSortTarget) followingSortTarget.classList.remove('browse-filter-hidden');
 
         if (wyvernFollowingCharacters.length === 0) {
             loadWyvernFollowing();
         } else {
-            renderWyvernFollowing();
+            renderWyvernFollowing(false);
         }
     }
 }
@@ -1850,9 +2138,10 @@ let wyvernFollowingPage = 1;
 let wyvernFollowingHasMore = true;
 const FOLLOWING_PAGE_SIZE = 30;
 
-async function loadWyvernFollowing(forceRefresh = false) {
+async function loadWyvernFollowing(forceRefresh = false, appendOnly = false) {
     if (!wyvernToken) {
         renderWyvernFollowingEmpty('login');
+        wyvernBrowseView.updateLoadMoreVisibility('wyvernFollowingLoadMore', false, false);
         return;
     }
 
@@ -1890,6 +2179,7 @@ async function loadWyvernFollowing(forceRefresh = false) {
         } catch (e) {
             if (e.message?.includes('401')) {
                 renderWyvernFollowingEmpty('login');
+                wyvernBrowseView.updateLoadMoreVisibility('wyvernFollowingLoadMore', false, false);
                 return;
             }
             throw e;
@@ -1902,6 +2192,7 @@ async function loadWyvernFollowing(forceRefresh = false) {
 
         if (items.length === 0 && wyvernFollowingCharacters.length === 0) {
             renderWyvernFollowingEmpty('empty');
+            wyvernBrowseView.updateLoadMoreVisibility('wyvernFollowingLoadMore', false, false);
             return;
         }
 
@@ -1913,18 +2204,21 @@ async function loadWyvernFollowing(forceRefresh = false) {
                 wyvernFollowingCharacters.push(c);
             }
         }
+        extractWyvernTagsFromResults(wyvernFollowingCharacters);
 
         debugLog('[WyvernFollowing] Total characters:', wyvernFollowingCharacters.length);
 
-        renderWyvernFollowing();
+        renderWyvernFollowing(appendOnly && wyvernFollowingPage > 1 && wyvernFollowingSort === 'newest');
+        wyvernBrowseView.updateLoadMoreVisibility('wyvernFollowingLoadMore', wyvernFollowingHasMore, wyvernFollowingCharacters.length > 0);
 
     } catch (err) {
         console.error('[WyvernFollowing] Error loading timeline:', err);
         if (err.message?.includes('401')) {
             renderWyvernFollowingEmpty('login');
+            wyvernBrowseView.updateLoadMoreVisibility('wyvernFollowingLoadMore', false, false);
             return;
         }
-        if (grid) {
+        if (grid && wyvernFollowingPage === 1) {
             renderBrowseError(grid, {
                 provider: 'wyvern',
                 error: err,
@@ -1933,6 +2227,8 @@ async function loadWyvernFollowing(forceRefresh = false) {
                 flags: { token: !!wyvernToken, nsfw: wyvernNsfwEnabled },
                 retry: () => loadWyvernFollowing(true),
             });
+        } else {
+            showToast('Failed to load more: ' + err.message, 'error');
         }
     } finally {
         wyvernFollowingLoading = false;
@@ -1955,8 +2251,7 @@ function renderWyvernFollowingEmpty(reason) {
             </div>
         `;
         document.getElementById('wyvernFollowingLoginBtn')?.addEventListener('click', () => {
-            const modal = document.getElementById('wyvernLoginModal');
-            if (modal) modal.classList.remove('hidden');
+            openWyvernLoginModal();
         });
     } else if (reason === 'no_follows' || reason === 'empty') {
         grid.innerHTML = `
@@ -1973,10 +2268,27 @@ function renderWyvernFollowingEmpty(reason) {
 }
 
 function sortWyvernFollowingCharacters(characters) {
-    return [...characters].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    const list = [...characters];
+    switch (wyvernFollowingSort) {
+        case 'votes':
+            return list.sort((a, b) => getCharStats(b).likes - getCharStats(a).likes);
+        case 'messages':
+            return list.sort((a, b) => getCharStats(b).messages - getCharStats(a).messages);
+        case 'name_asc':
+            return list.sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase()));
+        case 'newest':
+        default:
+            return list.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    }
 }
 
 function _handleFollowingCardClick(e) {
+    const tagEl = e.target.closest('.browse-card-tag[data-tag]');
+    if (tagEl) {
+        e.stopPropagation();
+        applyWyvernQuickTagFilter(tagEl.dataset.tag, e.shiftKey);
+        return;
+    }
     const creatorLink = e.target.closest('.browse-card-creator-link');
     if (creatorLink) {
         e.stopPropagation();
@@ -1996,7 +2308,7 @@ function _handleFollowingCardClick(e) {
     if (char) openWyvernCharPreview(char);
 }
 
-function renderWyvernFollowing() {
+function renderWyvernFollowing(appendOnly = false) {
     const grid = document.getElementById('wyvernFollowingGrid');
     if (!grid) return;
 
@@ -2013,12 +2325,24 @@ function renderWyvernFollowing() {
     if (wyvernFilterHasAltGreetings) {
         filtered = filtered.filter(c => getWyvernAltGreetings(c).length > 0);
     }
-    const wyvernPersistentExclude = getProviderExcludeTags('wyvern');
-    if (wyvernPersistentExclude.length > 0) {
-        const lowerExclude = wyvernPersistentExclude.map(t => t.toLowerCase());
+
+    // Apply both include and exclude tag filters + persistent excludes in Following mode
+    const includeTags = [];
+    const excludeTags = [];
+    for (const [tag, state] of wyvernTagFilters) {
+        if (state === 'include') includeTags.push(tag.toLowerCase());
+        else if (state === 'exclude') excludeTags.push(tag.toLowerCase());
+    }
+    for (const t of getProviderExcludeTags('wyvern')) {
+        const lt = t.toLowerCase();
+        if (!excludeTags.includes(lt)) excludeTags.push(lt);
+    }
+    if (includeTags.length > 0 || excludeTags.length > 0) {
         filtered = filtered.filter(c => {
             const charTags = (c.tags || []).map(t => t.toLowerCase());
-            return !lowerExclude.some(et => charTags.includes(et));
+            if (includeTags.length > 0 && !includeTags.every(t => charTags.includes(t))) return false;
+            if (excludeTags.length > 0 && excludeTags.some(t => charTags.includes(t))) return false;
+            return true;
         });
     }
 
@@ -2035,6 +2359,21 @@ function renderWyvernFollowing() {
         return;
     }
 
+    // Non-destructive append when loading more pages
+    if (appendOnly && grid.querySelector('.browse-card')) {
+        const existingIds = new Set();
+        for (const card of grid.querySelectorAll('.browse-card[data-char-id]')) {
+            existingIds.add(card.dataset.charId);
+        }
+        const newChars = sorted.filter(c => c.id && !existingIds.has(c.id));
+        if (newChars.length > 0) {
+            grid.insertAdjacentHTML('beforeend', newChars.map(c => createWyvernCard(c)).join(''));
+            wyvernBrowseView.observeImages(grid);
+        }
+        return;
+    }
+
+    wyvernBrowseView.disconnectImageObserver();
     grid.innerHTML = sorted.map(c => createWyvernCard(c)).join('');
     wyvernBrowseView.observeImages(grid);
 }
@@ -2234,18 +2573,23 @@ function renderWyvernGrid(appendOnly = false) {
         displayCharacters = displayCharacters.filter(c => !isCharPossibleMatchObj(c));
     }
     // Exclude tags - client-side filter (Wyvern API has no server-side exclude)
+    // Also apply include tags client-side when viewing a creator (user endpoint ignores tags)
+    const includeTags = [];
     const excludeTags = [];
     for (const [tag, state] of wyvernTagFilters) {
-        if (state === 'exclude') excludeTags.push(tag);
+        if (state === 'include') includeTags.push(tag.toLowerCase());
+        else if (state === 'exclude') excludeTags.push(tag.toLowerCase());
     }
     for (const t of getProviderExcludeTags('wyvern')) {
         const lt = t.toLowerCase();
         if (!excludeTags.includes(lt)) excludeTags.push(lt);
     }
-    if (excludeTags.length > 0) {
+    if ((wyvernCreatorFilter && includeTags.length > 0) || excludeTags.length > 0) {
         displayCharacters = displayCharacters.filter(c => {
             const charTags = (c.tags || []).map(t => t.toLowerCase());
-            return !excludeTags.some(et => charTags.includes(et));
+            if (wyvernCreatorFilter && includeTags.length > 0 && !includeTags.every(t => charTags.includes(t))) return false;
+            if (excludeTags.length > 0 && excludeTags.some(et => charTags.includes(et))) return false;
+            return true;
         });
     }
     if (wyvernFilterHasLorebook) {
@@ -2296,6 +2640,12 @@ function setupWyvernGridDelegates() {
     if (wyvernDelegatesInitialized) return;
 
     const cardClickHandler = (e) => {
+        const tagEl = e.target.closest('.browse-card-tag[data-tag]');
+        if (tagEl) {
+            e.stopPropagation();
+            applyWyvernQuickTagFilter(tagEl.dataset.tag, e.shiftKey);
+            return;
+        }
         // Creator link click - load creator's characters
         const creatorLink = e.target.closest('.browse-card-creator-link');
         if (creatorLink) {
@@ -2373,7 +2723,7 @@ function createWyvernCard(char) {
                 <div class="browse-card-name">${escapeHtml(name)}</div>
                 <span class="browse-card-creator-link" data-creator-uid="${escapeHtml(creatorUid)}" data-creator-name="${escapeHtml(creatorName)}" data-creator-vanity="${escapeHtml(char.creator?.vanityUrl || '')}" title="Click to see all characters by ${escapeHtml(creatorName)}">${escapeHtml(creatorName)}</span>
                 <div class="browse-card-tags">
-                    ${tags.map(t => `<span class="browse-card-tag" title="${escapeHtml(t)}">${escapeHtml(t)}</span>`).join('')}
+                    ${tags.map(t => `<span class="browse-card-tag" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('')}
                 </div>
             </div>
             <div class="browse-card-footer">
@@ -2436,6 +2786,11 @@ async function openWyvernCharPreview(char) {
     };
     const greetingsStat = document.getElementById('wyvernCharGreetingsStat');
     const greetingsCount = document.getElementById('wyvernCharGreetingsCount');
+    const lorebookStat = document.getElementById('wyvernCharLorebookStat');
+    const lorebookLabel = document.getElementById('wyvernCharLorebookLabel');
+    const lorebookSection = document.getElementById('wyvernCharLorebookSection');
+    const lorebookList = document.getElementById('wyvernCharLorebookList');
+    const lorebookCount = document.getElementById('wyvernCharLorebookCount');
     const descSection = document.getElementById('wyvernCharDescriptionSection');
     const descEl = document.getElementById('wyvernCharDescription');
     const personalitySection = document.getElementById('wyvernCharPersonalitySection');
@@ -2446,6 +2801,10 @@ async function openWyvernCharPreview(char) {
     const firstMsgEl = document.getElementById('wyvernCharFirstMsg');
     const examplesSection = document.getElementById('wyvernCharExamplesSection');
     const examplesEl = document.getElementById('wyvernCharExamples');
+    const sharedInfoSection = document.getElementById('wyvernCharSharedInfoSection');
+    const sharedInfoEl = document.getElementById('wyvernCharSharedInfo');
+    const charNoteSection = document.getElementById('wyvernCharNoteSection');
+    const charNoteEl = document.getElementById('wyvernCharNote');
     const altGreetingsSection = document.getElementById('wyvernCharAltGreetingsSection');
     const altGreetingsEl = document.getElementById('wyvernCharAltGreetings');
     const altGreetingsCountEl = document.getElementById('wyvernCharAltGreetingsCount');
@@ -2479,6 +2838,16 @@ async function openWyvernCharPreview(char) {
         creatorEl.title = creatorName;
         creatorEl.onclick = (e) => e.preventDefault();
     }
+    const creatorExternal = document.getElementById('wyvernCreatorExternal');
+    if (creatorExternal) {
+        const profileSlug = char.creator?.vanityUrl || char.creator?.uid;
+        if (profileSlug) {
+            creatorExternal.href = `${WYVERN_SITE_BASE}/profiles/${encodeURIComponent(profileSlug)}`;
+            creatorExternal.style.display = '';
+        } else {
+            creatorExternal.style.display = 'none';
+        }
+    }
     openInBrowserBtn.href = getCharacterPageUrl(charId);
     const stats = getCharStats(char);
     messagesEl.innerHTML = `<i class="fa-solid fa-message"></i> ${formatNumber(stats.messages)}`;
@@ -2488,7 +2857,7 @@ async function openWyvernCharPreview(char) {
 
     // Tags
     const tags = char.tags || [];
-    tagsEl.innerHTML = tags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+    tagsEl.innerHTML = tags.map(t => `<span class="browse-tag" data-tag="${escapeHtml(t)}" title="${escapeHtml(t)} — Click to include, Shift+click to exclude">${escapeHtml(t)}</span>`).join('');
     requestAnimationFrame(() => applyTagsClamp(tagsEl));
 
     // Stats
@@ -2526,6 +2895,13 @@ async function openWyvernCharPreview(char) {
         greetingsStat.style.display = 'none';
     }
 
+    // Lorebook stat & inspector reset
+    wyvernPreviewLorebooks = Array.isArray(char.lorebooks) ? char.lorebooks : [];
+    if (lorebookSection) lorebookSection.style.display = 'none';
+    if (lorebookList) lorebookList.innerHTML = '';
+    if (lorebookCount) lorebookCount.textContent = '';
+    updateWyvernLorebookStat(wyvernPreviewLorebooks);
+
     // defLoading kept around for the fetch-failure message path below; skeletons are the loading indicator otherwise.
     const defLoading = document.getElementById('wyvernCharDefinitionLoading');
     if (defLoading) defLoading.style.display = 'none';
@@ -2533,6 +2909,10 @@ async function openWyvernCharPreview(char) {
     personalitySection.style.display = 'block'; personalityEl.innerHTML = skeletonLines(2);
     scenarioSection.style.display = 'block'; scenarioEl.innerHTML = skeletonLines(2);
     examplesSection.style.display = 'block'; examplesEl.innerHTML = skeletonLines(3);
+    if (sharedInfoSection) sharedInfoSection.style.display = 'none';
+    if (sharedInfoEl) sharedInfoEl.innerHTML = '';
+    if (charNoteSection) charNoteSection.style.display = 'none';
+    if (charNoteEl) charNoteEl.innerHTML = '';
     firstMsgSection.style.display = 'block'; firstMsgEl.innerHTML = skeletonLines(4);
     if (altGreetingsSection) altGreetingsSection.style.display = 'none';
     if (altGreetingsEl) altGreetingsEl.innerHTML = '';
@@ -2655,6 +3035,22 @@ async function openWyvernCharPreview(char) {
                 examplesSection.style.display = 'none';
             }
 
+            if (node.shared_info && sharedInfoSection && sharedInfoEl) {
+                sharedInfoSection.style.display = 'block';
+                deferRender(sharedInfoEl, () => safePurify(formatRichText(node.shared_info, char.name, true), BROWSE_PURIFY_CONFIG));
+                sharedInfoEl.dataset.fullContent = node.shared_info;
+            } else if (sharedInfoSection) {
+                sharedInfoSection.style.display = 'none';
+            }
+
+            if (node.character_note && charNoteSection && charNoteEl) {
+                charNoteSection.style.display = 'block';
+                deferRender(charNoteEl, () => safePurify(formatRichText(node.character_note, char.name, true), BROWSE_PURIFY_CONFIG));
+                charNoteEl.dataset.fullContent = node.character_note;
+            } else if (charNoteSection) {
+                charNoteSection.style.display = 'none';
+            }
+
             if (node.first_mes) {
                 firstMsgSection.style.display = 'block';
                 deferRender(firstMsgEl, () => safePurify(formatRichText(node.first_mes, char.name, true), BROWSE_PURIFY_CONFIG));
@@ -2663,6 +3059,15 @@ async function openWyvernCharPreview(char) {
                 firstMsgSection.style.display = 'none';
             }
         });
+
+        // Lorebooks (merge/display all attached lorebooks)
+        if (Array.isArray(node.lorebooks)) {
+            wyvernPreviewLorebooks = node.lorebooks;
+            updateWyvernLorebookStat(wyvernPreviewLorebooks);
+            if (lorebookSection && lorebookSection.style.display !== 'none') {
+                renderWyvernLorebookEntries(wyvernPreviewLorebooks);
+            }
+        }
 
         // Alt greetings
         if (node.alternate_greetings?.length > 0) {
@@ -2704,6 +3109,9 @@ async function openWyvernCharPreview(char) {
             personality: char.personality,
             scenario: char.scenario,
             mes_example: char.mes_example,
+            shared_info: char.shared_info,
+            character_note: char.character_note,
+            lorebooks: Array.isArray(char.lorebooks) ? char.lorebooks : undefined,
             first_mes: char.first_mes,
             creator_notes: char.creator_notes,
             alternate_greetings: charAltGreetings,
@@ -2727,7 +3135,7 @@ async function openWyvernCharPreview(char) {
         const fetchSignal = wyvernDetailFetchController.signal;
         try {
             const detailUrl = `${WYVERN_API_BASE}/characters/${charId}`;
-            const response = await fetchWithProxy(detailUrl, { signal: fetchSignal });
+            const response = await fetchWithProxy(detailUrl, { headers: getWyvernHeaders(true), signal: fetchSignal });
             const detailData = await response.json();
             if (fetchSignal.aborted || wyvernSelectedChar !== char) {
                 debugLog('[Wyvern] Detail fetch completed but modal moved on — discarding');
@@ -2740,6 +3148,9 @@ async function openWyvernCharPreview(char) {
                     personality: detailData.personality,
                     scenario: detailData.scenario,
                     mes_example: detailData.mes_example,
+                    shared_info: detailData.shared_info,
+                    character_note: detailData.character_note,
+                    lorebooks: Array.isArray(detailData.lorebooks) ? detailData.lorebooks : [],
                     first_mes: detailData.first_mes,
                     creator_notes: detailData.creator_notes,
                     alternate_greetings: getWyvernAltGreetings(detailData),
@@ -2760,18 +3171,22 @@ async function openWyvernCharPreview(char) {
                 if (wyvernSelectedChar === char) {
                     // Fall back so the creator-notes skeleton doesnt sit forever.
                     setWyvernCreatorNotes(char.creator_notes || char.tagline);
-                    // No def data arriving: collapse skeletons.
-                    descSection.style.display = 'none';
-                    personalitySection.style.display = 'none';
-                    scenarioSection.style.display = 'none';
-                    examplesSection.style.display = 'none';
-                    firstMsgSection.style.display = 'none';
-                    if (defLoading) {
-                        defLoading.innerHTML = '<em style="color: var(--text-secondary, #888)">Could not load character definition. The character can still be imported with basic info.</em>';
-                        defLoading.style.display = 'block';
+                    // Only collapse skeletons & show failure notice if we didn't already render inline definition data!
+                    if (!hasInlineDefinition) {
+                        descSection.style.display = 'none';
+                        personalitySection.style.display = 'none';
+                        scenarioSection.style.display = 'none';
+                        examplesSection.style.display = 'none';
+                        firstMsgSection.style.display = 'none';
+                        if (defLoading) {
+                            defLoading.innerHTML = '<em style="color: var(--text-secondary, #888)">Could not load character definition. The character can still be imported with basic info.</em>';
+                            defLoading.style.display = 'block';
+                        }
                     }
-                    const gs = document.getElementById('wyvernCharGallerySection');
-                    if (gs) gs.style.display = 'none';
+                    if (!char.gallery?.length) {
+                        const gs = document.getElementById('wyvernCharGallerySection');
+                        if (gs) gs.style.display = 'none';
+                    }
                 }
             }
         }
@@ -2779,6 +3194,102 @@ async function openWyvernCharPreview(char) {
         // No fetch path: resolve from the slim data.
         setWyvernCreatorNotes(char.creator_notes || char.tagline);
     }
+}
+
+function getWyvernLorebookEntriesFlat(lorebooks) {
+    if (!Array.isArray(lorebooks)) return [];
+    const groups = [];
+    let total = 0;
+    for (let i = 0; i < lorebooks.length; i++) {
+        const lb = lorebooks[i];
+        if (!lb || typeof lb !== 'object') continue;
+        const raw = Array.isArray(lb.entries) ? lb.entries
+            : (lb.entries && typeof lb.entries === 'object') ? Object.values(lb.entries)
+            : [];
+        const entries = raw.filter(e => e && typeof e === 'object');
+        total += entries.length;
+        groups.push({ name: lb.name || `Lorebook ${i + 1}`, entries });
+    }
+    return { groups, total };
+}
+
+function updateWyvernLorebookStat(lorebooks) {
+    const stat = document.getElementById('wyvernCharLorebookStat');
+    const label = document.getElementById('wyvernCharLorebookLabel');
+    if (!stat) return;
+    if (!Array.isArray(lorebooks) || lorebooks.length === 0) {
+        stat.style.display = 'none';
+        return;
+    }
+    const { total } = getWyvernLorebookEntriesFlat(lorebooks);
+    stat.style.display = 'flex';
+    if (label) {
+        label.textContent = total > 0 ? `Lorebook (${total})` : `Lorebook (${lorebooks.length})`;
+    }
+    stat.title = lorebooks.length > 1
+        ? `Click to inspect ${lorebooks.length} lorebooks (${total} entries)`
+        : 'Click to inspect lorebook entries';
+}
+
+function renderWyvernLorebookEntries(lorebooks) {
+    const listEl = document.getElementById('wyvernCharLorebookList');
+    const countEl = document.getElementById('wyvernCharLorebookCount');
+    if (!listEl) return;
+
+    const { groups, total } = getWyvernLorebookEntriesFlat(lorebooks);
+    if (countEl) countEl.textContent = total ? `(${total})` : '';
+
+    if (total === 0) {
+        listEl.innerHTML = '<div style="color: var(--text-secondary); font-size: var(--font-sm); padding: 6px 0;">No lorebook entries found.</div>';
+        return;
+    }
+
+    const showGroupHeaders = groups.length > 1;
+    const htmlParts = [];
+    for (const group of groups) {
+        if (group.entries.length === 0) continue;
+        if (showGroupHeaders) {
+            htmlParts.push(`<div class="wyvern-lorebook-group-title">${escapeHtml(group.name)} (${group.entries.length})</div>`);
+        }
+        group.entries.forEach((entry, idx) => {
+            const keys = Array.isArray(entry.keys) ? entry.keys : (Array.isArray(entry.key) ? entry.key : []);
+            const title = entry.comment || entry.name || keys[0] || `Entry #${idx + 1}`;
+            const enabled = entry.enabled !== false && entry.disable !== true;
+            const isConstant = !!entry.constant;
+            const keysHtml = keys.slice(0, 8).map(k => `<span class="wyvern-lorebook-key">${escapeHtml(String(k))}</span>`).join('')
+                + (keys.length > 8 ? `<span class="wyvern-lorebook-key">+${keys.length - 8}</span>` : '');
+            const badges = [
+                isConstant ? '<span class="wyvern-lorebook-badge constant">Constant</span>' : '',
+                !enabled ? '<span class="wyvern-lorebook-badge disabled">Disabled</span>' : '',
+            ].filter(Boolean).join('');
+            htmlParts.push(`
+                <details class="wyvern-lorebook-entry">
+                    <summary>
+                        <span class="wyvern-lorebook-entry-title">${escapeHtml(String(title))}</span>
+                        ${badges}
+                        ${keysHtml ? `<span class="wyvern-lorebook-entry-keys">${keysHtml}</span>` : ''}
+                    </summary>
+                    <div class="wyvern-lorebook-entry-body">${escapeHtml(entry.content || '')}</div>
+                </details>
+            `);
+        });
+    }
+    listEl.innerHTML = htmlParts.join('');
+}
+
+function toggleWyvernLorebookInspector() {
+    const section = document.getElementById('wyvernCharLorebookSection');
+    if (!section || !wyvernSelectedChar) return;
+
+    const isVisible = section.style.display !== 'none';
+    if (isVisible) {
+        section.style.display = 'none';
+        return;
+    }
+
+    section.style.display = 'block';
+    section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    renderWyvernLorebookEntries(wyvernPreviewLorebooks);
 }
 
 function cleanupWyvernCharModal() {
@@ -2794,11 +3305,20 @@ function cleanupWyvernCharModal() {
             delete el.dataset.fullContent;
         });
 
+        const creatorNotesEl = document.getElementById('wyvernCharCreatorNotes');
+        cleanupCreatorNotesContainer(creatorNotesEl);
+        const descEl = document.getElementById('wyvernCharDescription');
+        cleanupCreatorNotesContainer(descEl);
+
         const sectionIds = [
             'wyvernCharAltGreetings',
             'wyvernCharDescription',
             'wyvernCharPersonality',
             'wyvernCharScenario',
+            'wyvernCharExamples',
+            'wyvernCharSharedInfo',
+            'wyvernCharNote',
+            'wyvernCharLorebookList',
             'wyvernCharFirstMsg',
             'wyvernCharTagline',
             'wyvernCharGalleryGrid',
@@ -2807,10 +3327,10 @@ function cleanupWyvernCharModal() {
             const el = document.getElementById(id);
             if (el) el.innerHTML = '';
         }
-
-        const creatorNotesEl = document.getElementById('wyvernCharCreatorNotes');
-        cleanupCreatorNotesContainer(creatorNotesEl);
+        const lorebookSection = document.getElementById('wyvernCharLorebookSection');
+        if (lorebookSection) lorebookSection.style.display = 'none';
     }
+    wyvernPreviewLorebooks = [];
     wyvernSelectedChar = null;
 }
 
@@ -2832,7 +3352,7 @@ async function downloadWyvernCharacter() {
 
     try {
         const charId = wyvernSelectedChar.id;
-        const characterName = wyvernSelectedChar.name || 'Unknown';
+        const characterName = getWyvernCharName(wyvernSelectedChar);
         const characterCreator = wyvernSelectedChar.creator?.displayName || wyvernSelectedChar.creator?.username || '';
 
         const cachedDetail = wyvernDetailCache.get(charId);

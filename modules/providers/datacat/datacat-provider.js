@@ -9,6 +9,14 @@ import CoreAPI from '../../core-api.js';
 import { assignGalleryId, importFromPng, fetchWithProxy } from '../provider-utils.js';
 import datacatBrowseView from './datacat-browse.js';
 import { initJanitorBridge } from '../janitor-bridge.js';
+import {
+    initJanitorSession,
+    getValidJanitoraiToken,
+    janitoraiForceRefresh,
+    janitoraiSetSession,
+    janitoraiLogout,
+    janitoraiSessionStatus,
+} from '../janitor-session.js';
 import './datacat-avatar-restore.js';
 import {
     DATACAT_API_BASE,
@@ -31,10 +39,6 @@ import {
     hasUnfetchedLorebook,
     submitExtraction,
     fetchExtractionStatus,
-    parseJanitoraiSession,
-    janitoraiRefreshGrant,
-    janitoraiVerifyToken,
-    decodeJanitoraiClaims,
 } from './datacat-api.js';
 
 let api = null;
@@ -74,6 +78,20 @@ class DatacatProvider extends ProviderBase {
         setSavedTokenGetter(() => coreAPI.getSetting('datacatToken') || null);
         // Listen for the optional JanitorAI userscript bridge (passive, free when absent)
         initJanitorBridge();
+        initJanitorSession();
+        // One-time migration from legacy DataCat-scoped JanitorAI token to the unified session
+        // so DataCat and JanitorAI never race over single-use rotating refresh tokens.
+        const unifiedToken = coreAPI.getSetting('janitoraiToken');
+        const legacyToken = coreAPI.getSetting('datacatJanitoraiToken');
+        if (!unifiedToken && legacyToken) {
+            coreAPI.setSetting('janitoraiToken', legacyToken);
+            const legacyRefresh = coreAPI.getSetting('datacatJanitoraiRefreshToken');
+            if (legacyRefresh && !coreAPI.getSetting('janitoraiRefreshToken')) {
+                coreAPI.setSetting('janitoraiRefreshToken', legacyRefresh);
+            }
+            coreAPI.setSetting('datacatJanitoraiToken', null);
+            coreAPI.setSetting('datacatJanitoraiRefreshToken', null);
+        }
     }
 
     // ── View ────────────────────────────────────────────────
@@ -560,88 +578,11 @@ window.datacatClearSession = async () => {
     return clearDcSession();
 };
 
-// ── JanitorAI account session (Supabase; unlocks Hampter pagination) ──────────
-// Stateful layer over the pure grant helpers: persists the access token + rotating
-// refresh token in settings, refreshes proactively, and shares one in-flight refresh
-// so concurrent Hampter loads cant race the single-use refresh token.
-let _janitoraiRefreshInFlight = null;
-
-async function janitoraiDoRefresh() {
-    if (_janitoraiRefreshInFlight) return _janitoraiRefreshInFlight;
-    _janitoraiRefreshInFlight = (async () => {
-        const rt = CoreAPI.getSetting('datacatJanitoraiRefreshToken');
-        const res = await janitoraiRefreshGrant(rt);
-        if (res.access_token) {
-            CoreAPI.setSetting('datacatJanitoraiToken', res.access_token);
-            if (res.refresh_token) CoreAPI.setSetting('datacatJanitoraiRefreshToken', res.refresh_token);
-            return res.access_token;
-        }
-        // Only wipe the stored session when the refresh token is definitively dead,
-        // never on a transient network blip (keeps the user logged in across hiccups).
-        if (res.dead) {
-            CoreAPI.setSetting('datacatJanitoraiToken', null);
-            CoreAPI.setSetting('datacatJanitoraiRefreshToken', null);
-        }
-        return '';
-    })();
-    try { return await _janitoraiRefreshInFlight; }
-    finally { _janitoraiRefreshInFlight = null; }
-}
-
-// Current valid access token, refreshing within 2min of expiry. '' when logged out / refresh failed.
-window.datacatJanitoraiGetToken = async () => {
-    const tok = CoreAPI.getSetting('datacatJanitoraiToken') || '';
-    if (!tok) return '';
-    const { expMs } = decodeJanitoraiClaims(tok);
-    if (expMs && expMs - Date.now() > 120000) return tok;
-    return (await janitoraiDoRefresh()) || '';
-};
-
-// Force a refresh (reactive path after an unexpected 401). Returns the new token or ''.
-window.datacatJanitoraiForceRefresh = async () => janitoraiDoRefresh();
-
-// Seed the session from a pasted sb-...-auth-token cookie (or session JSON / bare JWT).
-// Verification stays off Cloudflare-gated hampter: its preflight can 403 on a perfectly
-// good token, and failing after the up-front rotation would strand the fresh pair.
-window.datacatJanitoraiSetSession = async (pasted) => {
-    const pair = parseJanitoraiSession(pasted);
-    if (!pair) return { ok: false, error: 'Could not find a session in that value. Copy the whole sb-...-auth-token cookie.' };
-    const { email, expMs } = decodeJanitoraiClaims(pair.access_token);
-    let token = pair.access_token;
-    // If the pasted access token is already stale but a refresh token came with it, rotate up front.
-    if ((!expMs || expMs - Date.now() < 120000) && pair.refresh_token) {
-        const r = await janitoraiRefreshGrant(pair.refresh_token);
-        if (!r.access_token) {
-            return { ok: false, error: r.dead
-                ? 'That session is expired or invalid. Copy a fresh cookie after logging in again.'
-                : 'Could not reach the JanitorAI auth service. Try again in a moment.' };
-        }
-        // A successful grant is itself the proof; the rotation consumed the single-use pasted
-        // token, so proceed straight to persist.
-        token = r.access_token;
-        pair.refresh_token = r.refresh_token;
-    } else {
-        // No rotation ran, nothing consumed yet: confirm the pasted token before storing.
-        const v = await janitoraiVerifyToken(token);
-        if (!v.valid) {
-            return { ok: false, error: v.transient
-                ? 'Could not reach the JanitorAI auth service. Try again in a moment.'
-                : 'That session is expired or invalid. Copy a fresh cookie after logging in again.' };
-        }
-    }
-    CoreAPI.setSetting('datacatJanitoraiToken', token);
-    CoreAPI.setSetting('datacatJanitoraiRefreshToken', pair.refresh_token || null);
-    return { ok: true, email: decodeJanitoraiClaims(token).email || email, hasRefresh: !!pair.refresh_token };
-};
-
-window.datacatJanitoraiLogout = () => {
-    CoreAPI.setSetting('datacatJanitoraiToken', null);
-    CoreAPI.setSetting('datacatJanitoraiRefreshToken', null);
-};
-
-window.datacatJanitoraiSessionStatus = () => {
-    const tok = CoreAPI.getSetting('datacatJanitoraiToken') || '';
-    if (!tok) return { loggedIn: false };
-    const { email, expMs } = decodeJanitoraiClaims(tok);
-    return { loggedIn: true, email, expMs, hasRefresh: !!CoreAPI.getSetting('datacatJanitoraiRefreshToken') };
-};
+// ── JanitorAI account session (unified with ../janitor-session.js) ──────────
+// Legacy window.datacatJanitorai* entry points delegate directly to the shared
+// JanitorAI session manager so both providers share one rotating refresh token.
+window.datacatJanitoraiGetToken = getValidJanitoraiToken;
+window.datacatJanitoraiForceRefresh = janitoraiForceRefresh;
+window.datacatJanitoraiSetSession = janitoraiSetSession;
+window.datacatJanitoraiLogout = janitoraiLogout;
+window.datacatJanitoraiSessionStatus = janitoraiSessionStatus;

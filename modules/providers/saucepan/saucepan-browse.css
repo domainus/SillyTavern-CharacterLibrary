@@ -13,3 +13,80 @@
 
 html.cl-mobile #saucepanCreatorSortSelect, html.cl-mobile [data-select-id="saucepanCreatorSortSelect"] { min-width: 0; flex: 1; font-size: var(--font-sm); }
 html.cl-mobile [data-select-id="saucepanCreatorSortSelect"] .custom-select-trigger { min-width: 0; }
+
+/* Sort container with direction toggle button */
+.saucepan-sort-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.saucepan-sort-dir-btn.active {
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: var(--accent);
+}
+
+/* ALL / ANY match-mode toggle inside Tags & Fandoms dropdown headers */
+.saucepan-match-mode-btn {
+    padding: 4px 8px;
+    font-size: var(--font-2xs, 11px);
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    flex-shrink: 0;
+}
+.saucepan-match-mode-btn.active {
+    background: rgba(var(--accent-rgb), 0.22);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: var(--text-primary);
+}
+
+/* Select rows (Posted Date / Extra Spicy) inside Features dropdown */
+.saucepan-filter-select-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-xs);
+    padding: 4px 8px;
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+}
+.saucepan-filter-select-row.disabled {
+    opacity: 0.5;
+}
+.saucepan-filter-select-row label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+}
+.saucepan-filter-select {
+    font-size: var(--font-xs);
+    padding: 4px 8px;
+    min-width: 122px;
+}
+
+/* Follow creator button in Saucepan creator banner */
+#saucepanFollowCreatorBtn {
+    background: linear-gradient(135deg, rgba(var(--cl-error-bright-rgb), 0.2), rgba(var(--cl-error-bright-darker-rgb), 0.2));
+    border: 1px solid rgba(var(--cl-error-bright-rgb), 0.4);
+    color: var(--cl-error-bright);
+    padding: 6px 12px;
+    font-size: var(--font-md);
+}
+#saucepanFollowCreatorBtn:hover {
+    background: linear-gradient(135deg, rgba(var(--cl-error-bright-rgb), 0.3), rgba(var(--cl-error-bright-darker-rgb), 0.3));
+    border-color: rgba(var(--cl-error-bright-rgb), 0.6);
+}
+#saucepanFollowCreatorBtn.active {
+    background: linear-gradient(135deg, rgba(var(--cl-error-bright-rgb), 0.4), rgba(var(--cl-error-bright-darker-rgb), 0.4));
+    color: #fff;
+}
+
+/* Clickable tag chips in preview */
+#saucepanCharTags .browse-tag.clickable {
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+#saucepanCharTags .browse-tag.clickable:hover {
+    background: rgba(var(--accent-rgb), 0.22);
+    border-color: rgba(var(--accent-rgb), 0.5);
+}

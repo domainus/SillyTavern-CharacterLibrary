@@ -631,7 +631,12 @@ async function performSingleCheck(char) {
         
     } catch (error) {
         console.error('[CardUpdates] Check failed:', error);
-        statusEl.innerHTML = '<i class="fa-solid fa-xmark"></i> Error checking for updates';
+        if (error?.status === 429 || error?.rateLimited) {
+            const retrySec = Number(error?.retryAfterMs) > 0 ? Math.ceil(Number(error.retryAfterMs) / 1000) : 0;
+            statusEl.innerHTML = `<i class="fa-solid fa-hourglass-half"></i> Rate limited${retrySec > 0 ? ` — try again in ${retrySec}s` : ' — please try again shortly'}`;
+        } else {
+            statusEl.innerHTML = '<i class="fa-solid fa-xmark"></i> Error checking for updates';
+        }
     }
 }
 
@@ -1384,6 +1389,7 @@ async function performBatchCheck(characters, allowedFields, startFrom = 0) {
     
     let withUpdates = currentUpdateChecks.size;
     let errors = 0;
+    let pausedForRateLimit = false;
     
     for (let i = startFrom; i < characters.length; i++) {
         if (abortController.signal.aborted || batchCheckPaused) break;
@@ -1396,7 +1402,7 @@ async function performBatchCheck(characters, allowedFields, startFrom = 0) {
         const curStatus = statusEl?.textContent?.trim() || '';
         if (curStatus.includes('Up to date') || curStatus.includes('update') || 
             curStatus.includes('Updated') || curStatus.includes('Failed') || curStatus.includes('Error') ||
-            curStatus.includes('Removed') || curStatus.includes('Locked')) {
+            curStatus.includes('Rate limited') || curStatus.includes('Removed') || curStatus.includes('Locked')) {
             continue;
         }
         
@@ -1404,11 +1410,14 @@ async function performBatchCheck(characters, allowedFields, startFrom = 0) {
             statusEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Checking...';
         }
         
+        let rateLimitWaitMs = 0;
+        let pauseAfterItem = false;
+
         try {
             const match = CoreAPI.getCharacterProvider(char);
             if (!match) {
                 if (statusEl) statusEl.innerHTML = '<i class="fa-solid fa-exclamation-triangle"></i> No provider';
-                if (itemEl) itemEl.dataset.status = 'errors';
+                if (itemEl) itemEl.dataset.status = 'error';
                 errors++;
                 continue;
             }
@@ -1459,21 +1468,55 @@ async function performBatchCheck(characters, allowedFields, startFrom = 0) {
             }
         } catch (error) {
             console.error('[CardUpdates] Batch check error for:', char.avatar, error);
-            if (statusEl) statusEl.innerHTML = '<i class="fa-solid fa-xmark"></i> Error';
-            if (itemEl) itemEl.dataset.status = 'error';
-            errors++;
+            if (error?.status === 429 || error?.rateLimited) {
+                // Never treat a rate limit as Removed / Private: keep checkbox and link intact.
+                const retryMs = Number(error?.retryAfterMs) || 0;
+                const retrySec = retryMs > 0 ? Math.ceil(retryMs / 1000) : 0;
+                const label = retrySec > 0 ? `Rate limited (${retrySec}s)` : 'Rate limited';
+                if (statusEl) {
+                    statusEl.innerHTML = `<i class="fa-solid fa-hourglass-half"></i> ${CoreAPI.escapeHtml(label)}`;
+                    statusEl.title = error?.message || 'Provider rate limit reached. Try again shortly.';
+                }
+                if (itemEl) itemEl.dataset.status = 'error';
+                errors++;
+                if (retryMs > 0) {
+                    rateLimitWaitMs = Math.min(retryMs, 60000);
+                } else {
+                    pauseAfterItem = true;
+                }
+            } else {
+                if (statusEl) statusEl.innerHTML = '<i class="fa-solid fa-xmark"></i> Error';
+                if (itemEl) itemEl.dataset.status = 'error';
+                errors++;
+            }
         }
         
         batchCheckedCount++;
         progressEl.innerHTML = `Checked ${batchCheckedCount}/${characters.length}`;
         updateBatchFooter('checking');
         updateBatchFilterCounts();
+
+        if (pauseAfterItem && i + 1 < characters.length) {
+            batchCheckPaused = true;
+            pausedForRateLimit = true;
+            break;
+        }
+        if (rateLimitWaitMs > 0 && i + 1 < characters.length && !abortController.signal.aborted && !batchCheckPaused) {
+            progressEl.innerHTML = `Rate limited -- waiting ${Math.ceil(rateLimitWaitMs / 1000)}s before continuing (${batchCheckedCount}/${characters.length})...`;
+            await new Promise((resolve) => {
+                const timer = setTimeout(resolve, rateLimitWaitMs);
+                const onAbort = () => { clearTimeout(timer); resolve(); };
+                abortController.signal.addEventListener('abort', onAbort, { once: true });
+            });
+        }
     }
     
     batchCheckRunning = false;
     
     if (batchCheckPaused) {
-        progressEl.innerHTML = `Paused -- Checked ${batchCheckedCount}/${characters.length}`;
+        progressEl.innerHTML = pausedForRateLimit
+            ? `Paused (rate limited) -- Checked ${batchCheckedCount}/${characters.length}`
+            : `Paused -- Checked ${batchCheckedCount}/${characters.length}`;
         updateBatchFooter('paused');
     } else {
         const unavailableCount = document.querySelectorAll('#cardUpdateBatchList .card-update-batch-item[data-status="unavailable"]').length;

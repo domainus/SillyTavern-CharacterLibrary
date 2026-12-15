@@ -288,7 +288,74 @@ class PygmalionProvider extends ProviderBase {
 
     // ── Version History ─────────────────────────────────────
 
-    get supportsVersionHistory() { return false; }
+    get supportsVersionHistory() { return true; }
+
+    async fetchVersionList(linkInfo) {
+        if (!linkInfo?.id) return [];
+        try {
+            const data = await fetchCharacterDetail(linkInfo.id, undefined, this.getToken());
+            const char = data?.character || null;
+            const rawVersions = Array.isArray(data?.versions) ? data.versions : [];
+            const author = char?.owner?.username || char?.owner?.displayName || '';
+
+            const toIsoDate = (val) => {
+                if (val == null || val === '') return null;
+                if (typeof val === 'number' || /^\d+$/.test(String(val))) {
+                    const num = Number(val);
+                    const ms = num < 1e12 ? num * 1000 : num;
+                    const d = new Date(ms);
+                    return isNaN(d.getTime()) ? null : d.toISOString();
+                }
+                const d = new Date(val);
+                return isNaN(d.getTime()) ? null : d.toISOString();
+            };
+
+            const fallbackDate = toIsoDate(char?.approvedAt || char?.updatedAt || char?.createdAt) || new Date().toISOString();
+            const entries = [];
+            const seenRefs = new Set();
+
+            for (const v of rawVersions) {
+                const ref = typeof v === 'string'
+                    ? v
+                    : (v?.id || v?.versionId || v?.characterVersionId || null);
+                if (!ref || seenRefs.has(ref)) continue;
+                seenRefs.add(ref);
+                const date = toIsoDate(v?.approvedAt || v?.createdAt || v?.updatedAt) || fallbackDate;
+                const message = (typeof v === 'object' && v)
+                    ? (v.versionLabel || v.label || v.changelog || v.notes || v.description || 'Version')
+                    : 'Version';
+                entries.push({ ref, date, message, author });
+            }
+
+            if (entries.length === 0 && char?.versionId) {
+                entries.push({
+                    ref: char.versionId,
+                    date: fallbackDate,
+                    message: char.versionLabel || 'Current Version',
+                    author,
+                });
+            }
+
+            entries.sort((a, b) => new Date(b.date) - new Date(a.date));
+            return entries;
+        } catch (e) {
+            console.error('[PygmalionProvider] fetchVersionList failed:', linkInfo.id, e);
+            return [];
+        }
+    }
+
+    async fetchVersionData(linkInfo, ref) {
+        if (!linkInfo?.id || !ref) return null;
+        try {
+            const data = await fetchCharacterDetail(linkInfo.id, ref, this.getToken());
+            if (!data?.character) return null;
+            const card = buildV2FromDetail(data.character);
+            return card?.data || null;
+        } catch (e) {
+            console.error('[PygmalionProvider] fetchVersionData failed:', linkInfo.id, ref, e);
+            return null;
+        }
+    }
 
     // ── Character URL / Link UI ─────────────────────────────
 
@@ -332,7 +399,7 @@ class PygmalionProvider extends ProviderBase {
                     providerId: 'pygmalion',
                     charId: ext.id,
                     fullPath: ext.id,
-                    hasGallery: true,
+                    hasGallery: false,
                     avatarUrl: null
                 }
             };
@@ -366,6 +433,11 @@ class PygmalionProvider extends ProviderBase {
             if (!cardData.data.extensions) cardData.data.extensions = {};
             cardData.data.extensions.pygmalion = {
                 ...(cardData.data.extensions.pygmalion || {}),
+                id: match.id,
+                versionId: detail.character.versionId || null,
+                ownerId: detail.character.ownerId || detail.character.owner?.id || null,
+                ownerUsername: detail.character.owner?.username || null,
+                tagline: detail.character.description || '',
                 linkedAt: new Date().toISOString(),
                 pageName: this.getListingName(detail.character),
             };
@@ -476,7 +548,16 @@ class PygmalionProvider extends ProviderBase {
 
     async searchForBulkLink(name, _creator) {
         try {
-            const data = await searchCharacters({ query: name, orderBy: 'downloads', pageSize: 15, page: 0 });
+            const token = this.getToken();
+            const includeSensitive = !!(token && api?.getSetting?.('pygmalionNsfw') === true);
+            const data = await searchCharacters({
+                query: name,
+                orderBy: 'downloads',
+                pageSize: 15,
+                page: 0,
+                includeSensitive,
+                token: includeSensitive ? token : undefined,
+            });
             return (data?.characters || []).map(hit => this._normalizeSearchResult(hit));
         } catch (e) {
             console.error('[PygmalionProvider] searchForBulkLink error:', e);

@@ -7,9 +7,10 @@
 
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
-import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError, copyTextToClipboard } from '../provider-utils.js';
 import {
     DATACAT_API_BASE,
+    MIN_TOTAL_TOKENS,
     resolveDatacatAvatarUrl,
     stripHtml,
     resolveTagNames,
@@ -34,6 +35,7 @@ import {
 // saucepan-SOURCED rows (creator listing + open_definition lock state).
 import { fetchSaucepanCompanion, fetchSaucepanCompanionsOfUser } from '../saucepan/saucepan-api.js';
 import { isJanitorBridgeAvailable } from '../janitor-bridge.js';
+import { getValidJanitoraiToken, janitoraiForceRefresh } from '../janitor-session.js';
 
 const {
     onElement: on,
@@ -92,6 +94,10 @@ let datacatFilterHideOwned = false;
 let datacatFilterHidePossible = false;
 let datacatFilterHideJanitor = false;
 let datacatFilterHideSaucepan = false;
+let datacatMinTokens = MIN_TOTAL_TOKENS;
+let datacatMinScore = 0;
+let _dcMinTokensDebounce = null;
+let _dcMinScoreDebounce = null;
 
 // Fresh endpoint pagination
 let datacatFreshLimit24 = 80;
@@ -103,6 +109,7 @@ let datacatNsfwEnabled = false;
 
 // Faceted tag filtering
 let datacatActiveTagIds = new Set();
+let datacatExcludedTags = new Set(); // lowercase tag names excluded via tag chip Shift+Click
 let datacatTagGroups = [];
 let datacatTags = [];
 let datacatTagsLoaded = false;
@@ -139,8 +146,10 @@ let hampterSearchQuery = '';
 
 // Extraction state
 let extractionPollTimer = null;
+let extractionElapsedTimer = null;
 let extractionTargetUrl = null;
 let extractionTargetId = null;
+let extractionRequestId = null;
 let extractionStartTime = null;
 
 // ========================================
@@ -376,11 +385,20 @@ function renderGrid(characters, append = false) {
     if (datacatFilterHideSaucepan) {
         filtered = filtered.filter(c => getSourceKind(c) !== 'saucepan');
     }
+    if (datacatMinScore > 0) {
+        filtered = filtered.filter(c => {
+            const score = c.scorerBaseTotal ?? c.scorer_base_total;
+            return score != null && Number(score) >= datacatMinScore;
+        });
+    }
 
-    // Client-side: persistent exclude tags from settings
+    // Client-side: persistent exclude tags from settings + session excluded tags
     const dcPersistentExclude = getProviderExcludeTags('datacat');
-    if (dcPersistentExclude.length > 0) {
-        const lowerExclude = dcPersistentExclude.map(t => t.toLowerCase());
+    if (dcPersistentExclude.length > 0 || datacatExcludedTags.size > 0) {
+        const lowerExclude = [
+            ...dcPersistentExclude.map(t => t.toLowerCase()),
+            ...datacatExcludedTags,
+        ];
         filtered = filtered.filter(c => {
             const names = resolveTagNames(c.tags || []).map(n => n.toLowerCase());
             return !lowerExclude.some(et => names.includes(et));
@@ -484,7 +502,7 @@ async function loadCharacters(append = false) {
                 page: hampterCurrentPage,
                 search: hampterSearchQuery,
                 nsfw: datacatNsfwEnabled,
-                authToken: (await window.datacatJanitoraiGetToken?.()) || '',
+                authToken: (await getValidJanitoraiToken()) || '',
                 // Browsing is an explicit user action, so a Cloudflare block here may spend a
                 // clearance-refresh tab. Update checks and other background work never do.
                 allowClearance: true,
@@ -497,7 +515,7 @@ async function loadCharacters(append = false) {
             } catch (err) {
                 // A 401 despite a token means it was rejected mid-session; refresh once and retry before giving up.
                 if (err?.code === 'HAMPTER_TOKEN_EXPIRED') {
-                    const fresh = (await window.datacatJanitoraiForceRefresh?.()) || '';
+                    const fresh = (await janitoraiForceRefresh()) || '';
                     if (!fresh) throw err;
                     data = await fetchHampterCharacters({ ...fetchOpts, authToken: fresh });
                 } else {
@@ -519,6 +537,7 @@ async function loadCharacters(append = false) {
                     offset: datacatCurrentOffset,
                     tagIds: tagIds.length > 0 ? tagIds : undefined,
                     search: datacatSearchQuery || undefined,
+                    minTotalTokens: datacatMinTokens,
                     // recent-public honors only sortBy=score, so Score sorts survive tag/search
                     // filtering; the other fresh sorts fall back to newest-first on this path
                     sortBy: parsed?.sortBy === 'score' ? 'score' : undefined
@@ -736,7 +755,7 @@ async function loadFacetedTags() {
     const container = document.getElementById('datacatTagsList');
     if (container) container.innerHTML = '<div class="browse-tags-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading tags...</div>';
     try {
-        const data = await fetchFacetedTags({ activeTagIds: [...datacatActiveTagIds] });
+        const data = await fetchFacetedTags({ activeTagIds: [...datacatActiveTagIds], minTotalTokens: datacatMinTokens });
         if (!data) {
             if (container) container.innerHTML = '<div class="browse-tags-empty">Failed to load tags</div>';
             return;
@@ -756,7 +775,7 @@ async function loadFacetedTags() {
 
 async function refreshTagCounts() {
     try {
-        const data = await fetchFacetedTags({ activeTagIds: [...datacatActiveTagIds] });
+        const data = await fetchFacetedTags({ activeTagIds: [...datacatActiveTagIds], minTotalTokens: datacatMinTokens });
         if (!data) return;
         datacatTags = data.tags || [];
         renderTagsList(document.getElementById('datacatTagsSearchInput')?.value || '');
@@ -891,9 +910,9 @@ function updateTagsButton() {
     const label = document.getElementById('datacatTagsBtnLabel');
     if (!btn) return;
 
-    const count = isJannyTagMode()
+    const count = (isJannyTagMode()
         ? jannyActiveTagIds.size
-        : datacatActiveTagIds.size;
+        : datacatActiveTagIds.size) + datacatExcludedTags.size;
     if (count > 0) {
         btn.classList.add('has-filters');
         if (label) label.innerHTML = `Tags <span class="tag-count">(${count})</span>`;
@@ -1343,10 +1362,18 @@ async function performDatacatCreatorSearch() {
         return true;
     };
 
+    const routeFromFollow = (match) => {
+        if ((match.source || 'datacat') === 'saucepan') {
+            browseCreator(match.id, { source: 'saucepan', handle: match.handle || match.name, name: match.name });
+        } else {
+            browseCreator(match.id);
+        }
+    };
+
     // Scan followed creators
     const followMatch = datacatFollowedCreators.find(c => c.name?.toLowerCase() === lowerQuery);
     if (followMatch) {
-        browseCreator(followMatch.id);
+        routeFromFollow(followMatch);
         return;
     }
 
@@ -1361,7 +1388,7 @@ async function performDatacatCreatorSearch() {
     // Partial match fallback
     const partialFollow = datacatFollowedCreators.find(c => c.name?.toLowerCase().includes(lowerQuery));
     if (partialFollow) {
-        browseCreator(partialFollow.id);
+        routeFromFollow(partialFollow);
         return;
     }
 
@@ -1506,10 +1533,11 @@ async function startExtraction(janitorUrl, janitorId, source = 'janitor') {
         const result = await submitExtraction(janitorUrl, { publicFeed: getSetting('datacatPublicFeed') === true });
 
         if (result.queued || result.started) {
+            extractionRequestId = result.requestId || null;
             extractBtn.innerHTML = '<i class="fa-solid fa-hourglass-half"></i> Extracting...';
             const position = result.queued ? ` (queue position: ${result.queuePosition || 1})` : '';
             updateExtractionProgress('pending', result.queued ? `Queued for extraction${position}` : 'Extraction started, waiting for completion...');
-            startExtractionPolling(janitorId, source);
+            startExtractionPolling(janitorId, source, extractionRequestId);
         } else if (result.requiresLogin) {
             extractBtn.disabled = false;
             extractBtn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Extract Character';
@@ -1571,12 +1599,12 @@ function updateExtractionProgress(status, message) {
     `;
 }
 
-function startExtractionPolling(janitorId, source = 'janitor') {
+function startExtractionPolling(janitorId, source = 'janitor', requestId = null) {
     stopExtractionPolling();
 
-    let elapsedTimer = setInterval(() => {
+    extractionElapsedTimer = setInterval(() => {
         const progressEl = document.getElementById('datacatExtractProgress');
-        if (!progressEl || !extractionStartTime) { clearInterval(elapsedTimer); return; }
+        if (!progressEl || !extractionStartTime) { stopExtractionPolling(); return; }
         const statusEl = progressEl.querySelector('.datacat-extract-elapsed');
         if (statusEl) {
             const elapsed = Math.round((Date.now() - extractionStartTime) / 1000);
@@ -1590,12 +1618,12 @@ function startExtractionPolling(janitorId, source = 'janitor') {
             if (!status) return;
 
             const completedEntry = status.history?.find(h => {
-                const historyId = String(h.characterId || '').trim();
-                return historyId === janitorId;
+                if (requestId && h.requestId) return String(h.requestId) === String(requestId);
+                const historyId = String(h.characterId || h.character_id || '').trim();
+                return historyId === String(janitorId).trim();
             });
 
             if (completedEntry) {
-                clearInterval(elapsedTimer);
                 stopExtractionPolling();
 
                 if (completedEntry.success !== false && completedEntry.status !== 'error') {
@@ -1641,12 +1669,17 @@ function stopExtractionPolling() {
         clearInterval(extractionPollTimer);
         extractionPollTimer = null;
     }
+    if (extractionElapsedTimer) {
+        clearInterval(extractionElapsedTimer);
+        extractionElapsedTimer = null;
+    }
 }
 
 function clearExtractionState() {
     stopExtractionPolling();
     extractionTargetUrl = null;
     extractionTargetId = null;
+    extractionRequestId = null;
     extractionStartTime = null;
 }
 
@@ -1734,10 +1767,11 @@ async function startModalExtraction(charId, source = 'janitor') {
         const result = await submitExtraction(sourceUrl, { publicFeed: getSetting('datacatPublicFeed') === true });
 
         if (result.queued || result.started) {
+            extractionRequestId = result.requestId || null;
             importBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Extracting...';
             const position = result.queued ? ` (${result.queuePosition || 1})` : '';
             updateInlineExtractionCTA('extracting', position.trim() ? `Queue position${position}` : '');
-            startModalExtractionPolling(charId, source);
+            startModalExtractionPolling(charId, source, extractionRequestId);
         } else if (result.requiresLogin) {
             importBtn.disabled = false;
             importBtn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Extract';
@@ -1757,13 +1791,13 @@ async function startModalExtraction(charId, source = 'janitor') {
     }
 }
 
-function startModalExtractionPolling(charId, source = 'janitor') {
+function startModalExtractionPolling(charId, source = 'janitor', requestId = null) {
     stopExtractionPolling();
 
     const importBtn = document.getElementById('datacatImportBtn');
 
-    let elapsedTimer = setInterval(() => {
-        if (!importBtn || !extractionStartTime) { clearInterval(elapsedTimer); return; }
+    extractionElapsedTimer = setInterval(() => {
+        if (!importBtn || !extractionStartTime) { stopExtractionPolling(); return; }
         const elapsed = Math.round((Date.now() - extractionStartTime) / 1000);
         if (importBtn.disabled) {
             const phase = importBtn.dataset.extractPhase || 'Extracting';
@@ -1778,12 +1812,12 @@ function startModalExtractionPolling(charId, source = 'janitor') {
             if (!status) return;
 
             const completedEntry = status.history?.find(h => {
-                const historyId = String(h.characterId || '').trim();
-                return historyId === charId;
+                if (requestId && h.requestId) return String(h.requestId) === String(requestId);
+                const historyId = String(h.characterId || h.character_id || '').trim();
+                return historyId === String(charId).trim();
             });
 
             if (completedEntry) {
-                clearInterval(elapsedTimer);
                 clearExtractionState();
 
                 if (completedEntry.success !== false && completedEntry.status !== 'error') {
@@ -2251,13 +2285,35 @@ function openPreviewModal(hit) {
     document.getElementById('datacatCharName').textContent = name;
     document.getElementById('datacatCharCreator').textContent = creatorName;
     const openBtn = document.getElementById('datacatOpenInBrowserBtn');
+    const sourceKind = getSourceKind(hit);
     if (openBtn) {
-        if (getSourceKind(hit) === 'saucepan') {
+        if (sourceKind === 'saucepan') {
             openBtn.href = `https://saucepan.ai/companion/${charId}`;
             openBtn.title = 'Open on Saucepan';
         } else {
             openBtn.href = `${DATACAT_API_BASE}/characters/${charId}`;
             openBtn.title = 'Open on DataCat';
+        }
+    }
+
+    // Native provider handoff button (JanitorAI or Saucepan) if that provider is enabled
+    const nativeBtn = document.getElementById('datacatOpenNativeBtn');
+    const nativeLabel = document.getElementById('datacatOpenNativeLabel');
+    if (nativeBtn) {
+        const nativeProviderId = sourceKind === 'saucepan' ? 'saucepan' : 'janitorai';
+        const disabledProviders = getSetting('disabledProviders') || [];
+        const nativeProvider = !disabledProviders.includes(nativeProviderId)
+            ? CoreAPI.getProvider(nativeProviderId)
+            : null;
+        if (charId && nativeProvider?.supportsInAppPreview) {
+            nativeBtn.classList.remove('hidden');
+            nativeBtn.disabled = false;
+            nativeBtn.dataset.nativeProvider = nativeProviderId;
+            if (nativeLabel) nativeLabel.textContent = nativeProvider.name;
+            nativeBtn.title = `Open in ${nativeProvider.name} preview`;
+        } else {
+            nativeBtn.classList.add('hidden');
+            delete nativeBtn.dataset.nativeProvider;
         }
     }
 
@@ -2272,9 +2328,9 @@ function openPreviewModal(hit) {
     if (tokensEl) tokensEl.textContent = formatNumber(totalTokens);
     if (dateEl) dateEl.textContent = createdDate;
 
-    // Tags
+    // Tags (clickable: click to include, Shift+click to exclude)
     const tagsEl = document.getElementById('datacatCharTags');
-    tagsEl.innerHTML = tags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+    tagsEl.innerHTML = tags.map(t => `<span class="browse-tag clickable" data-tag-name="${escapeHtml(t)}" title="Click to filter by tag · Shift+Click to exclude">${escapeHtml(t)}</span>`).join('');
 
     // Skeleton until fetch resolves source; painting twice rebuilds the iframe and flashes.
     const creatorNotesSection = document.getElementById('datacatCharCreatorNotesSection');
@@ -2580,7 +2636,7 @@ async function fetchAndPopulateDetails(hit, token) {
             const tagsEl = document.getElementById('datacatCharTags');
             if (tagsEl) {
                 const fullTags = resolveTagNames(character.tags);
-                const newHtml = fullTags.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
+                const newHtml = fullTags.map(t => `<span class="browse-tag clickable" data-tag-name="${escapeHtml(t)}" title="Click to filter by tag · Shift+Click to exclude">${escapeHtml(t)}</span>`).join('');
                 if (tagsEl.innerHTML !== newHtml) tagsEl.innerHTML = newHtml;
             }
         }
@@ -2849,6 +2905,8 @@ function renderAltGreetings(greetings, charName) {
 function cleanupDatacatCharModal() {
     BrowseView.closeAvatarViewer();
     CoreAPI.setBrowseAltGreetings(null);
+    const descEl = document.getElementById('datacatCharDescription');
+    if (descEl) cleanupCreatorNotesContainer(descEl);
     const sectionIds = [
         'datacatCharDescription',
         'datacatCharScenario',
@@ -3060,7 +3118,14 @@ function updateNsfwToggle() {
 function updateDatacatFiltersButtonState() {
     const btn = document.getElementById('datacatFiltersBtn');
     if (!btn) return;
-    const count = [datacatFilterHideOwned, datacatFilterHidePossible, datacatFilterHideJanitor, datacatFilterHideSaucepan].filter(Boolean).length;
+    const count = [
+        datacatFilterHideOwned,
+        datacatFilterHidePossible,
+        datacatFilterHideJanitor,
+        datacatFilterHideSaucepan,
+        datacatMinTokens !== MIN_TOTAL_TOKENS,
+        datacatMinScore > 0,
+    ].filter(Boolean).length;
     btn.classList.toggle('has-filters', count > 0);
     btn.innerHTML = count > 0
         ? `<i class="fa-solid fa-sliders"></i> Features (${count})`
@@ -3230,6 +3295,56 @@ function initDatacatView() {
         });
     });
 
+    // Configurable Min Tokens (server-side recent-public & faceted tags) + Min Quality Score (client-side)
+    const minTokensInput = document.getElementById('datacatFilterMinTokens');
+    if (minTokensInput) {
+        minTokensInput.value = String(datacatMinTokens);
+        const applyMinTokens = () => {
+            const raw = minTokensInput.value.trim();
+            const parsed = raw === '' ? 0 : Math.max(0, parseInt(raw, 10) || 0);
+            if (parsed === datacatMinTokens) return;
+            datacatMinTokens = parsed;
+            updateDatacatFiltersButtonState();
+            datacatCurrentOffset = 0;
+            datacatTagsLoaded = false;
+            if (datacatViewMode === 'browse') loadCharacters(false);
+            refreshTagCounts();
+        };
+        minTokensInput.addEventListener('input', () => {
+            clearTimeout(_dcMinTokensDebounce);
+            _dcMinTokensDebounce = setTimeout(applyMinTokens, 400);
+        });
+        minTokensInput.addEventListener('change', () => {
+            clearTimeout(_dcMinTokensDebounce);
+            applyMinTokens();
+        });
+    }
+
+    const minScoreInput = document.getElementById('datacatFilterMinScore');
+    if (minScoreInput) {
+        minScoreInput.value = datacatMinScore > 0 ? String(datacatMinScore) : '';
+        const applyMinScore = () => {
+            const raw = minScoreInput.value.trim();
+            const parsed = raw === '' ? 0 : Math.max(0, parseFloat(raw) || 0);
+            if (parsed === datacatMinScore) return;
+            datacatMinScore = parsed;
+            updateDatacatFiltersButtonState();
+            if (datacatViewMode === 'following') {
+                renderFollowing();
+            } else {
+                renderGrid(datacatCharacters, false);
+            }
+        };
+        minScoreInput.addEventListener('input', () => {
+            clearTimeout(_dcMinScoreDebounce);
+            _dcMinScoreDebounce = setTimeout(applyMinScore, 250);
+        });
+        minScoreInput.addEventListener('change', () => {
+            clearTimeout(_dcMinScoreDebounce);
+            applyMinScore();
+        });
+    }
+
     // Sort mode
     on('datacatSortSelect', 'change', () => {
         const el = document.getElementById('datacatSortSelect');
@@ -3314,6 +3429,7 @@ function initDatacatView() {
     on('datacatTagsClearBtn', 'click', () => {
         const searchInput = document.getElementById('datacatTagsSearchInput');
         if (searchInput) searchInput.value = '';
+        datacatExcludedTags.clear();
         if (isJannyTagMode()) {
             jannyActiveTagIds.clear();
             renderJannyTagsList();
@@ -3395,6 +3511,127 @@ function ensureModalEventsAttached() {
     BrowseView.wireTitleScroll(document.getElementById('datacatCharName'), datacatOverlay, datacatOverlay?.querySelector('.browse-char-modal'));
 
     on('datacatCharClose', 'click', () => closePreviewModal());
+
+    // Copy character URL button
+    on('datacatCopyUrlBtn', 'click', () => {
+        if (!datacatSelectedChar) return;
+        const charId = getCharId(datacatSelectedChar);
+        if (!charId) return;
+        const url = getSourceKind(datacatSelectedChar) === 'saucepan'
+            ? `https://saucepan.ai/companion/${charId}`
+            : `${DATACAT_API_BASE}/characters/${charId}`;
+        copyTextToClipboard(url, 'Character URL copied');
+    });
+
+    // Open in Native Provider (JanitorAI or Saucepan) handoff button
+    on('datacatOpenNativeBtn', 'click', async () => {
+        const btn = document.getElementById('datacatOpenNativeBtn');
+        const nativeProviderId = btn?.dataset.nativeProvider;
+        if (!nativeProviderId || !datacatSelectedChar) return;
+        const nativeProvider = CoreAPI.getProvider(nativeProviderId);
+        if (!nativeProvider?.supportsInAppPreview) return;
+        const charId = getCharId(datacatSelectedChar);
+        if (!charId) return;
+
+        const origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading...';
+        try {
+            const stubChar = {
+                name: datacatSelectedChar.name || 'Unknown',
+                data: {
+                    creator: getCreatorName(datacatSelectedChar),
+                    description: datacatSelectedChar.description || '',
+                },
+            };
+            const previewObj = await nativeProvider.buildPreviewObject(stubChar, { id: charId, fullPath: charId });
+            if (!previewObj) {
+                showToast(`Character not found on ${nativeProvider.name}`, 'warning');
+                return;
+            }
+            closePreviewModal();
+            nativeProvider.browseView?.injectModals?.();
+            nativeProvider.openPreview(previewObj);
+        } catch (err) {
+            console.error(`[DatacatBrowse] Open in ${nativeProvider.name} failed:`, err);
+            showToast(`Failed to open in ${nativeProvider.name}: ${err.message}`, 'error');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = origHtml;
+            }
+        }
+    });
+
+    // Clickable tag chips in preview modal (click = include, Shift+click = exclude)
+    const charTagsEl = document.getElementById('datacatCharTags');
+    if (charTagsEl) {
+        charTagsEl.addEventListener('click', async (e) => {
+            const chip = e.target.closest('.browse-tag[data-tag-name]');
+            if (!chip) return;
+            const tagName = chip.dataset.tagName;
+            if (!tagName) return;
+            const lower = tagName.toLowerCase();
+
+            if (e.shiftKey) {
+                datacatExcludedTags.add(lower);
+                updateTagsButton();
+                closePreviewModal();
+                if (datacatViewMode === 'following') {
+                    renderFollowing();
+                } else {
+                    renderGrid(datacatCharacters, false);
+                }
+                showToast(`Excluded tag "${tagName}"`, 'info');
+                return;
+            }
+
+            if (datacatViewMode === 'following') switchDatacatViewMode('browse');
+            datacatExcludedTags.delete(lower);
+
+            if (isJannyTagMode()) {
+                const match = JANNY_ALL_TAGS.find(t => t.name.toLowerCase() === lower);
+                if (match) {
+                    jannyActiveTagIds.add(match.id);
+                    updateTagsButton();
+                    closePreviewModal();
+                    meiliCurrentPage = 1;
+                    loadCharacters(false);
+                    showToast(`Filtering by tag "${tagName}"`, 'info');
+                    return;
+                }
+            } else {
+                if (!datacatTagsLoaded) await loadFacetedTags();
+                const match = datacatTags.find(t => {
+                    const clean = (t.name || t.slug || '').replace(/^[\p{Emoji_Presentation}\p{Emoji}\uFE0F\u200D]+\s*/u, '').trim().toLowerCase();
+                    return clean === lower || (t.slug || '').toLowerCase() === lower;
+                });
+                if (match) {
+                    datacatActiveTagIds.add(match.id);
+                    updateTagsButton();
+                    closePreviewModal();
+                    datacatCurrentOffset = 0;
+                    loadCharacters(false);
+                    refreshTagCounts();
+                    showToast(`Filtering by tag "${tagName}"`, 'info');
+                    return;
+                }
+            }
+
+            // Fallback: search by tag text if not present in the faceted tag index
+            closePreviewModal();
+            const searchInput = document.getElementById('datacatSearchInput');
+            if (searchInput) searchInput.value = tagName;
+            datacatSearchQuery = tagName;
+            meiliSearchQuery = tagName;
+            hampterSearchQuery = tagName;
+            datacatCurrentOffset = 0;
+            meiliCurrentPage = 1;
+            hampterCurrentPage = 1;
+            loadCharacters(false);
+            showToast(`Searching for "${tagName}"`, 'info');
+        });
+    }
 
     const datacatGalleryGrid = document.getElementById('datacatCharGalleryGrid');
     if (datacatGalleryGrid) {
@@ -3737,6 +3974,15 @@ const datacatBrowseView = new (class DatacatBrowseView extends BrowseView {
                         <label class="filter-checkbox"><input type="checkbox" id="datacatFilterHideJanitor"> <i class="fa-solid fa-cat"></i> Hide JanitorAI</label>
                         <label class="filter-checkbox"><input type="checkbox" id="datacatFilterHideSaucepan"> <i class="fa-solid fa-bowl-food"></i> Hide Saucepan</label>
                     </div>
+                    <div class="dropdown-section-title">Quality:</div>
+                    <div class="datacat-filter-range-row">
+                        <label for="datacatFilterMinTokens">Min Tokens</label>
+                        <input type="number" id="datacatFilterMinTokens" class="glass-input datacat-filter-num" min="0" step="50" value="889" title="Minimum total tokens (0 = show all)">
+                    </div>
+                    <div class="datacat-filter-range-row">
+                        <label for="datacatFilterMinScore">Min Score</label>
+                        <input type="number" id="datacatFilterMinScore" class="glass-input datacat-filter-num" min="0" step="5" placeholder="Any" title="Minimum quality score (scorerBaseTotal)">
+                    </div>
                 </div>
             </div>
 
@@ -3852,6 +4098,12 @@ const datacatBrowseView = new (class DatacatBrowseView extends BrowseView {
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="datacatOpenNativeBtn" class="action-btn secondary hidden" title="Open in native provider preview">
+                        <i class="fa-solid fa-arrow-up-right-from-square"></i> <span id="datacatOpenNativeLabel">Native</span>
+                    </button>
+                    <button id="datacatCopyUrlBtn" class="action-btn secondary icon-only" title="Copy character URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="datacatOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on DataCat">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -4096,6 +4348,7 @@ const datacatBrowseView = new (class DatacatBrowseView extends BrowseView {
             datacatCreatorId = null;
             datacatCreatorName = '';
             datacatActiveTagIds.clear();
+            datacatExcludedTags.clear();
             datacatTagsLoaded = false;
             datacatViewMode = 'browse';
             datacatFollowingCharacters = [];

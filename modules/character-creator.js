@@ -265,6 +265,24 @@ function createModal() {
                                 <label>Post-History Instructions <span class="label-hint">(Jailbreak)</span></label>
                                 <textarea id="creatorPostHistory" class="glass-input" rows="3" placeholder="Instructions placed after chat history..."></textarea>
                             </div>
+                            <div class="form-group">
+                                <label>Character's Note <span class="label-hint">(Depth Prompt)</span></label>
+                                <textarea id="creatorDepthPrompt" class="glass-input" rows="3" placeholder="Note injected into the prompt at a specific depth..."></textarea>
+                            </div>
+                            <div class="form-row">
+                                <div class="form-group half">
+                                    <label>Character's Note Depth <span class="label-hint">(0–999)</span></label>
+                                    <input type="number" id="creatorDepthPromptDepth" class="glass-input" min="0" max="999" value="4" autocomplete="one-time-code">
+                                </div>
+                                <div class="form-group half">
+                                    <label>Character's Note Role</label>
+                                    <select id="creatorDepthPromptRole" class="glass-input">
+                                        <option value="system" selected>System</option>
+                                        <option value="user">User</option>
+                                        <option value="assistant">Assistant</option>
+                                    </select>
+                                </div>
+                            </div>
                             <div class="form-group creator-field-group">
                                 <div class="creator-field-header">
                                     <label>Creator's Notes <span class="label-hint">(Not sent to AI)</span></label>
@@ -345,13 +363,38 @@ function closeModal() {
     document.getElementById('creatorModal')?.classList.add('hidden');
 }
 
+function bindBackdropClose(overlayEl, onClose) {
+    if (!overlayEl || typeof onClose !== 'function') return;
+    let mousedownTarget = null;
+    overlayEl.addEventListener('mousedown', (e) => {
+        mousedownTarget = e.target;
+    });
+    overlayEl.addEventListener('click', (e) => {
+        const startedOnOverlay = mousedownTarget === overlayEl;
+        mousedownTarget = null;
+        if (startedOnOverlay && e.target === overlayEl) {
+            onClose();
+        }
+    });
+}
+
+function parseDepthPromptDepth(raw, fallback = 4) {
+    const n = parseInt(String(raw ?? '').trim(), 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(999, n));
+}
+
 function isDirty() {
     const textFields = [
-        'creatorName', 'creatorDescription', 'creatorPersonality', 'creatorScenario',
-        'creatorFirstMes', 'creatorMesExample', 'creatorSystemPrompt', 'creatorPostHistory', 'creatorNotes',
+        'creatorName', 'creatorAuthor', 'creatorVersion', 'creatorDescription', 'creatorPersonality', 'creatorScenario',
+        'creatorFirstMes', 'creatorMesExample', 'creatorSystemPrompt', 'creatorPostHistory', 'creatorDepthPrompt', 'creatorNotes',
         'creatorTagline',
     ];
     if (textFields.some(id => document.getElementById(id)?.value.trim())) return true;
+    const depthEl = document.getElementById('creatorDepthPromptDepth');
+    if (depthEl && String(depthEl.value).trim() !== '' && parseDepthPromptDepth(depthEl.value, 4) !== 4) return true;
+    const roleEl = document.getElementById('creatorDepthPromptRole');
+    if (roleEl && roleEl.value && roleEl.value !== 'system') return true;
     if (avatarBuffer) return true;
     if (creatorTagsArray.length > 0) return true;
     if (document.getElementById('creatorAltGreetings')?.children.length > 0) return true;
@@ -380,12 +423,16 @@ function resetForm() {
     const fields = [
         'creatorName', 'creatorAuthor', 'creatorVersion', 'creatorDescription',
         'creatorPersonality', 'creatorScenario', 'creatorFirstMes', 'creatorMesExample',
-        'creatorSystemPrompt', 'creatorPostHistory', 'creatorNotes', 'creatorTagline',
+        'creatorSystemPrompt', 'creatorPostHistory', 'creatorDepthPrompt', 'creatorNotes', 'creatorTagline',
     ];
     fields.forEach(id => {
         const el = document.getElementById(id);
         if (el) el.value = '';
     });
+    const depthEl = document.getElementById('creatorDepthPromptDepth');
+    if (depthEl) depthEl.value = '4';
+    const roleEl = document.getElementById('creatorDepthPromptRole');
+    if (roleEl) roleEl.value = 'system';
 
     avatarBuffer = null;
     if (avatarDataUrl) URL.revokeObjectURL(avatarDataUrl);
@@ -484,9 +531,7 @@ function attachEvents() {
     // Close
     document.getElementById('creatorClose').addEventListener('click', maybeClose);
     document.getElementById('creatorCancelBtn').addEventListener('click', maybeClose);
-    modal.addEventListener('click', (e) => {
-        if (e.target === modal) maybeClose();
-    });
+    bindBackdropClose(modal, maybeClose);
 
     // Expand/contract fields toggle
     document.getElementById('creatorFieldsToggle')?.addEventListener('click', toggleFieldExpand);
@@ -840,7 +885,7 @@ function handleTagAutocomplete() {
     if (!matches.length) { dropdown.classList.add('hidden'); return; }
 
     dropdown.innerHTML = matches.map(t =>
-        `<div class="tag-autocomplete-item">${t}</div>`
+        `<div class="tag-autocomplete-item">${CoreAPI.escapeHtml(t)}</div>`
     ).join('');
     dropdown.classList.remove('hidden');
 
@@ -868,9 +913,11 @@ function addAltGreeting(value = '') {
     const item = document.createElement('div');
     item.className = 'creator-alt-greeting-item';
     item.innerHTML = `
-        <textarea class="glass-input creator-alt-textarea" rows="3" placeholder="Alternate greeting #${idx}...">${value}</textarea>
+        <textarea class="glass-input creator-alt-textarea" rows="3" placeholder="Alternate greeting #${idx}..."></textarea>
         <button type="button" class="creator-alt-remove" title="Remove"><i class="fa-solid fa-times"></i></button>
     `;
+    const textarea = item.querySelector('.creator-alt-textarea');
+    if (textarea) textarea.value = value ?? '';
     container.appendChild(item);
 }
 
@@ -1504,6 +1551,14 @@ async function importCharacterFromLibrary(avatar) {
     document.getElementById('creatorMesExample').value = data.mes_example || '';
     document.getElementById('creatorSystemPrompt').value = data.system_prompt || '';
     document.getElementById('creatorPostHistory').value = data.post_history_instructions || '';
+    const dp = data.extensions?.depth_prompt || char.extensions?.depth_prompt || {};
+    const validRoles = ['system', 'user', 'assistant'];
+    const dpPromptEl = document.getElementById('creatorDepthPrompt');
+    if (dpPromptEl) dpPromptEl.value = typeof dp.prompt === 'string' ? dp.prompt : '';
+    const dpDepthEl = document.getElementById('creatorDepthPromptDepth');
+    if (dpDepthEl) dpDepthEl.value = String(parseDepthPromptDepth(dp.depth, 4));
+    const dpRoleEl = document.getElementById('creatorDepthPromptRole');
+    if (dpRoleEl) dpRoleEl.value = validRoles.includes(dp.role) ? dp.role : 'system';
     document.getElementById('creatorNotes').value = data.creator_notes || '';
     // Read tagline from the active namespace so the imported source carries its tagline forward whatever its origin.
     const importTaglineNs = CoreAPI.getActiveTaglineNamespace(char) ?? 'cl';
@@ -1920,9 +1975,7 @@ function attachStudioEvents() {
         studioContentEl.focus();
     });
 
-    overlay.addEventListener('click', (e) => {
-        if (e.target === overlay) closeStudio();
-    });
+    bindBackdropClose(overlay, closeStudio);
 
     document.getElementById('studioConversation').addEventListener('click', (e) => {
         const suggestion = e.target.closest('.ai-studio-suggestion-chip');
@@ -3166,6 +3219,8 @@ async function handleSaveAsSelection(avatar) {
 }
 
 function collectCreatorValues() {
+    const validRoles = ['system', 'user', 'assistant'];
+    const rawRole = document.getElementById('creatorDepthPromptRole')?.value || 'system';
     return {
         name: document.getElementById('creatorName').value.trim(),
         description: document.getElementById('creatorDescription').value.trim(),
@@ -3175,6 +3230,9 @@ function collectCreatorValues() {
         mes_example: document.getElementById('creatorMesExample').value.trim(),
         system_prompt: document.getElementById('creatorSystemPrompt').value.trim(),
         post_history_instructions: document.getElementById('creatorPostHistory').value.trim(),
+        depth_prompt_prompt: (document.getElementById('creatorDepthPrompt')?.value || '').trim(),
+        depth_prompt_depth: String(parseDepthPromptDepth(document.getElementById('creatorDepthPromptDepth')?.value, 4)),
+        depth_prompt_role: validRoles.includes(rawRole) ? rawRole : 'system',
         creator_notes: document.getElementById('creatorNotes').value.trim(),
         creator: document.getElementById('creatorAuthor').value.trim(),
         character_version: document.getElementById('creatorVersion').value.trim(),
@@ -3186,6 +3244,8 @@ function collectCreatorValues() {
 
 function extractOriginalValues(char) {
     const d = char.data || {};
+    const dp = d.extensions?.depth_prompt || char.extensions?.depth_prompt || {};
+    const validRoles = ['system', 'user', 'assistant'];
     // Read tagline from the target's active namespace so the diff sees no change when the value already matches.
     const taglineNs = CoreAPI.getActiveTaglineNamespace(char) ?? 'cl';
     return {
@@ -3197,6 +3257,9 @@ function extractOriginalValues(char) {
         mes_example: d.mes_example || '',
         system_prompt: d.system_prompt || '',
         post_history_instructions: d.post_history_instructions || '',
+        depth_prompt_prompt: typeof dp.prompt === 'string' ? dp.prompt : '',
+        depth_prompt_depth: String(parseDepthPromptDepth(dp.depth, 4)),
+        depth_prompt_role: validRoles.includes(dp.role) ? dp.role : 'system',
         creator_notes: d.creator_notes || '',
         creator: d.creator || '',
         character_version: d.character_version || '',
@@ -3210,6 +3273,7 @@ const DIFF_FIELD_LABELS = {
     name: 'Character Name', description: 'Description', personality: 'Personality',
     scenario: 'Scenario', first_mes: 'First Message', mes_example: 'Example Dialogue',
     system_prompt: 'System Prompt', post_history_instructions: 'Post-History Instructions',
+    depth_prompt_prompt: "Character's Note", depth_prompt_depth: "Character's Note Depth", depth_prompt_role: "Character's Note Role",
     creator_notes: "Creator's Notes", creator: 'Creator', character_version: 'Version',
     tagline: 'Tagline',
     tags: 'Tags', alternate_greetings: 'Alternate Greetings',
@@ -3327,6 +3391,9 @@ async function confirmSaveAs() {
             mes_example: current.mes_example,
             system_prompt: current.system_prompt,
             post_history_instructions: current.post_history_instructions,
+            'depth_prompt.prompt': current.depth_prompt_prompt,
+            'depth_prompt.depth': parseDepthPromptDepth(current.depth_prompt_depth, 4),
+            'depth_prompt.role': current.depth_prompt_role || 'system',
             creator_notes: current.creator_notes,
             creator: current.creator,
             character_version: current.character_version,
@@ -3394,6 +3461,11 @@ function buildCharacterCard() {
     const mesExample = document.getElementById('creatorMesExample').value.trim();
     const systemPrompt = document.getElementById('creatorSystemPrompt').value.trim();
     const postHistory = document.getElementById('creatorPostHistory').value.trim();
+    const depthPrompt = (document.getElementById('creatorDepthPrompt')?.value || '').trim();
+    const depthPromptDepth = parseDepthPromptDepth(document.getElementById('creatorDepthPromptDepth')?.value, 4);
+    const validRoles = ['system', 'user', 'assistant'];
+    const rawDepthRole = document.getElementById('creatorDepthPromptRole')?.value || 'system';
+    const depthPromptRole = validRoles.includes(rawDepthRole) ? rawDepthRole : 'system';
     const creatorNotes = document.getElementById('creatorNotes').value.trim();
     const tagline = document.getElementById('creatorTagline').value.trim();
     const altGreetings = collectAltGreetings();
@@ -3403,7 +3475,7 @@ function buildCharacterCard() {
         talkativeness: '0.5',
         fav: false,
         world: '',
-        depth_prompt: { prompt: '', depth: 4, role: 'system' },
+        depth_prompt: { prompt: depthPrompt, depth: depthPromptDepth, role: depthPromptRole },
         group_only_greetings: [],
     };
 
@@ -3457,9 +3529,11 @@ function init() {
     reg({ id: 'creatorModal',                 tier: 7, close: () => maybeClose?.() });
 }
 
-export { openModal, closeModal, closeStudio, closeNotesPreview };
+export { openModal, closeModal, maybeClose, isDirty, closeStudio, closeNotesPreview };
 
 export default {
     init,
     openModal,
+    maybeClose,
+    isDirty,
 };

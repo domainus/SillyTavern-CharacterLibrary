@@ -603,8 +603,10 @@ body {
     position: absolute;
     top: 100%;
     left: 0;
-    right: 0;
-    max-width: 650px;
+    right: auto;
+    min-width: min(460px, calc(100vw - 24px));
+    width: max(100%, min(540px, calc(100vw - 24px)));
+    max-width: min(650px, calc(100vw - 24px));
     margin-top: 6px;
     background: var(--bg-secondary);
     border: 1px solid var(--glass-border);
@@ -659,6 +661,7 @@ body {
 .adv-filter-row {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-xs);
 }
 
@@ -2027,6 +2030,19 @@ body.char-modal-above .cl-modal.visible {
 
 .alt-greeting-item {
     animation: fadeIn 0.2s ease;
+}
+
+.alt-greeting-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.alt-greeting-item .expand-field-btn {
+    position: static;
+    flex-shrink: 0;
 }
 
 .remove-alt-greeting-btn {
@@ -4342,6 +4358,11 @@ textarea.glass-input {
     line-height: 1.5;
 }
 
+select.glass-input option {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+}
+
 input[type="search"]::-webkit-search-cancel-button,
 input[type="search"]::-webkit-search-decoration,
 input[type="search"]::-webkit-search-results-button,
@@ -4840,7 +4861,7 @@ html.cl-mobile .cl-skeleton-card .cl-skeleton-meta {
 .upload-zone:hover {
     border-color: var(--accent);
     color: var(--accent);
-    background: rgba(var(--accent), 0.05);
+    background: rgba(var(--accent-rgb), 0.05);
 }
 
 .upload-zone i {

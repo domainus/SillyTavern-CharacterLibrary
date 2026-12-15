@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Character Library - JanitorAI Bridge
 // @namespace    https://github.com/Sillyanonymous/SillyTavern-CharacterLibrary
-// @version      1.3.1
+// @version      1.4.0
 // @description  Lets Character Library reach Cloudflare-gated pages from your own browser: DataCat's JanitorAI Hampter sorts and JannyAI card definitions. Not used by the JanitorAI provider, which needs a real browser.
 // @author       Sillyanonymous
 // @match        *://*/*
@@ -10,6 +10,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
 // @grant        GM_openInTab
+// @grant        GM.openInTab
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -94,35 +95,39 @@
         ? GM_xmlhttpRequest
         : (typeof GM !== 'undefined' && GM.xmlHttpRequest ? GM.xmlHttpRequest.bind(GM) : null);
 
+    const gmOpenInTab = (typeof GM_openInTab === 'function')
+        ? GM_openInTab
+        : (typeof GM !== 'undefined' && typeof GM.openInTab === 'function' ? GM.openInTab.bind(GM) : null);
+
     // Clearance refresh can only ever target these roots, never a caller-supplied URL.
     const CLEARANCE_URLS = {
         'janitorai.com': 'https://janitorai.com/',
-        'jannyai.com': 'https://jannyai.com/characters/',
+        'jannyai.com': 'https://jannyai.com/characters/search',
     };
-    // Clearance is POLLED for, never waited out on a timer. A fixed wait made the request that
-    // triggered the refresh retry on a guess: it fired before Cloudflare had issued the cookie and
-    // failed, while every later request succeeded. Polling means the reply only comes back once the
-    // cookie demonstrably works, so the caller's single retry always lands on a cleared session.
-    // Poll fast and close the moment clearance lands: the tab is visible in the tab strip while
-    // it exists, so its lifetime is the whole UX cost. A managed challenge usually clears in a
-    // couple of seconds, so the common case is a tab that appears and vanishes.
     const CLEARANCE_POLL_MS = 600;
     const CLEARANCE_FIRST_POLL_MS = 1200;
     const CLEARANCE_MAX_MS = 30000;
     const CLEARANCE_GRACE_MS = 400;
     let clearanceBusy = false;
 
+    function parseCfMitigated(responseHeaders) {
+        if (typeof responseHeaders !== 'string' || !responseHeaders) return '';
+        const m = responseHeaders.match(/^cf-mitigated:\s*(.+)$/im);
+        return m ? m[1].trim() : '';
+    }
+
     // Mirrors isCloudflareBlockPage in provider-utils.js. Duplicated deliberately: the userscript
     // is a separate execution context and cannot import from the page's modules.
-    function looksChallenged(status, body) {
+    function looksChallenged(status, body, responseHeaders) {
+        if (parseCfMitigated(responseHeaders)) return true;
         if (status === 403 || status === 503) return true;
-        return /Just a moment|__cf_chl|cf-error-details|Attention Required! \| Cloudflare/i.test((body || '').slice(0, 2000));
+        return /Just a moment|__cf_chl|cf-error-details|Attention Required! \| Cloudflare|challenge-platform/i.test((body || '').slice(0, 8192));
     }
 
     function refreshClearance(id, host) {
         const target = CLEARANCE_URLS[host];
         if (!target) { reply(id, false, 0, 'Blocked: host not in the clearance allowlist'); return; }
-        if (typeof GM_openInTab !== 'function') { reply(id, false, 0, 'Userscript manager does not expose GM_openInTab'); return; }
+        if (!gmOpenInTab) { reply(id, false, 0, 'Userscript manager does not expose GM_openInTab'); return; }
         if (!gmRequest) { reply(id, false, 0, 'Userscript manager does not expose GM_xmlhttpRequest'); return; }
         if (clearanceBusy) { reply(id, false, 0, 'A clearance refresh is already running'); return; }
         clearanceBusy = true;
@@ -131,7 +136,7 @@
         try {
             // active:false keeps focus with the user; insert/setParent keep the tab adjacent so a
             // manager that ignores the auto-close still leaves something obvious to shut.
-            tab = GM_openInTab(target, { active: false, insert: true, setParent: true });
+            tab = gmOpenInTab(target, { active: false, insert: true, setParent: true });
         } catch (e) {
             clearanceBusy = false;
             reply(id, false, 0, `Could not open a refresh tab: ${e.message}`);
@@ -142,7 +147,7 @@
         const finish = (ok, note) => {
             // Small grace period so the cookie is committed before the caller retries.
             setTimeout(() => {
-                try { tab?.close?.(); } catch { /* manager may have closed it already */ }
+                try { Promise.resolve(tab).then(t => t?.close?.()).catch(() => {}); } catch { /* manager may have closed it already */ }
                 clearanceBusy = false;
                 reply(id, ok, ok ? 200 : 0, note);
             }, ok ? CLEARANCE_GRACE_MS : 0);
@@ -156,10 +161,14 @@
             gmRequest({
                 method: 'GET',
                 url: target,
-                headers: { 'Accept': 'text/html,application/xhtml+xml' },
+                anonymous: false,
+                headers: {
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                    'Referer': `https://${host}/`,
+                },
                 timeout: 8000,
                 onload: (r) => {
-                    if (!looksChallenged(r.status, r.responseText)) finish(true, 'clearance confirmed');
+                    if (!looksChallenged(r.status, r.responseText, r.responseHeaders)) finish(true, 'clearance confirmed');
                     else setTimeout(poll, CLEARANCE_POLL_MS);
                 },
                 onerror: () => setTimeout(poll, CLEARANCE_POLL_MS),
@@ -169,8 +178,10 @@
         setTimeout(poll, CLEARANCE_FIRST_POLL_MS);
     }
 
-    function reply(id, ok, status, body) {
-        window.postMessage({ source: SCRIPT_SRC, type: 'result', id, ok, status, body }, location.origin);
+    function reply(id, ok, status, body, cfMitigated = '') {
+        const msg = { source: SCRIPT_SRC, type: 'result', id, ok, status, body };
+        if (cfMitigated) msg.cfMitigated = cfMitigated;
+        window.postMessage(msg, location.origin);
     }
 
     function announce() {
@@ -179,8 +190,8 @@
         window.postMessage({
             source: SCRIPT_SRC,
             type: 'ready',
-            version: '1.3.0',
-            caps: { clearance: typeof GM_openInTab === 'function' },
+            version: '1.4.0',
+            caps: { clearance: !!gmOpenInTab },
         }, location.origin);
     }
 
@@ -208,7 +219,15 @@
         if (!rule) { reply(id, false, 0, 'Blocked: URL not in the bridge allowlist'); return; }
 
         // hampter is a JSON API; the jannyai character pages are HTML documents
-        const headers = { 'Accept': rule.host === 'jannyai.com' ? 'text/html,application/xhtml+xml' : 'application/json' };
+        const headers = rule.host === 'jannyai.com'
+            ? {
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                'Referer': 'https://jannyai.com/',
+            }
+            : {
+                'Accept': 'application/json, text/plain, */*',
+                'Referer': 'https://janitorai.com/',
+            };
         // The Bearer is the JanitorAI session; it must never travel to the other host.
         if (rule.host === 'janitorai.com' && typeof authToken === 'string' && authToken) headers['Authorization'] = `Bearer ${authToken}`;
 
@@ -216,13 +235,21 @@
             method: 'GET',
             url,
             headers,
+            anonymous: false,
             timeout: 20000,
-            onload: (r) => reply(id, r.status >= 200 && r.status < 300, r.status, r.responseText || ''),
+            onload: (r) => {
+                const cfMitigated = parseCfMitigated(r.responseHeaders);
+                reply(id, r.status >= 200 && r.status < 300, r.status, r.responseText || '', cfMitigated);
+            },
             onerror: () => reply(id, false, 0, 'Network error'),
             ontimeout: () => reply(id, false, 0, 'Timed out'),
         });
     });
 
     // Announce on load; CL also pings, so the handshake works whichever side is ready first.
-    announce();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', announce, { once: true });
+    } else {
+        announce();
+    }
 })();

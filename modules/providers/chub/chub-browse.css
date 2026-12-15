@@ -163,6 +163,131 @@
     opacity: 0.6;
 }
 
+/* Preview modal inline follow button */
+.chub-preview-follow-btn {
+    padding: 2px 8px;
+    font-size: var(--font-xs);
+    line-height: 1.3;
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+/* Clickable stat badge (Lorebook inspector trigger) */
+.chub-stat-clickable {
+    cursor: pointer;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    background: rgba(var(--accent-rgb), 0.1);
+    border: 1px solid rgba(var(--accent-rgb), 0.25);
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.chub-stat-clickable:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: var(--text-primary);
+}
+
+/* Lorebook Inspector inside Preview Modal */
+.chub-lorebook-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.chub-lorebook-entry {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+}
+
+.chub-lorebook-entry > summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px;
+    cursor: pointer;
+    list-style: none;
+    font-size: var(--font-sm);
+    color: var(--text-primary);
+}
+
+.chub-lorebook-entry > summary::-webkit-details-marker {
+    display: none;
+}
+
+.chub-lorebook-entry > summary:hover {
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.chub-lorebook-entry-title {
+    font-weight: 600;
+}
+
+.chub-lorebook-entry-keys {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.chub-lorebook-key {
+    background: rgba(var(--accent-rgb), 0.14);
+    border: 1px solid rgba(var(--accent-rgb), 0.28);
+    color: var(--accent);
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    font-size: var(--font-2xs, 0.72rem);
+}
+
+.chub-lorebook-badge {
+    font-size: var(--font-2xs, 0.7rem);
+    padding: 1px 6px;
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+}
+
+.chub-lorebook-badge.disabled {
+    opacity: 0.6;
+}
+
+.chub-lorebook-badge.constant {
+    background: rgba(var(--accent-rgb), 0.2);
+    color: var(--accent);
+}
+
+.chub-lorebook-entry-body {
+    padding: 8px 12px 10px;
+    border-top: 1px solid var(--glass-border);
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+/* Clickable tag chips */
+#chubGrid .browse-card-tag[data-tag],
+#chubTimelineGrid .browse-card-tag[data-tag],
+#chubCharTags .browse-tag[data-tag] {
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+#chubGrid .browse-card-tag[data-tag]:hover,
+#chubTimelineGrid .browse-card-tag[data-tag]:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    color: var(--text-primary);
+}
+
+#chubCharTags .browse-tag[data-tag]:hover {
+    background: rgba(var(--accent-rgb), 0.28);
+    border-color: rgba(var(--accent-rgb), 0.6);
+}
+
 /* ChubAI Modal Section Styles */
 
 /* Login modal shell moved to browse-shared.css as browse-login-*

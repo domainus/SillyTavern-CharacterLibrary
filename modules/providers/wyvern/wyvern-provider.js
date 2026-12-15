@@ -154,7 +154,7 @@ class WyvernProvider extends ProviderBase {
                 providerId: 'wyvern',
                 charId: ext.id,
                 fullPath: ext.id,
-                hasGallery: true,
+                hasGallery: false,
                 avatarUrl: null
             }
         };
@@ -392,7 +392,9 @@ class WyvernProvider extends ProviderBase {
             const metadataTagline = metadata.tagline || '';
 
             if (!characterCard.data.extensions) characterCard.data.extensions = {};
+            const existingWyvern = characterCard.data.extensions.wyvern || {};
             characterCard.data.extensions.wyvern = {
+                ...existingWyvern,
                 id: metadataId,
                 tagline: metadataTagline,
                 pageName: this.getListingName(metadata),

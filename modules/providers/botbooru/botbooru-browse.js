@@ -2,13 +2,14 @@
 
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
-import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, CL_HELPER_PLUGIN_BASE, isMobileMode, absolutizeMediaPaths, finishBrowseImport, renderBrowseError } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, CL_HELPER_PLUGIN_BASE, isMobileMode, absolutizeMediaPaths, finishBrowseImport, renderBrowseError, copyTextToClipboard } from '../provider-utils.js';
 import {
     BOTBOORU_BASE,
     getBotbooruPreviewUrl,
     getBotbooruDownloadUrl,
     fetchBotbooruPosts,
     fetchBotbooruPost,
+    fetchBotbooruCard,
     fetchBotbooruUser,
     fetchBotbooruFollowing,
     setBotbooruFollow,
@@ -23,8 +24,11 @@ import {
     fetchBotbooruFavorites,
     getBotbooruWriterTag,
     fetchBotbooruTags,
+    fetchBotbooruRelatedTags,
     fetchBotbooruMe,
     patchBotbooruAccount,
+    getBotbooruCooldownRemainingMs,
+    notifyBotbooruRateLimit,
 } from './botbooru-api.js';
 
 // Botbooru mirrors embedded images as root-relative /mirror/ paths; only the site can resolve those
@@ -154,6 +158,22 @@ let bbGridRenderedCount = 0;
 let bbAllTags = [];
 let bbTagsLoading = false;
 let bbTagsLoaded = false;
+let bbTagCategoryFilter = 'All';
+
+// Related tags chip strip cache & staleness guard
+const bbRelatedTagsCache = new Map();
+let bbRelatedTagsToken = 0;
+
+function getBotbooruCatClass(category) {
+    const c = (category || '').toLowerCase();
+    if (c === 'writer') return 'browse-bb-cat-writer';
+    if (c === 'scenarios' || c === 'scenario') return 'browse-bb-cat-scenarios';
+    if (c === 'copyright') return 'browse-bb-cat-copyright';
+    if (c === 'character') return 'browse-bb-cat-character';
+    if (c === 'meta') return 'browse-bb-cat-meta';
+    if (c === 'general') return 'browse-bb-cat-general';
+    return '';
+}
 
 // Favorite tags (followed tags; curated-sort boosters): lower(tag_name) -> entry
 let bbFollowedTagsMap = null;
@@ -194,23 +214,38 @@ const BB_META_TAG_NAMES = new Set(['sfw', 'nsfw', 'nsfl', 'english', 'origin_chu
 // Uploader id -> username (session cache; the posts list only carries the id)
 const bbUploaderNames = new Map();
 let bbUploaderFetchActive = 0;
+let bbUploaderLastDispatch = 0;
+let bbUploaderPumpTimer = 0;
+const BB_UPLOADER_DISPATCH_MS = 400;
 const bbUploaderFetchQueue = [];
 
 // ========================================
 // IMAGE LOAD QUEUE
 // The image host rate-limits by overall pressure (bursts of 80 parallel
 // produced 20x 429; the budget is shared with the API + tag DB traffic), so
-// images load through a concurrency gate with PACED dispatches, and retries
-// back off far enough (4s/8s/16s) to escape the rate window entirely.
+// images load through a concurrency gate with PACED dispatches, share the
+// host-wide 429 cooldown circuit-breaker, and back off on errors.
 // ========================================
 
-const BB_IMG_CONCURRENCY = 4;
+const BB_IMG_CONCURRENCY = 2;
 const BB_IMG_MAX_RETRIES = 3;
-const BB_IMG_DISPATCH_MS = 120; // min spacing between dispatches (~8/s sustained)
+const BB_IMG_DISPATCH_MS = 220; // conservative spacing (~4.5/s max)
 const bbImgQueue = [];
 let bbImgActive = 0;
 let bbImgLastDispatch = 0;
 let bbImgPumpTimer = 0;
+let bbImgRecentErrors = [];
+
+function bbClearImageQueue() {
+    while (bbImgQueue.length > 0) {
+        const img = bbImgQueue.shift();
+        if (img?.dataset) delete img.dataset.queued;
+    }
+    if (bbImgPumpTimer) {
+        clearTimeout(bbImgPumpTimer);
+        bbImgPumpTimer = 0;
+    }
+}
 
 function bbEnqueueImage(img) {
     if (!img?.dataset?.src || img.dataset.failed || img.dataset.loadedOk || img.dataset.queued) return;
@@ -221,6 +256,14 @@ function bbEnqueueImage(img) {
 
 function bbPumpImageQueue() {
     while (bbImgActive < BB_IMG_CONCURRENCY && bbImgQueue.length > 0) {
+        // Respect shared BotBooru 429 cooldown circuit-breaker
+        const cooldownMs = getBotbooruCooldownRemainingMs();
+        if (cooldownMs > 0) {
+            if (!bbImgPumpTimer) {
+                bbImgPumpTimer = setTimeout(() => { bbImgPumpTimer = 0; bbPumpImageQueue(); }, cooldownMs + 50);
+            }
+            return;
+        }
         const sinceLast = Date.now() - bbImgLastDispatch;
         if (sinceLast < BB_IMG_DISPATCH_MS) {
             if (!bbImgPumpTimer) {
@@ -246,14 +289,24 @@ function bbPumpImageQueue() {
         };
         const onLoad = () => {
             img.dataset.loadedOk = '1';
+            bbImgRecentErrors = [];
             settle();
         };
         const onError = () => {
+            // Detect burst thumbnail failures (e.g. HTTP 429) and engage the shared cooldown
+            const now = Date.now();
+            bbImgRecentErrors = bbImgRecentErrors.filter(ts => now - ts < 3500);
+            bbImgRecentErrors.push(now);
+            if (navigator.onLine !== false && bbImgRecentErrors.length >= 2) {
+                bbImgRecentErrors = [];
+                notifyBotbooruRateLimit();
+            }
+
             const tries = (+img.dataset.retry || 0) + 1;
             if (tries <= BB_IMG_MAX_RETRIES) {
                 img.dataset.retry = String(tries);
-                // Long backoff: short retries land inside the same rate window
-                setTimeout(() => { if (img.isConnected) bbEnqueueImage(img); }, 4000 * Math.pow(2, tries - 1));
+                const retryWait = Math.max(4000 * Math.pow(2, tries - 1), getBotbooruCooldownRemainingMs() + 200);
+                setTimeout(() => { if (img.isConnected) bbEnqueueImage(img); }, retryWait);
             } else {
                 img.dataset.failed = '1';
                 img.src = '/img/ai4.png';
@@ -328,10 +381,14 @@ class BotbooruBrowseView extends BrowseView {
 
     constructor(provider) {
         super(provider);
-        // Kept low: the preview endpoint rate-limits bursts (80 parallel requests
-        // produced 20x 429 in testing), so eager preloading must stay under it
-        this._preloadLimit = 30;
+        // Kept low: the preview endpoint rate-limits bursts, so eager preloading stays conservative
+        this._preloadLimit = 16;
         view = this;
+    }
+
+    // Conservative scroll threshold so opening page 1 does not immediately auto-fetch pages 2-3
+    _getScrollThreshold() {
+        return 400;
     }
 
     _extractProviderIds(char, idSet) {
@@ -372,7 +429,7 @@ class BotbooruBrowseView extends BrowseView {
             return null;
         }
         bbFollowedUsers = null;
-        const user = await fetchBotbooruUser(id);
+        const user = await fetchBotbooruUser(id).catch(() => null);
         const name = user?.username || `#${id}`;
         if (user?.username) bbUploaderNames.set(String(id), user.username);
         showToast(`Now following ${name}!`, 'success');
@@ -582,6 +639,14 @@ class BotbooruBrowseView extends BrowseView {
                             <i class="fa-solid fa-rotate-left"></i>
                         </button>
                     </div>
+                    <div class="browse-bb-cat-pills" id="botbooruTagCatPills">
+                        <button type="button" class="browse-bb-cat-pill active" data-cat="All">All</button>
+                        <button type="button" class="browse-bb-cat-pill browse-bb-cat-general" data-cat="General">General</button>
+                        <button type="button" class="browse-bb-cat-pill browse-bb-cat-writer" data-cat="Writer">Writer</button>
+                        <button type="button" class="browse-bb-cat-pill browse-bb-cat-scenarios" data-cat="Scenarios">Scenarios</button>
+                        <button type="button" class="browse-bb-cat-pill browse-bb-cat-copyright" data-cat="Copyright">Copyright</button>
+                        <button type="button" class="browse-bb-cat-pill browse-bb-cat-character" data-cat="Character">Character</button>
+                    </div>
                     <div class="browse-tags-list" id="botbooruTagsList">
                         <div class="browse-tags-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading tags...</div>
                     </div>
@@ -671,6 +736,7 @@ class BotbooruBrowseView extends BrowseView {
                             </button>
                         </div>
                     </div>
+                    <div id="botbooruRelatedTagsBar" class="browse-related-tags-bar hidden"></div>
                 </div>
 
                 <!-- Uploader Filter Banner -->
@@ -815,6 +881,9 @@ class BotbooruBrowseView extends BrowseView {
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="botbooruCopyUrlBtn" class="action-btn secondary browse-copy-url-btn" title="Copy Botbooru URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="botbooruOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on Botbooru">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>
@@ -844,9 +913,9 @@ class BotbooruBrowseView extends BrowseView {
                             <i class="fa-solid fa-comment-dots"></i>
                             <span id="botbooruCharGreetingsCount">0</span> greetings
                         </div>
-                        <div class="browse-stat" id="botbooruCharLorebookStat" style="display: none;">
+                        <div class="browse-stat browse-stat-clickable" id="botbooruCharLorebookStat" style="display: none;" title="Click to inspect lorebook entries">
                             <i class="fa-solid fa-book"></i>
-                            Lorebook
+                            <span>Lorebook</span>
                         </div>
                         <div class="browse-stat" id="botbooruCharForkStat" style="display: none;">
                             <i class="fa-solid fa-code-fork"></i>
@@ -918,6 +987,14 @@ class BotbooruBrowseView extends BrowseView {
                         <i class="fa-solid fa-comments"></i> Alternate Greetings <span class="browse-section-count" id="botbooruCharAltGreetingsCount"></span>
                     </h3>
                     <div id="botbooruCharAltGreetings" class="browse-alt-greetings-list"></div>
+                </div>
+
+                <!-- Lorebook Inspector (lazy-loaded on Lorebook badge click) -->
+                <div class="browse-char-section browse-lorebook-preview-section" id="botbooruCharLorebookSection" style="display: none;">
+                    <h3 class="browse-section-title" data-section="botbooruCharLorebookList" data-label="Lorebook" data-icon="fa-solid fa-book">
+                        <i class="fa-solid fa-book"></i> Lorebook <span class="browse-section-count" id="botbooruCharLorebookCount"></span>
+                    </h3>
+                    <div id="botbooruCharLorebookList" class="browse-lorebook-entries-list"></div>
                 </div>
 
                 <!-- Gallery (mini-gallery, max 3 images) -->
@@ -1033,8 +1110,12 @@ class BotbooruBrowseView extends BrowseView {
         super.deactivate();
         bbDelegatesInitialized = false;
         this.disconnectImageObserver();
+        bbClearImageQueue();
+        bbUploaderFetchQueue.length = 0;
+        if (bbUploaderPumpTimer) { clearTimeout(bbUploaderPumpTimer); bbUploaderPumpTimer = 0; }
         bbPreviewToken++;      // discard any in-flight preview detail
         bbTimelineLoadToken++; // and any in-flight timeline merge
+        bbRelatedTagsToken++;
         bbTimelineLoading = false;
     }
 
@@ -1237,7 +1318,11 @@ function initBotbooruView() {
         bbNsfwEnabled = !bbNsfwEnabled;
         setSetting('botbooruNsfw', bbNsfwEnabled);
         updateNsfwToggleState();
-        loadBotbooruPosts(true);
+        if (bbViewMode === 'following') {
+            loadBotbooruTimeline(true);
+        } else {
+            loadBotbooruPosts(true);
+        }
     });
 
     on('botbooruAuthBtn', 'click', () => openBotbooruLoginModal());
@@ -1273,7 +1358,24 @@ function initBotbooruView() {
         updateBannerFollowState();
     });
 
-    on('refreshBotbooruBtn', 'click', () => loadBotbooruPosts(true));
+    on('refreshBotbooruBtn', 'click', () => {
+        if (bbViewMode === 'following') {
+            loadBotbooruTimeline(true);
+        } else {
+            loadBotbooruPosts(true);
+        }
+    });
+
+    // Related tags chip strip click (click = include, Shift+click = exclude)
+    const relatedBar = document.getElementById('botbooruRelatedTagsBar');
+    if (relatedBar) {
+        relatedBar.addEventListener('click', (e) => {
+            const chip = e.target.closest('.browse-related-tag-chip');
+            if (!chip) return;
+            e.stopPropagation();
+            applyBotbooruTagChipClick(chip.dataset.tag, e.shiftKey, false);
+        });
+    }
 
     on('botbooruLoadMoreBtn', 'click', () => {
         if (bbIsLoading) return;
@@ -1313,8 +1415,23 @@ function initBotbooruView() {
         }
 
         on('botbooruCharClose', 'click', closeBotbooruCharPreview);
+        on('botbooruCopyUrlBtn', 'click', () => {
+            if (bbSelectedPost?.id) {
+                copyTextToClipboard(`${BOTBOORU_BASE}/character/${bbSelectedPost.id}`, 'Character URL copied!');
+            }
+        });
         on('botbooruDownloadBtn', 'click', () => downloadBotbooruCharacter());
         on('botbooruCharFavoriteBtn', 'click', toggleBotbooruCharFavorite);
+        on('botbooruCharLorebookStat', 'click', () => inspectBotbooruLorebook());
+        const bbCharTagsEl = document.getElementById('botbooruCharTags');
+        if (bbCharTagsEl) {
+            bbCharTagsEl.addEventListener('click', (e) => {
+                const tagEl = e.target.closest('.browse-tag.browse-tag-clickable');
+                if (!tagEl || tagEl.classList.contains('browse-tags-more')) return;
+                e.stopPropagation();
+                applyBotbooruTagChipClick(tagEl.dataset.tag, e.shiftKey, true);
+            });
+        }
         on('botbooruCharModal', 'click', (e) => {
             if (e.target.id === 'botbooruCharModal') closeBotbooruCharPreview();
         });
@@ -1350,6 +1467,7 @@ export function openBotbooruLoginModal() {
     if (logoutBtn) logoutBtn.style.display = hasToken ? '' : 'none';
     setBotbooruLoginStatus(hasToken ? 'Logged in. A saved token is active.' : '', false);
     modal.classList.remove('hidden');
+    window.pushOverlayGuard?.();
 }
 
 function setBotbooruLoginStatus(msg, isError) {
@@ -1395,6 +1513,7 @@ async function loginToBotbooru() {
         bbMyUserId = null;
         bbFollowedUsers = null;
         bbFollowedTagsMap = null;
+        bbTagWeightsMap = null;
         updateAuthButtonState();
         // Weighted-tags status check (the account switch decides whether the
         // basic favorite-tags list does anything at all)
@@ -1424,6 +1543,7 @@ async function saveBotbooruManualToken() {
     bbMyUserId = null;
     bbFollowedUsers = null;
     bbFollowedTagsMap = null;
+    bbTagWeightsMap = null;
     updateAuthButtonState();
     const me = await fetchBotbooruMe();
     if (me?.username) {
@@ -1448,6 +1568,7 @@ function clearBotbooruToken() {
     bbMyUserId = null;
     bbFollowedUsers = null;
     bbFollowedTagsMap = null;
+    bbTagWeightsMap = null;
     if (bbViewMode === 'following') {
         bbTimelinePosts = [];
         bbTimelinePage = 0;
@@ -1580,6 +1701,20 @@ function initBotbooruTagsDropdown() {
         triggerBotbooruReload();
     });
 
+    // Category filter pills inside Tags dropdown
+    const catPills = document.getElementById('botbooruTagCatPills');
+    if (catPills) {
+        catPills.addEventListener('click', (e) => {
+            const pill = e.target.closest('.browse-bb-cat-pill');
+            if (!pill) return;
+            bbTagCategoryFilter = pill.dataset.cat || 'All';
+            catPills.querySelectorAll('.browse-bb-cat-pill').forEach(p =>
+                p.classList.toggle('active', p === pill)
+            );
+            renderBotbooruTagsList(searchInput?.value || '');
+        });
+    }
+
     const minTokensEl = document.getElementById('botbooruMinTokens');
     if (minTokensEl) {
         bbMinTokens = parseInt(getSetting('botbooruMinTokens')) || 0;
@@ -1587,6 +1722,7 @@ function initBotbooruTagsDropdown() {
         minTokensEl.addEventListener('change', (e) => {
             bbMinTokens = parseInt(e.target.value) || 0;
             setSetting('botbooruMinTokens', bbMinTokens);
+            updateTagsButtonState();
             triggerBotbooruReload();
         });
     }
@@ -1596,6 +1732,7 @@ function initBotbooruTagsDropdown() {
         lbTokensEl.checked = bbIncludeLorebookTokens;
         lbTokensEl.addEventListener('change', (e) => {
             bbIncludeLorebookTokens = e.target.checked;
+            updateTagsButtonState();
             triggerBotbooruReload();
         });
     }
@@ -1605,6 +1742,7 @@ function initBotbooruTagsDropdown() {
         upAfterEl.value = bbUploadedAfter;
         upAfterEl.addEventListener('change', (e) => {
             bbUploadedAfter = e.target.value || '';
+            updateTagsButtonState();
             triggerBotbooruReload();
         });
     }
@@ -1612,9 +1750,11 @@ function initBotbooruTagsDropdown() {
         upBeforeEl.value = bbUploadedBefore;
         upBeforeEl.addEventListener('change', (e) => {
             bbUploadedBefore = e.target.value || '';
+            updateTagsButtonState();
             triggerBotbooruReload();
         });
     }
+    updateTagsButtonState();
 }
 
 let bbReloadDebounceTimeout = null;
@@ -1684,10 +1824,13 @@ function renderBotbooruTagsList(filter = '') {
     }
 
     const filterLower = filter.toLowerCase().trim();
+    const catFilterLower = bbTagCategoryFilter && bbTagCategoryFilter !== 'All' ? bbTagCategoryFilter.toLowerCase() : '';
     // The full DB is huge; unfiltered shows the popular head, search scans everything
-    const source = filterLower
-        ? bbAllTags.filter(t => t.name.toLowerCase().includes(filterLower))
-        : bbAllTags;
+    const source = bbAllTags.filter(t => {
+        if (catFilterLower && (t.category || 'General').toLowerCase() !== catFilterLower) return false;
+        if (filterLower && !t.name.toLowerCase().includes(filterLower)) return false;
+        return true;
+    });
     const limited = source.slice(0, 200);
 
     if (limited.length === 0) {
@@ -1818,9 +1961,115 @@ function updateTagsButtonState() {
     const btn = document.getElementById('botbooruTagsBtn');
     const label = document.getElementById('botbooruTagsBtnLabel');
     if (!btn || !label) return;
-    const count = bbTagFilters.size;
+    const tagCount = bbTagFilters.size;
+    const advCount = (bbMinTokens > 0 ? 1 : 0)
+        + (bbIncludeLorebookTokens ? 1 : 0)
+        + (bbUploadedAfter ? 1 : 0)
+        + (bbUploadedBefore ? 1 : 0);
+    const count = tagCount + advCount;
     btn.classList.toggle('has-filters', count > 0);
     label.textContent = count > 0 ? `Tags (${count})` : 'Tags';
+}
+
+function applyBotbooruTagChipClick(tagName, exclude = false, fromPreview = false) {
+    const clean = String(tagName || '').trim();
+    if (!clean) return;
+    const current = bbTagFilters.get(clean);
+    let msg;
+    if (exclude) {
+        if (current === 'exclude') {
+            bbTagFilters.delete(clean);
+            msg = `Removed tag exclusion: ${clean}`;
+        } else {
+            bbTagFilters.set(clean, 'exclude');
+            msg = `Excluding tag: ${clean}`;
+        }
+    } else {
+        if (current === 'include') {
+            bbTagFilters.delete(clean);
+            msg = `Removed tag filter: ${clean}`;
+        } else {
+            bbTagFilters.set(clean, 'include');
+            msg = `Filtering by tag: ${clean}`;
+        }
+    }
+    updateTagsButtonState();
+    const dropdown = document.getElementById('botbooruTagsDropdown');
+    if (dropdown && !dropdown.classList.contains('hidden')) {
+        renderBotbooruTagsList(document.getElementById('botbooruTagsSearchInput')?.value || '');
+    }
+    if (fromPreview) closeBotbooruCharPreview();
+    if (bbViewMode === 'browse' && bbUploaderFilter) clearUploaderFilter(false);
+    showToast(msg, 'info', 2200);
+    triggerBotbooruReload();
+}
+
+function renderRelatedTagsChips(items) {
+    const bar = document.getElementById('botbooruRelatedTagsBar');
+    if (!bar) return;
+    if (!Array.isArray(items) || items.length === 0) {
+        bar.innerHTML = '';
+        bar.classList.add('hidden');
+        return;
+    }
+    const chipsHtml = items.slice(0, 15).map(item => {
+        const name = typeof item === 'string' ? item : (item?.name || item?.tag || '');
+        if (!name) return '';
+        const category = typeof item === 'object' ? (item?.category || '') : '';
+        const catCls = getBotbooruCatClass(category);
+        const state = bbTagFilters.get(name);
+        const stateCls = state === 'include' ? ' is-included' : state === 'exclude' ? ' is-excluded' : '';
+        const countStr = typeof item === 'object' && item?.count ? ` (${formatNumber(item.count)})` : '';
+        return `<button type="button" class="browse-related-tag-chip ${catCls}${stateCls}" data-tag="${escapeHtml(name)}" title="${escapeHtml(name)}${category ? ' (' + escapeHtml(category) + ')' : ''} — Click to include, Shift+click to exclude">${escapeHtml(name)}${countStr}</button>`;
+    }).filter(Boolean).join('');
+
+    if (!chipsHtml) {
+        bar.innerHTML = '';
+        bar.classList.add('hidden');
+        return;
+    }
+    bar.innerHTML = `<span class="browse-related-tags-label"><i class="fa-solid fa-tags"></i> Related:</span>${chipsHtml}`;
+    bar.classList.remove('hidden');
+}
+
+async function updateBotbooruRelatedTags() {
+    const bar = document.getElementById('botbooruRelatedTagsBar');
+    if (!bar) return;
+    if (bbUploaderFilter || bbFilterFavorites) {
+        bar.innerHTML = '';
+        bar.classList.add('hidden');
+        return;
+    }
+    const includeTags = [];
+    for (const [tag, state] of bbTagFilters) {
+        if (state === 'include') includeTags.push(tag);
+    }
+    const q = [bbCurrentSearch, ...includeTags].filter(Boolean).join(' ').trim();
+    if (!q) {
+        bar.innerHTML = '';
+        bar.classList.add('hidden');
+        return;
+    }
+    const reqToken = ++bbRelatedTagsToken;
+    if (bbRelatedTagsCache.has(q)) {
+        renderRelatedTagsChips(bbRelatedTagsCache.get(q));
+        return;
+    }
+    const data = await fetchBotbooruRelatedTags(q);
+    if (reqToken !== bbRelatedTagsToken || !bbDelegatesInitialized) return;
+    const rawList = Array.isArray(data)
+        ? data
+        : (Array.isArray(data?.tags) ? data.tags : (Array.isArray(data?.related) ? data.related : []));
+    const activeLower = new Set(includeTags.map(t => t.toLowerCase()));
+    const filtered = rawList.filter(item => {
+        const name = (typeof item === 'string' ? item : (item?.name || item?.tag || '')).toLowerCase();
+        return name && !activeLower.has(name);
+    });
+    if (bbRelatedTagsCache.size >= 40) {
+        bbRelatedTagsCache.delete(bbRelatedTagsCache.keys().next().value);
+    }
+    bbRelatedTagsCache.set(q, filtered);
+    renderRelatedTagsChips(filtered);
 }
 
 function updateBotbooruFeaturesButton() {
@@ -1928,7 +2177,7 @@ async function updateBannerFollowState() {
     }
     // The authed profile carries is_following: per-user truth, immune to the
     // 100-entry cap on the followed-users list (the old scan was wrong past it)
-    const user = await fetchBotbooruUser(bbUploaderFilter.id, { uploadLimit: 1 });
+    const user = await fetchBotbooruUser(bbUploaderFilter.id, { uploadLimit: 1 }).catch(() => null);
     if (!bbUploaderFilter) return; // filter cleared while we fetched
     let following;
     if (typeof user?.is_following === 'boolean') {
@@ -1957,6 +2206,7 @@ function resetBotbooruFavoritesFilter() {
     bbFilterFavorites = false;
     const cb = document.getElementById('botbooruFilterFavorites');
     if (cb) cb.checked = false;
+    updateBotbooruFeaturesButton();
     return true;
 }
 
@@ -1994,7 +2244,11 @@ async function loadBotbooruPosts(reset = false, append = false) {
     }
 
     const loadMoreBtn = document.getElementById('botbooruLoadMoreBtn');
-    if (!append) renderSkeletonGrid(grid);
+    if (!append) {
+        bbClearImageQueue();
+        renderSkeletonGrid(grid);
+        updateBotbooruRelatedTags();
+    }
 
     bbIsLoading = true;
     if (loadMoreBtn) {
@@ -2220,6 +2474,7 @@ function renderBotbooruGrid(appendOnly = false) {
         grid.insertAdjacentHTML('beforeend', newPosts.map(p => createBotbooruCard(p)).join(''));
     } else {
         botbooruBrowseView.disconnectImageObserver();
+        bbClearImageQueue();
         grid.innerHTML = displayPosts.map(p => createBotbooruCard(p)).join('');
     }
 
@@ -2233,6 +2488,14 @@ function setupBotbooruGridDelegates() {
     const grid = document.getElementById('botbooruGrid');
     if (grid) {
         grid.addEventListener('click', (e) => {
+            // Tag chip click
+            const tagChip = e.target.closest('.browse-card-tag.browse-tag-clickable');
+            if (tagChip) {
+                e.stopPropagation();
+                applyBotbooruTagChipClick(tagChip.dataset.tag, e.shiftKey, false);
+                return;
+            }
+
             // Footer person icon: always the uploader entry point
             const uploaderBtn = e.target.closest('.botbooru-uploader-btn');
             if (uploaderBtn) {
@@ -2265,6 +2528,12 @@ function setupBotbooruGridDelegates() {
     const timelineGrid = document.getElementById('botbooruTimelineGrid');
     if (timelineGrid) {
         timelineGrid.addEventListener('click', (e) => {
+            const tagChip = e.target.closest('.browse-card-tag.browse-tag-clickable');
+            if (tagChip) {
+                e.stopPropagation();
+                applyBotbooruTagChipClick(tagChip.dataset.tag, e.shiftKey, false);
+                return;
+            }
             const uploaderBtn = e.target.closest('.botbooru-uploader-btn');
             if (uploaderBtn) {
                 e.stopPropagation();
@@ -2350,8 +2619,32 @@ async function loadFollowedUsers(useCache = true) {
     if (useCache && Array.isArray(bbFollowedUsers)) return bbFollowedUsers;
     const myId = await ensureMyUserId();
     if (myId == null) return null;
-    const data = await fetchBotbooruFollowing(myId);
-    bbFollowedUsers = data?.users || [];
+
+    const PAGE = 100;
+    const MAX_OFFSET = 2000;
+    const allUsers = [];
+    const seen = new Set();
+
+    for (let offset = 0; offset < MAX_OFFSET; offset += PAGE) {
+        const data = await fetchBotbooruFollowing(myId, { limit: PAGE, offset });
+        if (!data) {
+            if (offset === 0) return null;
+            break;
+        }
+        const users = Array.isArray(data.users) ? data.users : [];
+        let added = 0;
+        for (const u of users) {
+            const key = String(u.id);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            allUsers.push(u);
+            added++;
+        }
+        const total = data.total ?? 0;
+        if (users.length < PAGE || added === 0 || (total > 0 && allUsers.length >= total)) break;
+    }
+
+    bbFollowedUsers = allUsers;
     for (const u of bbFollowedUsers) {
         if (u.username) bbUploaderNames.set(String(u.id), u.username);
     }
@@ -2442,7 +2735,8 @@ async function loadBotbooruTimeline(reset = false) {
             error: e,
             title: 'Failed to load the timeline',
             view: 'timeline',
-            flags: { token: !!getSetting('botbooruToken') },
+            flags: { token: !!getSetting('botbooruToken'), nsfw: bbNsfwEnabled },
+            retry: () => loadBotbooruTimeline(bbTimelinePosts.length === 0),
         });
     } finally {
         if (thisToken === bbTimelineLoadToken) {
@@ -2461,6 +2755,7 @@ function renderBotbooruTimeline() {
 
     const excludes = getExcludedTagNames();
     let posts = bbTimelinePosts.filter(p => postPassesClientFilters(p, excludes));
+    if (!bbNsfwEnabled) posts = posts.filter(p => !postHasTag(p, 'nsfw') && !postHasTag(p, 'nsfl'));
     if (bbFilterHideOwned) posts = posts.filter(p => !isPostInLocalLibrary(p));
     if (bbFilterHidePossible) posts = posts.filter(p => !isPostPossibleMatch(p));
     // Include-tags + min tokens apply client-side here (the items carry both)
@@ -2549,26 +2844,40 @@ function resolveUploaderNames(grid) {
             if (!el.textContent) el.textContent = name;
             continue;
         }
-        if (name === null || bbUploaderInFlight.has(id) || bbUploaderFetchQueue.includes(id)) continue;
+        if (bbUploaderInFlight.has(id) || bbUploaderFetchQueue.includes(id)) continue;
         bbUploaderFetchQueue.push(id);
     }
     bbPumpUploaderQueue();
 }
 
 function bbPumpUploaderQueue() {
-    // Concurrency 2: these share the host's rate budget with the image queue
-    while (bbUploaderFetchActive < 2 && bbUploaderFetchQueue.length > 0) {
+    // Conservative pacing (concurrency 1, >=400ms spacing + shared cooldown) so
+    // background uploader lookups never compete with browsing or trigger 429s
+    while (bbUploaderFetchActive < 1 && bbUploaderFetchQueue.length > 0) {
+        const cooldownMs = getBotbooruCooldownRemainingMs();
+        const spacingWait = Math.max(0, BB_UPLOADER_DISPATCH_MS - (Date.now() - bbUploaderLastDispatch));
+        const waitMs = Math.max(cooldownMs, spacingWait);
+        if (waitMs > 0) {
+            if (!bbUploaderPumpTimer) {
+                bbUploaderPumpTimer = setTimeout(() => { bbUploaderPumpTimer = 0; bbPumpUploaderQueue(); }, waitMs + 20);
+            }
+            return;
+        }
         const id = bbUploaderFetchQueue.shift();
         if (bbUploaderNames.has(id) || bbUploaderInFlight.has(id)) continue;
         bbUploaderInFlight.add(id);
         bbUploaderFetchActive++;
+        bbUploaderLastDispatch = Date.now();
         fetchBotbooruUser(id).then(user => {
-            const name = user?.username || null;
+            if (!user?.username) return; // Never poison cache with null on failed/missing responses
+            const name = user.username;
             bbUploaderNames.set(id, name);
-            if (!name) return;
             for (const el of document.querySelectorAll(`#botbooruGrid .browse-card-creator-link[data-uploader-id="${CSS.escape(id)}"], #botbooruTimelineGrid .browse-card-creator-link[data-uploader-id="${CSS.escape(id)}"]`)) {
                 if (!el.textContent) el.textContent = name;
             }
+        }).catch((e) => {
+            // Never store null when rate-limited or failed so future renders can retry
+            debugLog('[Botbooru] uploader lookup deferred:', id, e?.message);
         }).finally(() => {
             bbUploaderInFlight.delete(id);
             bbUploaderFetchActive--;
@@ -2601,9 +2910,8 @@ function createBotbooruCard(post) {
     const tags = (post.tags || [])
         .filter(t => t.category == null
             ? !BB_META_TAG_NAMES.has((t.name || '').toLowerCase())
-            : (t.category === 'General' || t.category === 'Scenarios' || t.category === 'Copyright'))
-        .slice(0, 3)
-        .map(t => t.name);
+            : (t.category === 'General' || t.category === 'Scenarios' || t.category === 'Copyright' || t.category === 'Character'))
+        .slice(0, 3);
 
     const badges = [];
     if (inLibrary) {
@@ -2637,7 +2945,10 @@ function createBotbooruCard(post) {
                 </div>
                 ${(writerTag || bodyUploaderId) ? `<span class="browse-card-creator-link"${writerTag ? ` data-writer="${escapeHtml(writerTag)}" title="Search this writer's cards"` : ''}${bodyUploaderId ? ` data-uploader-id="${escapeHtml(bodyUploaderId)}" title="Show this uploader's cards"` : ''}>${escapeHtml(creatorName)}</span>` : ''}
                 <div class="browse-card-tags">
-                    ${tags.map(t => `<span class="browse-card-tag" title="${escapeHtml(t)}">${escapeHtml(t)}</span>`).join('')}
+                    ${tags.map(t => {
+                        const catCls = getBotbooruCatClass(t.category);
+                        return `<span class="browse-card-tag browse-tag-clickable ${catCls}" data-tag="${escapeHtml(t.name)}" title="${escapeHtml(t.name)}${t.category ? ' (' + escapeHtml(t.category) + ')' : ''} — Click to include, Shift+click to exclude">${escapeHtml(t.name)}</span>`;
+                    }).join('')}
                 </div>
             </div>
             <div class="browse-card-footer">
@@ -2791,14 +3102,26 @@ async function openBotbooruCharPreview(post) {
     if (favoriteCountEl) favoriteCountEl.textContent = formatNumber(post.favorite_count || 0);
     updateBotbooruFavoriteButton(post);
 
-    const tagNames = (post.tags || []).map(t => t.name);
-    tagsEl.innerHTML = tagNames.map(t => `<span class="browse-tag">${escapeHtml(t)}</span>`).join('');
-    requestAnimationFrame(() => applyBotbooruTagsClamp(tagsEl));
+    const renderPreviewTags = (tagList) => {
+        const normalized = (tagList || []).map(t => (typeof t === 'string' ? { name: t, category: null } : t)).filter(t => t?.name);
+        tagsEl.innerHTML = normalized.map(t => {
+            const catCls = getBotbooruCatClass(t.category);
+            return `<span class="browse-tag browse-tag-clickable ${catCls}" data-tag="${escapeHtml(t.name)}" title="${escapeHtml(t.name)}${t.category ? ' (' + escapeHtml(t.category) + ')' : ''} — Click to include, Shift+click to exclude">${escapeHtml(t.name)}</span>`;
+        }).join('');
+        requestAnimationFrame(() => applyBotbooruTagsClamp(tagsEl));
+    };
+    renderPreviewTags(post.tags);
 
     tokensEl.textContent = formatNumber(post.token_count || 0);
     dateEl.textContent = post.created_at ? new Date(post.created_at).toLocaleDateString() : 'Unknown';
     if (forkStat) forkStat.style.display = post.is_fork ? 'flex' : 'none';
     if (lorebookStat) lorebookStat.style.display = 'none';
+    const lorebookSection = document.getElementById('botbooruCharLorebookSection');
+    const lorebookList = document.getElementById('botbooruCharLorebookList');
+    const lorebookCount = document.getElementById('botbooruCharLorebookCount');
+    if (lorebookSection) { lorebookSection.style.display = 'none'; delete lorebookSection.dataset.loadedPostId; }
+    if (lorebookList) lorebookList.innerHTML = '';
+    if (lorebookCount) lorebookCount.textContent = '';
     if (greetingsStat) greetingsStat.style.display = 'none';
     const originStat = document.getElementById('botbooruCharOriginStat');
     if (originStat) originStat.style.display = 'none';
@@ -2900,7 +3223,12 @@ async function openBotbooruCharPreview(post) {
     // The /post/{id} detail carries the full definition inline PLUS the uploader
     // (the list payload only has uploader_id) and tagline; the api helper caches it.
     // No abort signal on the helpers, so staleness is handled by the identity token.
-    const detail = await fetchBotbooruPost(post.id);
+    let detail = null;
+    try {
+        detail = await fetchBotbooruPost(post.id);
+    } catch (e) {
+        debugLog('[Botbooru] preview detail fetch error:', post.id, e?.message);
+    }
     if (thisPreview !== bbPreviewToken || bbSelectedPost !== post) return;
 
     if (!detail) {
@@ -2961,10 +3289,15 @@ async function openBotbooruCharPreview(post) {
         }
     }
 
-    // Tagline can be richer on the detail
+    // Tagline can be richer on the detail (absolutize any /mirror/ paths)
     if (d.tagline && taglineSection && taglineEl) {
         taglineSection.style.display = 'block';
-        taglineEl.innerHTML = sanitizeTaglineHtml(d.tagline, name);
+        taglineEl.innerHTML = sanitizeTaglineHtml(absBB(d.tagline), name);
+    }
+
+    // Re-render tags with full category info from detail (uploads/favorites list payloads omit categories)
+    if (Array.isArray(d.tags) && d.tags.length > 0) {
+        renderPreviewTags(d.tags);
     }
 
     // Provenance: many posts are reuploads; origin names the source platform and
@@ -3043,8 +3376,75 @@ async function openBotbooruCharPreview(post) {
 }
 
 /**
+ * Lazily inspect the character_book (lorebook) inside the preview modal when
+ * the user clicks the Lorebook stat badge. Respects the BotBooru rate limiter.
+ */
+async function inspectBotbooruLorebook() {
+    const post = bbSelectedPost;
+    if (!post?.id) return;
+    const section = document.getElementById('botbooruCharLorebookSection');
+    const listEl = document.getElementById('botbooruCharLorebookList');
+    const countEl = document.getElementById('botbooruCharLorebookCount');
+    if (!section || !listEl) return;
+
+    const postIdStr = String(post.id);
+    if (section.dataset.loadedPostId === postIdStr) {
+        section.style.display = 'block';
+        section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        return;
+    }
+
+    const thisPreview = bbPreviewToken;
+    section.style.display = 'block';
+    listEl.innerHTML = '<div class="browse-tags-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading lorebook entries...</div>';
+    section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    try {
+        const card = await fetchBotbooruCard(post.id);
+        if (thisPreview !== bbPreviewToken || bbSelectedPost !== post) return;
+
+        const book = card?.data?.character_book;
+        const rawEntries = book?.entries;
+        const entries = Array.isArray(rawEntries)
+            ? rawEntries
+            : (rawEntries && typeof rawEntries === 'object' ? Object.values(rawEntries) : []);
+
+        if (entries.length === 0) {
+            if (countEl) countEl.textContent = '(0)';
+            listEl.innerHTML = '<em style="color: var(--text-muted); padding: 8px; display: block;">No lorebook entries found in card data.</em>';
+            section.dataset.loadedPostId = postIdStr;
+            return;
+        }
+
+        section.dataset.loadedPostId = postIdStr;
+        if (countEl) countEl.textContent = `(${entries.length}${book?.name ? ' · ' + book.name : ''})`;
+
+        listEl.innerHTML = entries.map((entry, idx) => {
+            const title = entry.name || entry.comment || `Entry #${idx + 1}`;
+            const rawKeys = Array.isArray(entry.keys) ? entry.keys : (Array.isArray(entry.key) ? entry.key : []);
+            const keys = rawKeys.filter(Boolean).slice(0, 8);
+            const disabled = entry.enabled === false || entry.disable === true;
+            const keysHtml = keys.map(k => `<span class="browse-lorebook-key">${escapeHtml(String(k))}</span>`).join('');
+            const content = entry.content || '';
+            return `
+                <details class="browse-lorebook-entry${disabled ? ' browse-lorebook-entry-disabled' : ''}">
+                    <summary>
+                        <span class="browse-lorebook-entry-title">${escapeHtml(title)}${disabled ? ' (disabled)' : ''}</span>
+                        ${keysHtml ? `<span class="browse-lorebook-entry-keys">${keysHtml}</span>` : ''}
+                    </summary>
+                    <div class="browse-lorebook-entry-body">${escapeHtml(content) || '<em>Empty entry</em>'}</div>
+                </details>
+            `;
+        }).join('');
+    } catch (e) {
+        if (thisPreview !== bbPreviewToken || bbSelectedPost !== post) return;
+        listEl.innerHTML = `<em style="color: var(--cl-error-bright); padding: 8px; display: block;">Could not load lorebook: ${escapeHtml(e.message || 'Unknown error')}</em>`;
+    }
+}
+
+/**
  * Release the memory held by the preview modal (rendered rich text, alt
- * greetings, creator-notes iframe). Matters on mobile.
+ * greetings, creator-notes & description iframes). Matters on mobile.
  */
 function cleanupBotbooruCharModal() {
     BrowseView.closeAvatarViewer();
@@ -3055,6 +3455,8 @@ function cleanupBotbooruCharModal() {
         modal.querySelectorAll('[data-full-content]').forEach(el => {
             delete el.dataset.fullContent;
         });
+        cleanupCreatorNotesContainer(document.getElementById('botbooruCharCreatorNotes'));
+        cleanupCreatorNotesContainer(document.getElementById('botbooruCharDescription'));
         const sectionIds = [
             'botbooruCharAltGreetings',
             'botbooruCharDescription',
@@ -3064,12 +3466,17 @@ function cleanupBotbooruCharModal() {
             'botbooruCharFirstMsg',
             'botbooruCharTagline',
             'botbooruCharGalleryGrid',
+            'botbooruCharLorebookList',
         ];
         for (const id of sectionIds) {
             const el = document.getElementById(id);
             if (el) el.innerHTML = '';
         }
-        cleanupCreatorNotesContainer(document.getElementById('botbooruCharCreatorNotes'));
+        const lbSection = document.getElementById('botbooruCharLorebookSection');
+        if (lbSection) {
+            lbSection.style.display = 'none';
+            delete lbSection.dataset.loadedPostId;
+        }
     }
     bbSelectedPost = null;
     bbSelectedDetail = null;
@@ -3170,11 +3577,15 @@ async function downloadBotbooruCharacter() {
         const post = bbSelectedPost;
         const detail = bbSelectedDetail; // set by the preview fetch; may be null on failure
         const characterName = detail?.character_name || post.character_name || `botbooru_${post.id}`;
+        const computedCreator = getBotbooruWriterTag(detail || post)
+            || detail?.uploader_name
+            || (post.uploader_id != null ? bbUploaderNames.get(String(post.uploader_id)) : '')
+            || '';
 
         // === PRE-IMPORT DUPLICATE CHECK ===
         const duplicateMatches = await checkCharacterForDuplicatesAsync({
             name: characterName,
-            creator: getBotbooruWriterTag(detail || post) || detail?.uploader_name || '',
+            creator: computedCreator,
             fullPath: String(post.id),
             description: detail?.description || post.description_excerpt || '',
             first_mes: detail?.first_mes || '',
@@ -3187,7 +3598,7 @@ async function downloadBotbooruCharacter() {
 
             const result = await showPreImportDuplicateWarning({
                 name: characterName,
-                creator: '',
+                creator: computedCreator,
                 fullPath: String(post.id),
                 avatarUrl: post.filename ? getBotbooruPreviewUrl(post.filename, post.card_image_revision) : null
             }, duplicateMatches);

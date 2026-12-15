@@ -650,7 +650,8 @@ async function handleBotbooruProxy(req, res) {
         return res.status(403).json({ error: 'Proxy target must be botbooru.com' });
     }
 
-    const headers = { Accept: 'application/json' };
+    const isBinaryPath = /^\/(download\/png|images|mini-gallery)\//.test(normalizedPath);
+    const headers = { Accept: isBinaryPath ? '*/*' : 'application/json' };
     if (bearer) headers['Authorization'] = bearer;
     // Only forward a body when the client actually sent one, so bodyless POSTs
     // (favorite toggle, follow) match the direct path exactly.
@@ -669,6 +670,8 @@ async function handleBotbooruProxy(req, res) {
         res.status(response.status);
         const contentType = response.headers.get('content-type') || '';
         if (contentType) res.set('Content-Type', contentType);
+        const retryAfter = response.headers.get('retry-after');
+        if (retryAfter) res.set('Retry-After', retryAfter);
         if (response.status === 204) return res.end();
         if (contentType.includes('application/json') || contentType.startsWith('text/')) {
             res.send(await response.text());
@@ -2353,7 +2356,9 @@ function readJanitoraiCookie(cookies, name) {
 function decodeJanitoraiSession(raw) {
     try {
         const dec = decodeURIComponent(raw);
-        const json = dec.startsWith('base64-') ? Buffer.from(dec.slice(7), 'base64').toString('utf8') : dec;
+        const json = dec.startsWith('base64-')
+            ? Buffer.from(dec.slice(7).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+            : dec;
         const s = JSON.parse(json);
         return { token: s?.access_token || '', refreshToken: s?.refresh_token || '', userId: s?.user?.id || '' };
     } catch {
@@ -2428,15 +2433,21 @@ function janitoraiJwtClaims(token) {
     }
 }
 
-// older builds wrote an empty user, which the chat page reads as signed out
+// older builds wrote an empty user, which the chat page reads as signed out;
+// also re-inject whenever clientToken differs from the browser's cookie or the browser's token is expired/near expiry
 function janitoraiSessionToInject(browser, clientToken, refreshToken) {
-    const token = clientToken || browser.token;
-    if (!token) return null;
-    const sub = janitoraiJwtClaims(token)?.sub;
-    if (browser.token && browser.userId && (!sub || browser.userId === sub)) return null;
-    return clientToken
-        ? { accessToken: clientToken, refreshToken }
-        : { accessToken: browser.token, refreshToken: browser.refreshToken };
+    if (clientToken) {
+        const browserExpMs = (janitoraiJwtClaims(browser.token)?.exp || 0) * 1000;
+        const needsInject = !browser.token
+            || !browser.userId
+            || browser.token !== clientToken
+            || browserExpMs < Date.now() + 120000;
+        return needsInject ? { accessToken: clientToken, refreshToken } : null;
+    }
+    if (!browser.token) return null;
+    const sub = janitoraiJwtClaims(browser.token)?.sub;
+    if (browser.userId && (!sub || browser.userId === sub)) return null;
+    return { accessToken: browser.token, refreshToken: browser.refreshToken };
 }
 
 const CF_CHALLENGE_RE = /just a moment|checking your browser|attention required|access restricted|verifying you are human/i;
@@ -2552,7 +2563,7 @@ async function injectJanitoraiSession(page, accessToken, refreshToken) {
             is_anonymous: !!claims.is_anonymous,
         },
     };
-    const value = 'base64-' + Buffer.from(JSON.stringify(session), 'utf8').toString('base64');
+    const value = 'base64-' + Buffer.from(JSON.stringify(session), 'utf8').toString('base64url');
 
     try {
         const jar = await page.cookies([JANITORAI_ORIGIN]);
@@ -2586,7 +2597,7 @@ async function injectJanitoraiSession(page, accessToken, refreshToken) {
                 value: chunk,
                 domain: 'janitorai.com',
                 path: '/',
-                secure: false,
+                secure: JANITORAI_ORIGIN.startsWith('https://'),
                 httpOnly: false,
                 sameSite: 'Lax',
                 expires: expiresAt,
@@ -2758,6 +2769,41 @@ function freeLoopbackPort() {
     });
 }
 
+function extraBrowserArgs() {
+    const raw = (process.env.CL_BROWSER_ARGS || '').trim();
+    return raw ? raw.split(/\s+/).filter(Boolean) : [];
+}
+
+function sandboxBrowserFlags() {
+    if (process.platform === 'linux') {
+        const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+        let inContainer = false;
+        try { inContainer = existsSync('/.dockerenv'); } catch {}
+        if (isRoot || inContainer || process.env.CL_BROWSER_NO_SANDBOX === '1') {
+            return ['--no-sandbox', '--disable-dev-shm-usage'];
+        }
+        return [];
+    }
+    return process.env.CL_BROWSER_NO_SANDBOX === '1' ? ['--no-sandbox', '--disable-dev-shm-usage'] : [];
+}
+
+function linuxGpuFlags(extra) {
+    if (process.platform !== 'linux') return [];
+    // Prevent Chrome 130+ webgl:false failure when no hardware GPU is available while still permitting hardware GPU.
+    const out = ['--ignore-gpu-blocklist', '--enable-unsafe-swiftshader'];
+    let hasDri = false;
+    try { hasDri = existsSync('/dev/dri'); } catch {}
+    if (hasDri && process.env.CL_BROWSER_GPU !== 'software') {
+        const hasFlagPrefix = (prefix) => extra.some(a => a === prefix || a.startsWith(prefix + '='));
+        if (!hasFlagPrefix('--enable-features')) {
+            out.push('--enable-features=AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoEncoder');
+        }
+        if (!hasFlagPrefix('--use-gl')) out.push('--use-gl=angle');
+        if (!hasFlagPrefix('--use-angle')) out.push('--use-angle=vulkan');
+    }
+    return out;
+}
+
 // Headless reports "HeadlessChrome/<ver>", which janitorai answers with "Access Restricted".
 // The override must name the browser's REAL version, since --user-agent does not touch Sec-CH-UA.
 // The probe port is ephemeral: a fixed one can be held by an unrelated Chrome, whose version we
@@ -2769,7 +2815,7 @@ async function probeManagedUserAgent(binary) {
     let proc;
     try {
         proc = spawn(binary, ['--headless=new', `--remote-debugging-port=${probePort}`,
-            `--user-data-dir=${probeProfile}`, '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+            `--user-data-dir=${probeProfile}`, '--no-first-run', ...sandboxBrowserFlags(), 'about:blank'], { stdio: 'ignore' });
     } catch { return null; }
 
     let exited = false;
@@ -2916,6 +2962,7 @@ async function getManagedEndpoint(req, force = false) {
         }
 
         const ua = await probeManagedUserAgent(binary);
+        const extraArgs = extraBrowserArgs();
         const flags = [
             '--headless=new',
             `--remote-debugging-port=${port}`,
@@ -2927,13 +2974,24 @@ async function getManagedEndpoint(req, force = false) {
             '--password-store=basic',
             '--use-mock-keychain',
             '--window-size=1280,900',
+            ...sandboxBrowserFlags(),
+            ...linuxGpuFlags(extraArgs),
+            ...extraArgs,
         ];
         if (ua) flags.push(`--user-agent=${ua}`);
-        // Deliberately NO gpu flags either way: rendering does not decide whether the challenge
-        // clears, so forcing a backend would be tuning for something that is not the cause.
 
-        const proc = spawn(binary, [...flags, 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore'] });
+        const proc = spawn(binary, [...flags, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
         _managedStarting = proc;
+        let stderrTail = '';
+        const STDERR_CAP = 2048;
+        proc.stderr?.on('data', (chunk) => {
+            stderrTail += String(chunk);
+            if (stderrTail.length > STDERR_CAP) stderrTail = stderrTail.slice(-STDERR_CAP);
+        });
+        const formatStderr = () => {
+            const s = stderrTail.trim();
+            return s ? ` Stderr: ${s}` : '';
+        };
         // A failed spawn (unreadable or non-executable binary) emits 'error' and never sets
         // exitCode, so without capturing it here the wait loop below would sit out its whole
         // timeout on a browser that was never going to start.
@@ -2951,8 +3009,8 @@ async function getManagedEndpoint(req, force = false) {
         let info = null;
         while (Date.now() < deadline) {
             if (spawnError) throw new Error(`Could not launch ${binary}: ${spawnError.message}`);
-            if (proc.signalCode !== null) throw new Error(`Browser was killed during startup (${proc.signalCode}).`);
-            if (proc.exitCode !== null) throw new Error(`Browser exited immediately (code ${proc.exitCode}). Profile may be locked by another instance.`);
+            if (proc.signalCode !== null) throw new Error(`Browser was killed during startup (${proc.signalCode}).${formatStderr()}`);
+            if (proc.exitCode !== null) throw new Error(`Browser exited immediately (code ${proc.exitCode}).${formatStderr() || ' Profile may be locked by another instance.'}`);
             try {
                 info = await (await fetch(`${endpoint}/json/version`)).json();
                 if (info?.Browser) break;
@@ -2961,8 +3019,12 @@ async function getManagedEndpoint(req, force = false) {
         }
         if (!info?.Browser) {
             treeKillBrowser(proc);
-            throw new Error('Browser did not open its debugging port in time.');
+            throw new Error(`Browser did not open its debugging port in time.${formatStderr()}`);
         }
+        // Keep draining stderr after startup so Chrome never blocks on a full pipe buffer.
+        stderrTail = '';
+        proc.stderr?.removeAllListeners('data');
+        proc.stderr?.resume();
 
         _managed = { proc, endpoint, binary, browser: String(info.Browser), ua: ua || null, profile, lastUsed: Date.now() };
         _managedLastError = null;
@@ -3355,6 +3417,69 @@ function registerJanitoraiBrowserRoutes(router) {
         }
     });
 
+    // CDP fallback for Cloudflare-gated JannyAI character pages (and /characters/search).
+    // Strictly allowlisted to https://jannyai.com/characters/<slug> so it cannot act as an open relay.
+    const JANNY_BROWSER_FETCH_RE = /^https:\/\/jannyai\.com\/characters\/[a-zA-Z0-9._-]+\/?$/;
+    router.post('/janny-browser-fetch', async (req, res) => {
+        const { url, endpoint: explicitEndpoint, managed } = req.body ?? {};
+        if (typeof url !== 'string' || !url.trim() || url.length > 512) {
+            return res.status(400).json({ ok: false, status: 400, body: '', error: 'url is required' });
+        }
+        let safeUrl;
+        try {
+            const parsed = new URL(url.trim());
+            if (parsed.origin !== 'https://jannyai.com' || parsed.search || parsed.hash
+                || parsed.pathname.includes('..') || !JANNY_BROWSER_FETCH_RE.test(parsed.href)) {
+                return res.status(403).json({ ok: false, status: 403, body: '', error: 'URL not in the JannyAI allowlist' });
+            }
+            safeUrl = parsed.href;
+        } catch {
+            return res.status(400).json({ ok: false, status: 400, body: '', error: 'Invalid URL' });
+        }
+
+        try {
+            // Prefer explicit endpoint if provided, else managed browser (defaulting to managed when neither is specified).
+            const endpoint = explicitEndpoint
+                ? explicitEndpoint
+                : (managed === false ? null : await getManagedEndpoint(req));
+            const result = await withJanitoraiPage(endpoint, async (page, client) => {
+                let docStatus = 0;
+                const offStatus = client.on((msg) => {
+                    if (msg.sessionId !== page.sessionId || msg.method !== 'Network.responseReceived') return;
+                    if (msg.params?.type !== 'Document') return;
+                    const respUrl = String(msg.params?.response?.url || '');
+                    if (respUrl.startsWith('https://jannyai.com/')) {
+                        docStatus = Number(msg.params?.response?.status) || docStatus;
+                    }
+                });
+                try {
+                    await page.goto(safeUrl, { timeout: CDP_NAV_TIMEOUT });
+                    const cf = await waitForCloudflare(page);
+                    const html = String(await page.evaluate('document.documentElement ? document.documentElement.outerHTML : ""') || '');
+                    if (cf.blocked) {
+                        return {
+                            ok: false,
+                            status: docStatus || 403,
+                            body: html,
+                            error: `Cloudflare blocked jannyai.com ("${cf.title || 'challenge'}"). ${cf.hint}`,
+                        };
+                    }
+                    const status = docStatus || 200;
+                    if (status >= 400) {
+                        return { ok: false, status, body: html, error: `JannyAI returned HTTP ${status}` };
+                    }
+                    return { ok: true, status, body: html };
+                } finally {
+                    offStatus();
+                }
+            });
+            res.json(result);
+        } catch (err) {
+            console.warn('[cl-helper] JannyAI browser fetch failed:', err.message);
+            res.status(502).json({ ok: false, status: 0, body: '', error: err.message });
+        }
+    });
+
     // Recovers one character's definition. Public definitions come straight off the detail
     // response; withheld ones are reconstructed from the prompt JanitorAI itself builds when a
     // chat message is sent, captured off the wire. Account settings are snapshotted and put back.
@@ -3373,7 +3498,10 @@ function registerJanitoraiBrowserRoutes(router) {
             const endpoint = await resolveBrowserEndpoint(req);
             const result = await withJanitoraiPage(endpoint, async (page) => {
                 await page.goto(`${JANITORAI_ORIGIN}/`, { timeout: CDP_NAV_TIMEOUT });
-                await new Promise(r => setTimeout(r, 3500));
+                const cf = await waitForCloudflare(page);
+                if (cf.blocked) {
+                    throw new Error(`Cloudflare blocked janitorai.com ("${cf.title || 'challenge'}"). ${cf.hint}`);
+                }
 
                 // The account session and the browser are separate things. Character Library
                 // keeps a self-refreshing token of its own, so prefer that and treat a session
@@ -3440,7 +3568,10 @@ function registerJanitoraiBrowserRoutes(router) {
             const endpoint = await resolveBrowserEndpoint(req);
             const result = await withJanitoraiPage(endpoint, async (page) => {
                 await page.goto(`${JANITORAI_ORIGIN}/`, { timeout: CDP_NAV_TIMEOUT });
-                await new Promise(r => setTimeout(r, 3500));
+                const cf = await waitForCloudflare(page);
+                if (cf.blocked) {
+                    throw new Error(`Cloudflare blocked janitorai.com ("${cf.title || 'challenge'}"). ${cf.hint}`);
+                }
 
                 const browser = readJanitoraiToken(await page.cookies([JANITORAI_ORIGIN]));
                 const token = clientToken || browser.token;
@@ -3564,81 +3695,216 @@ function promptErrorSnippet(body) {
  * @param {Function} step - progress logger from the caller
  */
 async function sendChatMessage(page, text, step) {
-    // The page carries several textareas (character notes, drawers), most of them
-    // offscreen, so the composer is identified by the Send control next to it rather
-    // than by being first in the document.
+    // Open Shadow DOM aware query helper injected into evaluated expressions.
+    const WALK_SHADOW_FN = `
+        const walkShadow = (root, selector, out = []) => {
+            if (!root || !root.querySelectorAll) return out;
+            for (const el of root.querySelectorAll(selector)) out.push(el);
+            for (const el of root.querySelectorAll('*')) {
+                if (el.shadowRoot) walkShadow(el.shadowRoot, selector, out);
+            }
+            return out;
+        };
+    `;
+    const EDITABLE_SEL = 'textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]';
+
+    // The page carries several inputs (character notes, drawers), most of them
+    // offscreen, so the composer is identified by placeholder/label or proximity
+    // to the Send control rather than by being first in the document.
     const findComposer = `
         (() => {
-            const shown = (el) => !!el && el.getClientRects().length > 0 && !el.disabled && !el.readOnly;
-            const buttons = [...document.querySelectorAll('button')].filter(b => !b.disabled);
+            ${WALK_SHADOW_FN}
+            const isEditable = (el) => {
+                if (!el) return false;
+                if (el.tagName === 'TEXTAREA') return !el.disabled && !el.readOnly;
+                if (el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-readonly') === 'true') return false;
+                const ce = el.getAttribute('contenteditable');
+                if (ce === 'false') return false;
+                return el.isContentEditable || ce === 'true' || ce === '' || el.getAttribute('role') === 'textbox';
+            };
+            const shown = (el) => !!el && el.getClientRects().length > 0 && isEditable(el);
+            const buttons = walkShadow(document, 'button').filter(b => !b.disabled && b.getClientRects().length > 0);
             // janitorai puts the label in the text, not the aria-label.
             const named = (b) => ((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || '')).trim();
             const send = buttons.find(b => /^send$/i.test(named(b)))
-                || buttons.reverse().find(b => /send/i.test(named(b)));
+                || [...buttons].reverse().find(b => /send/i.test(named(b)))
+                || null;
             const scope = send && (send.closest('form') || send.parentElement?.parentElement);
-            // The placeholder identifies the composer; document order does not, since
-            // other visible textareas exist and their order isnt stable.
-            const areas = [...document.querySelectorAll('textarea')].filter(shown);
-            const ta = areas.find(t => /enter to send|type a message/i.test(t.placeholder || ''))
-                || (scope ? [...scope.querySelectorAll('textarea')].find(shown) : null)
-                || areas[0] || null;
+            const hint = (el) => [
+                el.placeholder || '',
+                el.getAttribute('data-placeholder') || '',
+                el.getAttribute('aria-placeholder') || '',
+                el.getAttribute('aria-label') || '',
+            ].join(' ');
+            // The placeholder/label identifies the composer; document order does not, since
+            // other visible textboxes exist and their order isnt stable.
+            const candidates = walkShadow(document, ${JSON.stringify(EDITABLE_SEL)}).filter(shown);
+            const ta = candidates.find(el => /enter to send|type a message|message/i.test(hint(el)))
+                || (scope ? walkShadow(scope, ${JSON.stringify(EDITABLE_SEL)}).find(shown) : null)
+                || candidates[0]
+                || null;
             return { ta, send };
         })()`;
 
-    // A cold page outlasts any fixed sleep, and a warm one isready long before it.
+    // A cold page outlasts any fixed sleep, and a warm one is ready long before it.
+    // Fail fast if we redirected away from /chats/ or hit Cloudflare / Waiting Room instead of waiting 120s.
     let hasComposer = false;
+    let redirectStreak = 0;
+    let waitingRoomStreak = 0;
+    let cfStreak = 0;
     for (let i = 0; i < COMPOSER_WAIT_TRIES && !hasComposer; i++) {
         await new Promise(r => setTimeout(r, 1000));
-        hasComposer = await page.evaluate(`(() => !!${findComposer}.ta)()`).catch(() => false);
+        const probe = await page.evaluate(`
+            (() => {
+                const found = ${findComposer};
+                return {
+                    ready: !!found.ta,
+                    path: location.pathname || '',
+                    title: document.title || '',
+                    bodyHead: (document.body?.innerText || '').slice(0, 600),
+                };
+            })()`).catch(() => null);
+        if (!probe) continue;
+        if (probe.ready) {
+            hasComposer = true;
+            break;
+        }
+        const path = String(probe.path || '');
+        const title = String(probe.title || '');
+        const bodyHead = String(probe.bodyHead || '');
+
+        if (/waiting room/i.test(title) || /JanitorAI\s*-\s*Waiting Room/i.test(bodyHead)) {
+            waitingRoomStreak++;
+            if (waitingRoomStreak >= 2) {
+                step(`waiting room detected on ${path}`);
+                throw new Error('JanitorAI is currently in its Waiting Room (high load or maintenance). Try again in a minute.');
+            }
+            continue;
+        }
+        waitingRoomStreak = 0;
+
+        if (CF_CHALLENGE_RE.test(title)) {
+            cfStreak++;
+            if (cfStreak >= 10) {
+                step(`cloudflare challenge persisted on ${path} ("${title}")`);
+                throw new Error(`JanitorAI chat page hit a Cloudflare challenge ("${title}"). Run the connection test in Settings > Online > JanitorAI.`);
+            }
+            continue;
+        }
+        cfStreak = 0;
+
+        if (path && !/^\/chats\//i.test(path)) {
+            redirectStreak++;
+            if (redirectStreak >= 3) {
+                step(`redirected away from /chats/ to ${path}`);
+                if (/^\/login(\/|$)/i.test(path)) {
+                    throw new Error('JanitorAI redirected the chat page to /login. Your session cookie may have expired or been rejected — sign in again under Settings > Online > JanitorAI.');
+                }
+                throw new Error(`JanitorAI redirected away from the chat page to "${path}" (title: "${title.slice(0, 60)}"). Your session may have expired or the character may be unavailable.`);
+            }
+        } else {
+            redirectStreak = 0;
+        }
     }
     step(`composer ${hasComposer ? 'ready' : 'MISSING'}`);
     if (!hasComposer) {
-        // Which page we ended on, and what message boxes it offered.
+        // Which page we ended on, and what message boxes/dialogs it offered.
         const shape = await page.evaluate(`
-            (() => JSON.stringify({
-                url: location.pathname,
-                title: document.title.slice(0, 40),
-                textareas: [...document.querySelectorAll('textarea')].map(t => ({
-                    ph: (t.placeholder || '').slice(0, 20),
-                    shown: t.getClientRects().length > 0,
-                    disabled: t.disabled, ro: t.readOnly,
-                })),
-            }))()`).catch(() => 'unreadable');
+            (() => {
+                ${WALK_SHADOW_FN}
+                const hasShadow = [...document.querySelectorAll('*')].some(el => !!el.shadowRoot);
+                return JSON.stringify({
+                    url: location.pathname,
+                    title: document.title.slice(0, 60),
+                    hasShadow,
+                    textareas: walkShadow(document, 'textarea').map(t => ({
+                        ph: (t.placeholder || '').slice(0, 20),
+                        shown: t.getClientRects().length > 0,
+                        disabled: t.disabled, ro: t.readOnly,
+                    })),
+                    editables: walkShadow(document, '[contenteditable="true"], [contenteditable=""], [role="textbox"]').map(el => ({
+                        tag: el.tagName.toLowerCase(),
+                        role: el.getAttribute('role') || '',
+                        ph: (el.getAttribute('data-placeholder') || el.getAttribute('aria-placeholder') || el.getAttribute('aria-label') || '').slice(0, 24),
+                        shown: el.getClientRects().length > 0,
+                        disabled: el.getAttribute('aria-disabled') === 'true',
+                    })),
+                    dialogs: walkShadow(document, '[role="dialog"], [aria-modal="true"]')
+                        .filter(d => d.getClientRects().length > 0)
+                        .slice(0, 4)
+                        .map(d => (d.innerText || d.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120)),
+                    bodySnippet: (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 250),
+                });
+            })()`).catch(() => 'unreadable');
         throw new Error(`The chat page never rendered a message box (${shape}).`);
     }
 
-    // The composer can be in "press button to send" mode, where Enter only inserts a
-    // linebreak. Click the send control, then fall back to a real Enter keypress.
-    const fill = await page.evaluate(`
+    // Tag & prepare the composer: native value setter for <textarea>, focus + CDP Input.insertText
+    // for contenteditable / role="textbox" editors (Lexical, ProseMirror, TipTap, etc.).
+    const prep = await page.evaluate(`
         (() => {
+            ${WALK_SHADOW_FN}
             const found = ${findComposer};
             const ta = found.ta;
             if (!ta) return { ok: false, why: 'no composer' };
-            // Tagged so later checks read THIS box, not whichever textarea comes first.
+            for (const old of walkShadow(document, '[data-cl-composer]')) old.removeAttribute('data-cl-composer');
+            // Tagged so later checks read THIS box, not whichever input comes first.
             ta.setAttribute('data-cl-composer', '1');
-            const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-            setter.call(ta, ${JSON.stringify(text)});
-            ta.dispatchEvent(new Event('input', { bubbles: true }));
-            ta.focus();
+            const isTextarea = ta.tagName === 'TEXTAREA';
+            const ph = (ta.placeholder || ta.getAttribute('data-placeholder') || ta.getAttribute('aria-placeholder') || ta.getAttribute('aria-label') || '').slice(0, 24);
+            if (isTextarea) {
+                const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+                setter.call(ta, ${JSON.stringify(text)});
+                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                ta.focus();
+            } else {
+                ta.focus();
+                try {
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(ta);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                } catch {}
+            }
+            return { ok: true, isTextarea, placeholder: ph };
+        })()`);
+    if (!prep?.ok) throw new Error(`Could not send the chat message (${prep?.why || 'unknown'})`);
+
+    if (!prep.isTextarea) {
+        await page.send('Input.insertText', { text });
+    }
+    // Brief yield so React/editor state flushes and enables the Send control before clicking it.
+    await new Promise(r => setTimeout(r, 150));
+
+    // The composer can be in "press button to send" mode, where Enter only inserts a
+    // linebreak. Click the send control, then fall back to a real Enter keypress.
+    const clickRes = await page.evaluate(`
+        (() => {
+            const found = ${findComposer};
             const btn = found.send;
             if (btn) btn.click();
             return {
-                ok: true, clicked: !!btn,
-                placeholder: (ta.placeholder || '').slice(0, 24),
+                clicked: !!btn,
                 label: btn ? (btn.getAttribute('aria-label') || btn.textContent || '').trim().slice(0, 24) : '',
             };
-        })()`);
-    step(`fill ok=${!!fill?.ok} composer="${fill?.placeholder ?? ''}" `
-        + `clicked=${fill?.clicked ? fill.label || 'unlabelled' : 'no button'}`);
-    if (!fill?.ok) throw new Error(`Could not send the chat message (${fill?.why || 'unknown'})`);
+        })()`).catch(() => ({ clicked: false, label: '' }));
+
+    step(`fill ok=true kind=${prep.isTextarea ? 'textarea' : 'editable'} composer="${prep.placeholder ?? ''}" `
+        + `clicked=${clickRes?.clicked ? clickRes.label || 'unlabelled' : 'no button'}`);
 
     // The box clears on send, so text still sitting there means it didnt go out.
     const composerEmpty = async () => {
         for (let i = 0; i < 3; i++) {
             await new Promise(r => setTimeout(r, 700));
-            const still = await page.evaluate(
-                '(() => { const t = document.querySelector("textarea[data-cl-composer]"); return !t || !t.value.trim(); })()'
-            ).catch(() => false);
+            const still = await page.evaluate(`
+                (() => {
+                    ${WALK_SHADOW_FN}
+                    const el = walkShadow(document, '[data-cl-composer="1"]')[0];
+                    if (!el) return true;
+                    if (el.tagName === 'TEXTAREA') return !el.value.trim();
+                    return !(el.innerText || el.textContent || '').trim();
+                })()`).catch(() => false);
             if (still) return true;
         }
         return false;
@@ -3648,6 +3914,12 @@ async function sendChatMessage(page, text, step) {
     step(`after click composerEmpty=${cleared}`);
     if (!cleared) {
         step('falling back to a real Enter keypress');
+        await page.evaluate(`
+            (() => {
+                ${WALK_SHADOW_FN}
+                const el = walkShadow(document, '[data-cl-composer="1"]')[0];
+                if (el) el.focus();
+            })()`).catch(() => {});
         for (const type of ['keyDown', 'keyUp']) {
             await page.send('Input.dispatchKeyEvent', {
                 type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13,
@@ -3660,18 +3932,25 @@ async function sendChatMessage(page, text, step) {
             // Otherwise a swallowed send looks exactly like a model that never answered.
             const shape = await page.evaluate(`
                 (() => {
-                    const ta = document.querySelector('textarea[data-cl-composer]');
+                    ${WALK_SHADOW_FN}
+                    const ta = walkShadow(document, '[data-cl-composer="1"]')[0];
                     const form = ta && (ta.closest('form') || ta.parentElement?.parentElement) || document.body;
                     return JSON.stringify({
-                        textareas: [...document.querySelectorAll('textarea')].map(t => ({
+                        textareas: walkShadow(document, 'textarea').map(t => ({
                             ph: (t.placeholder || '').slice(0, 20),
                             shown: t.getClientRects().length > 0,
                             chosen: t.hasAttribute('data-cl-composer'),
                             value: (t.value || '').slice(0, 12),
                             disabled: t.disabled, ro: t.readOnly,
                         })),
-                        clicked: ${fill.clicked ? 'true' : 'false'},
-                        buttons: [...form.querySelectorAll('button')].slice(0, 8).map(b => ({
+                        editables: walkShadow(document, '[contenteditable="true"], [contenteditable=""], [role="textbox"]').map(el => ({
+                            tag: el.tagName.toLowerCase(),
+                            chosen: el.hasAttribute('data-cl-composer'),
+                            text: (el.innerText || el.textContent || '').slice(0, 12),
+                            shown: el.getClientRects().length > 0,
+                        })),
+                        clicked: ${clickRes?.clicked ? 'true' : 'false'},
+                        buttons: walkShadow(form, 'button').slice(0, 8).map(b => ({
                             label: (b.getAttribute('aria-label') || b.textContent || '').trim().slice(0, 24),
                             disabled: b.disabled, svg: !!b.querySelector('svg'),
                         })),
@@ -3801,7 +4080,7 @@ async function extractHiddenDefinition(page, token, detail) {
 
         const capture = page.captureResponse(/generateAlpha/, { timeout: 45000, frameDone: isAlphaDoneFrame });
         try {
-            await page.goto(`${JANITORAI_ORIGIN}/chats/${chatId}`, { timeout: CDP_NAV_TIMEOUT });
+            await page.goto(`${JANITORAI_ORIGIN}/chats/${encodeURIComponent(chatId)}`, { timeout: CDP_NAV_TIMEOUT });
             // Same reason as the recovery path: a CDP target is a background tab, and a throttled
             // renderer can sit on the request this send is meant to trigger.
             await page.send('Page.bringToFront').catch(() => {});
@@ -3852,7 +4131,7 @@ async function extractHiddenDefinition(page, token, detail) {
             await page.evaluate(`
                 (async () => {
                     try {
-                        const r = await fetch('/hampter/chats/${chatId}', {
+                        const r = await fetch(${JSON.stringify(`/hampter/chats/${encodeURIComponent(chatId)}`)}, {
                             method: 'DELETE', credentials: 'include',
                             headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)} },
                         });
@@ -3864,7 +4143,7 @@ async function extractHiddenDefinition(page, token, detail) {
             await page.evaluate(`
                 (async () => {
                     try {
-                        const r = await fetch('/hampter/personas/${personaId}', {
+                        const r = await fetch(${JSON.stringify(`/hampter/personas/${encodeURIComponent(personaId)}`)}, {
                             method: 'DELETE', credentials: 'include',
                             headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)} },
                         });
@@ -3877,7 +4156,7 @@ async function extractHiddenDefinition(page, token, detail) {
             await page.evaluate(`
                 (async () => {
                     try {
-                        const r = await fetch('/hampter/api-settings/proxy-configs/${proxyId}', {
+                        const r = await fetch(${JSON.stringify(`/hampter/api-settings/proxy-configs/${encodeURIComponent(proxyId)}`)}, {
                             method: 'DELETE', credentials: 'include',
                             headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)} },
                         });
@@ -4273,7 +4552,7 @@ async function recoverLockedDefinition(page, token, detail, report = () => {}, c
 
         // The chats embedded character carries greetings verbatim even when the card endpoint hides
         // them, so read them here instead of asking the model.
-        const chatDetail = await page.evaluate(janitoraiCall('GET', `/hampter/chats/${chatId}`, null, token)).catch(() => null);
+        const chatDetail = await page.evaluate(janitoraiCall('GET', `/hampter/chats/${encodeURIComponent(chatId)}`, null, token)).catch(() => null);
         const chatChar = chatDetail?.data?.character || {};
         const firstMessages = (Array.isArray(chatChar.first_messages) ? chatChar.first_messages : [])
             .filter(g => typeof g === 'string' && /[\p{L}\p{N}]/u.test(g));
@@ -4281,7 +4560,7 @@ async function recoverLockedDefinition(page, token, detail, report = () => {}, c
             ? chatChar.first_message : (firstMessages[0] || '');
         step(`greetings ${firstMessage ? '1 primary' : 'none'} + ${Math.max(0, firstMessages.length - (firstMessage ? 1 : 0))} alt`);
 
-        await page.goto(`${JANITORAI_ORIGIN}/chats/${chatId}`, { timeout: CDP_NAV_TIMEOUT });
+        await page.goto(`${JANITORAI_ORIGIN}/chats/${encodeURIComponent(chatId)}`, { timeout: CDP_NAV_TIMEOUT });
         // A CDP target is a background tab; the throttled renderer sits on the queued generation.
         await page.send('Page.bringToFront').catch(() => {});
 
@@ -4380,13 +4659,13 @@ async function recoverLockedDefinition(page, token, detail, report = () => {}, c
         return { detail, ...out, recovered: 'jllm' };
     } finally {
         if (chatId) {
-            await page.evaluate(janitoraiCall('DELETE', `/hampter/chats/${chatId}`, null, token)).catch(() => {});
+            await page.evaluate(janitoraiCall('DELETE', `/hampter/chats/${encodeURIComponent(chatId)}`, null, token)).catch(() => {});
         }
         if (personaId) {
             await page.evaluate(`
                 (async () => {
                     try {
-                        const r = await fetch('/hampter/personas/${personaId}', {
+                        const r = await fetch(${JSON.stringify(`/hampter/personas/${encodeURIComponent(personaId)}`)}, {
                             method: 'DELETE', credentials: 'include',
                             headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)} },
                         });

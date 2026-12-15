@@ -1165,8 +1165,8 @@ html.cl-mobile .content-fullscreen-modal .modal-header h2 {
     font-size: var(--font-md-lg);
 }
 
-/* Hide save/apply action buttons in expanded modals */
-html.cl-mobile .section-expand-modal .modal-controls .action-btn,
+/* Hide save/apply action buttons in expanded modals (keep Apply All in greetings/lorebook editors) */
+html.cl-mobile .section-expand-modal .modal-controls .action-btn:not(#greetingsModalSave):not(#lorebookModalSave),
 html.cl-mobile .browse-expand-modal .modal-controls .action-btn {
     display: none !important;
 }

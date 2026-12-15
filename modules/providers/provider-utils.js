@@ -156,7 +156,7 @@ function errorSnippetFromText(text) {
 
 // Cloudflare interstitial signatures (block page, JS challenge, managed challenge)
 export function isCloudflareBlockPage(text) {
-    return /Attention Required! \| Cloudflare|cf-error-details|Just a moment|__cf_chl/i.test((text || '').slice(0, 2000));
+    return /Attention Required! \| Cloudflare|cf-error-details|Just a moment|__cf_chl|challenge-platform/i.test((text || '').slice(0, 8192));
 }
 
 // Recognizable error-page signatures get an actionable message, else null.
@@ -180,7 +180,7 @@ export function classifyErrorPage(text, status) {
     if (/JanitorAI\s*-\s*Waiting Room/i.test(head)) {
         return 'JanitorAI is in its waiting room (high load or maintenance). This clears on their side; retry in a minute';
     }
-    if (isCloudflareBlockPage(head)) {
+    if (isCloudflareBlockPage(text)) {
         return `Cloudflare blocked this request from your SillyTavern server (HTTP ${status})`;
     }
     return null;
@@ -550,6 +550,45 @@ export function formatNumber(num) {
     if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
     if (num >= 1000) return (num / 1000).toFixed(1) + 'K';
     return String(num);
+}
+
+/**
+ * Copy text to the clipboard using the Clipboard API with a textarea + execCommand fallback,
+ * showing a toast notification on success.
+ * @param {string} text
+ * @param {string} [successMsg='Link copied to clipboard']
+ * @returns {Promise<boolean>}
+ */
+export async function copyTextToClipboard(text, successMsg = 'Link copied to clipboard') {
+    const str = String(text ?? '');
+    let copied = false;
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(str);
+            copied = true;
+        }
+    } catch { /* fall through to textarea fallback */ }
+    if (!copied) {
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = str;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.left = '-9999px';
+            ta.style.top = '-9999px';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            copied = document.execCommand('copy');
+            document.body.removeChild(ta);
+        } catch {
+            copied = false;
+        }
+    }
+    if (copied && successMsg) {
+        CoreAPI.showToast?.(successMsg, 'success');
+    }
+    return copied;
 }
 
 // ========================================

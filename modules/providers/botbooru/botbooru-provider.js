@@ -7,7 +7,7 @@
 
 import { ProviderBase } from '../provider-interface.js';
 import CoreAPI from '../../core-api.js';
-import { assignGalleryId, importFromPng, slugify } from '../provider-utils.js';
+import { assignGalleryId, importFromPng, slugify, saveGalleryImage, resolveGalleryMediaName } from '../provider-utils.js';
 import botbooruBrowseView, { openBotbooruLoginModal } from './botbooru-browse.js';
 import {
     initBotbooruApi,
@@ -16,6 +16,7 @@ import {
     getBotbooruHeaders,
     getBotbooruPreviewUrl,
     getBotbooruDownloadUrl,
+    getBotbooruCooldownRemainingMs,
     fetchBotbooruPosts,
     fetchBotbooruPost,
     fetchBotbooruCard,
@@ -169,7 +170,7 @@ class BotbooruProvider extends ProviderBase {
     get supportsInAppPreview() { return true; }
 
     async buildPreviewObject(char, linkInfo) {
-        const post = this.getCachedLinkNode() || await fetchBotbooruPost(linkInfo.id);
+        const post = this.getCachedLinkNode() || await fetchBotbooruPost(linkInfo.id).catch(() => null);
         if (!post) return null;
 
         const previewChar = {
@@ -214,7 +215,7 @@ class BotbooruProvider extends ProviderBase {
         // Partial/site namespaces need healing anyway; resolve the real gallery
         // state (mini-galleries are rare, optimistic claims would mostly produce
         // empty gallery offers) from the LRU-cached detail while its in hand
-        const post = await fetchBotbooruPost(id);
+        const post = await fetchBotbooruPost(id).catch(() => null);
         const hasGallery = (post?.mini_gallery?.images || []).some(i => i.status === 'approved');
 
         // Heal partial namespaces while the detail is in hand: site-downloaded
@@ -294,6 +295,7 @@ class BotbooruProvider extends ProviderBase {
             }
             return card;
         } catch (e) {
+            if (e?.status === 429 || e?.rateLimited) throw e;
             console.error('[BotbooruProvider] fetchRemoteCard failed:', linkInfo.id, e);
             return null;
         }
@@ -329,7 +331,7 @@ class BotbooruProvider extends ProviderBase {
      */
     async fetchLinkStats(linkInfo) {
         if (!linkInfo?.id) return null;
-        const post = await fetchBotbooruPost(linkInfo.id);
+        const post = await fetchBotbooruPost(linkInfo.id).catch(() => null);
         if (!post) return null;
 
         _cachedLinkNode = post;
@@ -608,9 +610,10 @@ class BotbooruProvider extends ProviderBase {
     get supportsImport() { return true; }
 
     /**
-     * Import a character by post id. The /download/png is the published
-     * card PNG (avatar + embedded data), so it doubles as the image source;
-     * the V2 json download is the authoritative card payload.
+     * Import a character by post id. Downloads /download/png/{id} ONCE and
+     * extracts the embedded V2 card JSON directly, cutting BotBooru download
+     * quota usage in half (only falling back to /download/json/{id} if PNG
+     * metadata extraction fails).
      * @param {string|number} idHandle - post id (from parseUrl or the browse grid)
      * @param {Object} [hitData] - post item from the grid, if invoked from browse
      */
@@ -619,12 +622,46 @@ class BotbooruProvider extends ProviderBase {
             const id = String(idHandle).match(/\d+/)?.[0];
             if (!id) throw new Error('Invalid Botbooru post id');
 
-            const characterCard = await fetchBotbooruCard(id);
-            if (!characterCard) throw new Error('Could not fetch character card from API');
+            // 1. Download the published card PNG once (single hit against BotBooru's 30/min download quota)
+            let imageBuffer = null;
+            let characterCard = null;
+            try {
+                const pngResp = await fetchWithProxy(getBotbooruDownloadUrl(id, 'png'), { headers: getBotbooruHeaders(true) });
+                imageBuffer = await pngResp.arrayBuffer();
+            } catch (e) {
+                // Never silently degrade to a placeholder avatar on HTTP 429
+                if (e?.status === 429 || e?.rateLimited) throw e;
+                api?.debugLog?.('[BotbooruProvider] Card PNG download failed, falling back to JSON + preview:', id, e.message);
+            }
+
+            // 2. Extract embedded V2 card JSON from the downloaded PNG
+            if (imageBuffer) {
+                try {
+                    const extracted = api?.extractCharacterDataFromPng?.(imageBuffer);
+                    if (extracted?.data?.name) {
+                        characterCard = extracted;
+                    } else if (extracted?.name) {
+                        characterCard = { spec: 'chara_card_v2', spec_version: '2.0', data: extracted };
+                    }
+                } catch (e) {
+                    api?.debugLog?.('[BotbooruProvider] PNG metadata extraction failed, falling back to JSON:', id, e.message);
+                }
+            }
+
+            // 3. Fall back to /download/json/{id} ONLY when PNG extraction did not yield a valid card
+            if (!characterCard) {
+                characterCard = await fetchBotbooruCard(id);
+            }
+            if (!characterCard?.data) throw new Error('Could not fetch character card from API');
 
             // Always fetch the detail: the uploader name and slug live only there
             // (the list payload carries just uploader_id). LRU-cached, usually warm.
-            const post = await fetchBotbooruPost(id) || hitData || {};
+            let post = hitData || {};
+            try {
+                post = await fetchBotbooruPost(id) || hitData || {};
+            } catch (e) {
+                if ((e?.status === 429 || e?.rateLimited) && !hitData) throw e;
+            }
             const characterName = characterCard.data.name || post?.character_name || `botbooru_${id}`;
 
             // Creator credit prefers the Writer tag, then the uploader. The card jsons own creator
@@ -655,16 +692,17 @@ class BotbooruProvider extends ProviderBase {
 
             assignGalleryId(characterCard, options, api);
 
-            // The card PNG is the best avatar source; fall back to the preview image
-            let imageBuffer = null;
-            const imageUrls = [getBotbooruDownloadUrl(id, 'png')];
-            if (post?.filename) imageUrls.push(getBotbooruPreviewUrl(post.filename, post.card_image_revision));
-            for (const url of imageUrls) {
+            // If the PNG download failed with a non-429 error, fall back to the preview image
+            if (!imageBuffer && post?.filename) {
                 try {
-                    const resp = await fetchWithProxy(url, { headers: getBotbooruHeaders(true) });
-                    imageBuffer = await resp.arrayBuffer();
-                    break;
-                } catch { /* try next */ }
+                    const prevResp = await fetchWithProxy(
+                        getBotbooruPreviewUrl(post.filename, post.card_image_revision),
+                        { headers: getBotbooruHeaders(true) }
+                    );
+                    imageBuffer = await prevResp.arrayBuffer();
+                } catch (e) {
+                    if (e?.status === 429 || e?.rateLimited) throw e;
+                }
             }
 
             const hasGallery = (post?.mini_gallery?.images || []).some(i => i.status === 'approved');
@@ -716,6 +754,157 @@ class BotbooruProvider extends ProviderBase {
             console.error('[BotbooruProvider] fetchGalleryImages failed:', e);
             return [];
         }
+    }
+
+    /**
+     * Rate-limit-respectful gallery downloader for BotBooru mini-galleries.
+     * Routes image fetches through BotBooru's shared scheduler/cooldown and
+     * spaces requests by >=650ms between images.
+     */
+    async downloadGallery(linkInfo, folderName, options = {}) {
+        const coreApi = this._coreAPI || api;
+        if (!coreApi) return { success: 0, skipped: 0, errors: 0, filenameSkipped: 0, aborted: false };
+
+        const { onProgress, onLog, onLogUpdate, shouldAbort, abortSignal, dedupState: externalDedup } = options;
+        let successCount = 0, errorCount = 0, skippedCount = 0;
+        let filenameSkippedCount = 0;
+
+        const logEntry = onLog?.('Fetching gallery list...', 'pending') ?? null;
+        const galleryImages = await this.fetchGalleryImages(linkInfo);
+
+        if (galleryImages.length === 0) {
+            if (onLogUpdate && logEntry) onLogUpdate(logEntry, 'No gallery images found', 'success');
+            return { success: 0, skipped: 0, errors: 0, filenameSkipped: 0, aborted: false };
+        }
+        if (onLogUpdate && logEntry) onLogUpdate(logEntry, `Found ${galleryImages.length} gallery image(s)`, 'success');
+
+        const dedup = externalDedup || await coreApi.buildDedupState?.(folderName) || (() => {
+            const useFastSkip = coreApi.getSetting?.('fastFilenameSkip') || false;
+            const validateHeaders = useFastSkip && (coreApi.getSetting?.('fastSkipValidateHeaders') || false);
+            let _fileNameIndex = null;
+            let _hashMap = null;
+            return {
+                useFastSkip,
+                validateHeaders,
+                get fileNameIndex() { return _fileNameIndex; },
+                set fileNameIndex(v) { _fileNameIndex = v; },
+                ensureHashMap: async () => {
+                    if (!_hashMap) _hashMap = await coreApi.getExistingFileHashes?.(folderName) || new Map();
+                    return _hashMap;
+                }
+            };
+        })();
+        const { useFastSkip, validateHeaders, ensureHashMap } = dedup;
+        let { fileNameIndex } = dedup;
+
+        if (useFastSkip && !fileNameIndex) {
+            fileNameIndex = await coreApi.getExistingFileIndex?.(folderName) || new Map();
+            dedup.fileNameIndex = fileNameIndex;
+        } else if (!useFastSkip && !fileNameIndex) {
+            await ensureHashMap();
+        }
+
+        const sleepRespectingAbort = (ms) => new Promise((resolve) => {
+            if (ms <= 0 || abortSignal?.aborted) { resolve(); return; }
+            const t = setTimeout(resolve, ms);
+            abortSignal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+        });
+
+        for (let i = 0; i < galleryImages.length; i++) {
+            if ((shouldAbort?.()) || abortSignal?.aborted) {
+                return { success: successCount, skipped: skippedCount, errors: errorCount, filenameSkipped: filenameSkippedCount, aborted: true };
+            }
+
+            const image = galleryImages[i];
+            const displayUrl = image.url.length > 60 ? image.url.substring(0, 60) + '...' : image.url;
+            const imgLog = onLog?.(`Checking ${displayUrl}`, 'pending') ?? null;
+
+            if (useFastSkip && fileNameIndex) {
+                const sanitizedName = resolveGalleryMediaName(image, coreApi);
+                if (sanitizedName.length >= 4) {
+                    const match = fileNameIndex.get(sanitizedName.toLowerCase());
+                    if (match) {
+                        let valid = true;
+                        if (validateHeaders) {
+                            try {
+                                const resp = await fetch(match.localPath, { method: 'HEAD' });
+                                const size = parseInt(resp.headers.get('Content-Length') || '0', 10);
+                                valid = resp.ok && size >= 1024;
+                            } catch { valid = false; }
+                        }
+                        if (valid) {
+                            skippedCount++;
+                            filenameSkippedCount++;
+                            if (onLogUpdate && imgLog) onLogUpdate(imgLog, `Skipped (filename match): ${match.fileName}`, 'success');
+                            onProgress?.(i + 1, galleryImages.length);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Pause if the shared BotBooru cooldown circuit-breaker is active
+            const cooldownMs = getBotbooruCooldownRemainingMs();
+            if (cooldownMs > 0) {
+                if (onLogUpdate && imgLog) onLogUpdate(imgLog, `Waiting ${Math.ceil(cooldownMs / 1000)}s (rate limit cooldown)...`, 'pending');
+                await sleepRespectingAbort(cooldownMs + 100);
+                if ((shouldAbort?.()) || abortSignal?.aborted) {
+                    return { success: successCount, skipped: skippedCount, errors: errorCount, filenameSkipped: filenameSkippedCount, aborted: true };
+                }
+            }
+
+            let dl = null;
+            try {
+                const resp = await fetchWithProxy(image.url, { headers: getBotbooruHeaders(true), signal: abortSignal });
+                const arrayBuffer = await resp.arrayBuffer();
+                const contentType = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+                dl = { arrayBuffer, contentType };
+            } catch (e) {
+                if (e?.name === 'AbortError' || abortSignal?.aborted) {
+                    return { success: successCount, skipped: skippedCount, errors: errorCount, filenameSkipped: filenameSkippedCount, aborted: true };
+                }
+                errorCount++;
+                if (onLogUpdate && imgLog) onLogUpdate(imgLog, `Failed: ${displayUrl} - ${e.message || 'unknown'}`, 'error');
+                onProgress?.(i + 1, galleryImages.length);
+                if (i + 1 < galleryImages.length) await sleepRespectingAbort(650);
+                continue;
+            }
+
+            const hashMap = await ensureHashMap();
+            const contentHash = await coreApi.calculateHash?.(dl.arrayBuffer);
+            if (hashMap.has(contentHash)) {
+                skippedCount++;
+                dl = null;
+                if (onLogUpdate && imgLog) onLogUpdate(imgLog, `Skipped (duplicate): ${displayUrl}`, 'success');
+                onProgress?.(i + 1, galleryImages.length);
+                if (i + 1 < galleryImages.length) await sleepRespectingAbort(650);
+                continue;
+            }
+
+            if (onLogUpdate && imgLog) onLogUpdate(imgLog, `Saving ${displayUrl}...`, 'pending');
+            const saveResult = await saveGalleryImage(dl, image, folderName, contentHash, this.galleryFilePrefix, coreApi);
+            dl = null;
+
+            if (saveResult.success) {
+                successCount++;
+                hashMap.set(contentHash, { fileName: saveResult.filename });
+                if (fileNameIndex) {
+                    const savedSanitized = resolveGalleryMediaName(image, coreApi);
+                    if (savedSanitized) fileNameIndex.set(savedSanitized.toLowerCase(), { fileName: saveResult.filename, localPath: saveResult.localPath || '' });
+                }
+                if (onLogUpdate && imgLog) onLogUpdate(imgLog, `Saved: ${saveResult.filename}`, 'success');
+            } else {
+                errorCount++;
+                if (onLogUpdate && imgLog) onLogUpdate(imgLog, `Failed: ${displayUrl} - ${saveResult.error}`, 'error');
+            }
+
+            onProgress?.(i + 1, galleryImages.length);
+            if (i + 1 < galleryImages.length) {
+                await sleepRespectingAbort(650);
+            }
+        }
+
+        return { success: successCount, skipped: skippedCount, errors: errorCount, filenameSkipped: filenameSkippedCount, aborted: false };
     }
 
     // ── Private Helpers ─────────────────────────────────────

@@ -234,6 +234,8 @@ const CD_ADAPTERS = {
             const seen = new Set();
             const PAGE = 50;
             for (let offset = 0; ; offset += PAGE) {
+                if (view._cdCancelled) break;
+                if (offset > 0) await new Promise(r => setTimeout(r, 800));
                 const user = await fetchBotbooruUser(uploader.id, { uploadLimit: PAGE, uploadOffset: offset, uploadSort: 'latest' });
                 if (!user) throw new Error('Botbooru user fetch failed');
                 const uploads = Array.isArray(user.uploads) ? user.uploads : [];
@@ -276,11 +278,12 @@ const CD_ADAPTERS = {
         async fetchAll(view) {
             const ownerId = view._cdRef?.ownerId;
             if (!ownerId) return [];
-            const token = CoreAPI.getSetting('pygmalionToken') || undefined;
+            const nsfw = CoreAPI.getSetting('pygmalionNsfw') === true;
+            const token = nsfw ? (CoreAPI.getSetting('pygmalionToken') || undefined) : undefined;
             const results = [];
             const seen = new Set();
-            const PAGE = 48;
-            for (let page = 0; ; page++) {
+            const MAX_PAGES = 200;
+            for (let page = 0; page < MAX_PAGES; page++) {
                 const data = await fetchCharactersByOwner(ownerId, 'approved_at', page, token);
                 const hits = data?.characters || [];
                 let added = 0;
@@ -292,7 +295,7 @@ const CD_ADAPTERS = {
                     results.push({ key: hit.id, name: hit.displayName || hit.name || '', creator: owner.username || owner.displayName || '', raw: hit });
                 }
                 const totalItems = parseInt(data?.totalItems || '0', 10);
-                if (hits.length < PAGE || added === 0 || (totalItems > 0 && results.length >= totalItems)) break;
+                if (hits.length === 0 || added === 0 || (totalItems > 0 && results.length >= totalItems)) break;
             }
             return results;
         },
@@ -1921,7 +1924,10 @@ export class BrowseView {
                     failures.push(card.name || '?');
                     CoreAPI.debugLog?.('[CreatorDownload] Import threw:', card.name, e?.message || e);
                 }
-                await new Promise(r => setTimeout(r, 400));
+                if (i + 1 < toImport.length && !this._cdCancelled) {
+                    const interCardDelay = this.provider?.id === 'botbooru' ? 2500 : 400;
+                    await new Promise(r => setTimeout(r, interCardDelay));
+                }
             }
             this.refreshInLibraryBadges();
             this._cdShowDone({ creatorName, imported, failed, failures, skipped, cancelled: this._cdCancelled });

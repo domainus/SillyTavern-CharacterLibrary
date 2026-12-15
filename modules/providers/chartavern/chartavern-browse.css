@@ -47,4 +47,171 @@
     font-style: italic;
 }
 
+/* Exact Author Only toggle inside #ctAuthorBanner */
+.ct-exact-author-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--font-sm);
+    color: var(--text-primary);
+    cursor: pointer;
+    user-select: none;
+    padding: 4px 10px;
+    border-radius: var(--radius-md);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--glass-border);
+    white-space: nowrap;
+}
+
+.ct-exact-author-toggle:hover {
+    background: rgba(255, 255, 255, 0.09);
+}
+
+/* Content Warnings pills inside preview modal */
+.ct-content-warnings {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.ct-warning-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: var(--radius-pill);
+    font-size: var(--font-xs);
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    color: #fbbf24;
+}
+
+/* Clickable lorebook stat badge */
+.ct-stat-clickable {
+    cursor: pointer;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    background: rgba(var(--accent-rgb), 0.1);
+    border: 1px solid rgba(var(--accent-rgb), 0.25);
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.ct-stat-clickable:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: var(--text-primary);
+}
+
+/* Lorebook Inspector inside preview modal */
+.ct-lorebook-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.ct-lorebook-entry {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+}
+
+.ct-lorebook-entry > summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px;
+    cursor: pointer;
+    list-style: none;
+    font-size: var(--font-sm);
+    color: var(--text-primary);
+}
+
+.ct-lorebook-entry > summary::-webkit-details-marker {
+    display: none;
+}
+
+.ct-lorebook-entry > summary:hover {
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.ct-lorebook-entry-title {
+    font-weight: 600;
+}
+
+.ct-lorebook-entry-keys {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.ct-lorebook-key {
+    background: rgba(var(--accent-rgb), 0.14);
+    border: 1px solid rgba(var(--accent-rgb), 0.28);
+    color: var(--accent);
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    font-size: var(--font-2xs, 0.72rem);
+}
+
+.ct-lorebook-badge {
+    font-size: var(--font-2xs, 0.7rem);
+    padding: 1px 6px;
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+}
+
+.ct-lorebook-badge.disabled {
+    opacity: 0.6;
+}
+
+.ct-lorebook-badge.constant {
+    background: rgba(var(--accent-rgb), 0.2);
+    color: var(--accent);
+}
+
+.ct-lorebook-entry-body {
+    padding: 8px 12px 10px;
+    border-top: 1px solid var(--glass-border);
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+/* Tags dropdown error + retry */
+.ct-tags-error {
+    padding: 14px 10px;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: var(--font-sm);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+}
+
+/* Clickable tag chips */
+#ctGrid .browse-card-tag[data-tag],
+#ctCharTags .browse-tag[data-tag] {
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+#ctGrid .browse-card-tag[data-tag]:hover {
+    background: rgba(var(--accent-rgb), 0.2);
+    color: var(--text-primary);
+}
+
+#ctCharTags .browse-tag[data-tag]:hover {
+    background: rgba(var(--accent-rgb), 0.28);
+    border-color: rgba(var(--accent-rgb), 0.6);
+}
+
 

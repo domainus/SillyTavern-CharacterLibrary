@@ -509,3 +509,30 @@ html.cl-mobile .datacat-restore-name { font-size: var(--font-sm); }
     transition: width 0.2s ease;
 }
 .datacat-restore-actions { display: flex; gap: var(--space-sm); justify-content: flex-end; flex: 1; }
+
+/* Quality numeric filter inputs inside Features dropdown */
+.datacat-filter-range-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    padding: 4px 8px;
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+}
+.datacat-filter-num {
+    width: 84px;
+    padding: 4px 8px;
+    font-size: var(--font-sm);
+    text-align: right;
+}
+
+/* Clickable tag chips in preview */
+#datacatCharTags .browse-tag.clickable {
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+#datacatCharTags .browse-tag.clickable:hover {
+    background: rgba(var(--accent-rgb), 0.22);
+    border-color: rgba(var(--accent-rgb), 0.5);
+}

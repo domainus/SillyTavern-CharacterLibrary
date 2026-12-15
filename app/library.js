@@ -569,6 +569,7 @@ const DEFAULT_SETTINGS = {
 
     // ---- NSFW Toggles ----
     chubNsfw: false,
+    chubAllowNsfl: false,
     jannyNsfw: false,
     pygmalionNsfw: false,
     wyvernNsfw: false,
@@ -656,6 +657,8 @@ const DEFAULT_SETTINGS = {
     infiniteScroll: {},
     disabledProviders: ['datacat', 'saucepan', 'janitorai'],
     datacatFollowedCreators: [],
+    jannyFollowedCreators: [],
+    saucepanFollowedCreators: [],
     providerExcludeTags: {},
     tagAliasRules: [],
     tagAliasStripDecor: false,
@@ -5533,6 +5536,14 @@ function setupSettingsModal() {
             showOrphanedFoldersModal();
         };
     }
+
+    // Repair Orphaned Media Links button handler
+    const repairOrphanedMediaLinksBtn = document.getElementById('repairOrphanedMediaLinksBtn');
+    if (repairOrphanedMediaLinksBtn) {
+        repairOrphanedMediaLinksBtn.onclick = async () => {
+            await repairOrphanedMediaLinks(repairOrphanedMediaLinksBtn);
+        };
+    }
     
     const gallerySyncAuditBtn = document.getElementById('gallerySyncAuditBtn');
     const gallerySyncStatus = document.getElementById('gallerySyncStatus');
@@ -6155,15 +6166,23 @@ async function moveImagesToDefaultFolders(progressCallback) {
             if (!files || files.length === 0) continue;
 
             results.chars++;
+            const movedFiles = [];
 
-            for (const fileName of files) {
+            for (const file of files) {
+                const fileName = typeof file === 'string' ? file : file?.name;
+                if (!fileName) continue;
                 const moveResult = await moveImageToFolder(uniqueFolder, defaultFolder, fileName, true);
                 if (moveResult.success) {
                     results.moved++;
+                    movedFiles.push(fileName);
                 } else {
                     results.errors++;
                     debugWarn(`[GalleryFolder] Failed to move ${fileName}: ${moveResult.error}`);
                 }
+            }
+
+            if (movedFiles.length > 0) {
+                await rewriteMediaLinksForCharacter(char, [{ oldFolder: uniqueFolder, newFolder: defaultFolder, files: movedFiles }]);
             }
         } catch (e) {
             debugError(`[GalleryFolder] Error processing ${uniqueFolder}:`, e);
@@ -7349,12 +7368,20 @@ async function showOrphanedFoldersModal(initialMode = 'legacy') {
                 const folder = foldersWithCorrect[i];
                 moveAllCorrectBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Folder ${i + 1}/${foldersWithCorrect.length}...`;
 
+                const movedFiles = [];
                 for (const fileName of [...folder.files]) {
                     const result = await moveImageToFolder(folder.name, folder.correctFolder, fileName, true);
                     if (result.success) {
                         totalMoved++;
+                        movedFiles.push(fileName);
                     } else {
                         totalErrors++;
+                    }
+                }
+
+                if (movedFiles.length > 0 && Array.isArray(folder.matchingChars) && folder.matchingChars.length > 0) {
+                    for (const matchChar of folder.matchingChars) {
+                        await rewriteMediaLinksForCharacter(matchChar, [{ oldFolder: folder.name, newFolder: folder.correctFolder, files: movedFiles }]);
                     }
                 }
 
@@ -7427,14 +7454,21 @@ async function showOrphanedFoldersModal(initialMode = 'legacy') {
             
             let moved = 0;
             let errors = 0;
+            const movedFiles = [];
+            const destChar = allCharacters.find(c => c.avatar === destItem.dataset.avatar);
             
             for (const fileName of selectedFiles) {
                 const result = await moveImageToFolder(currentFolder.name, destFolder, fileName, true);
                 if (result.success) {
                     moved++;
+                    movedFiles.push(fileName);
                 } else {
                     errors++;
                 }
+            }
+
+            if (movedFiles.length > 0 && destChar) {
+                await rewriteMediaLinksForCharacter(destChar, [{ oldFolder: currentFolder.name, newFolder: destFolder, files: movedFiles }]);
             }
             
             moveBtn.innerHTML = originalHtml;
@@ -7905,7 +7939,7 @@ async function moveImageToFolder(sourceFolder, targetFolder, fileName, deleteSou
         
         // Delete from source folder if requested
         if (deleteSource) {
-            const deletePath = `/user/images/${sourceFolder}/${fileName}`;
+            const deletePath = `/user/images/${sanitizeFolderName(sourceFolder)}/${fileName}`;
             const delResp = await apiRequest(ENDPOINTS.IMAGES_DELETE, 'POST', { path: deletePath });
             await delResp.text().catch(() => {});
             debugLog(`[MoveFile] Deleted source file ${fileName}`);
@@ -7915,6 +7949,422 @@ async function moveImageToFolder(sourceFolder, targetFolder, fileName, deleteSou
     } catch (error) {
         debugLog(`[MoveFile] Exception moving ${fileName}: ${error.message}`);
         return { success: false, error: error.message };
+    }
+}
+
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getActiveSTChatInfo() {
+    try {
+        const host = getHostWindow();
+        const ctx = host?.SillyTavern?.getContext?.();
+        if (!ctx) return null;
+        const activeCharObj = ctx.characters?.[ctx.characterId];
+        const activeAvatar = activeCharObj?.avatar || null;
+        const activeChatId = String(ctx.chatId || ctx.getCurrentChatId?.() || '').replace(/\.jsonl$/i, '');
+        if (!activeAvatar || !activeChatId) return null;
+        return { avatar: activeAvatar, chatId: activeChatId };
+    } catch {
+        return null;
+    }
+}
+
+function buildFolderRewriteMatchers(folderPairs) {
+    const matchers = [];
+    for (const pair of (folderPairs || [])) {
+        const oldRaw = String(pair?.oldFolder || '').trim();
+        const newRaw = String(pair?.newFolder || '').trim();
+        if (!oldRaw || !newRaw) continue;
+        const oldSan = sanitizeFolderName(oldRaw);
+        const newSan = sanitizeFolderName(newRaw);
+        if (!oldSan || !newSan || oldSan === newSan) continue;
+
+        let newEncoded;
+        try { newEncoded = encodeURIComponent(newSan); } catch { newEncoded = newSan; }
+
+        const variants = new Set([oldRaw, oldSan]);
+        for (const v of [oldRaw, oldSan]) {
+            try { variants.add(encodeURIComponent(v)); } catch {}
+            try { variants.add(encodeURI(v)); } catch {}
+        }
+        const sortedVariants = Array.from(variants).filter(Boolean).sort((a, b) => b.length - a.length);
+        if (!sortedVariants.length) continue;
+
+        let fileSet = null;
+        if (pair.files) {
+            const arr = Array.isArray(pair.files) ? pair.files : Array.from(pair.files);
+            if (arr.length === 0) continue;
+            fileSet = new Set();
+            for (const f of arr) {
+                if (!f) continue;
+                fileSet.add(f);
+                try { fileSet.add(encodeURIComponent(f)); } catch {}
+                try { fileSet.add(decodeURIComponent(f)); } catch {}
+            }
+        }
+
+        const folderGroup = sortedVariants.map(escapeRegExp).join('|');
+        // Free-text URLs (markdown, HTML, prose)
+        const textPattern = new RegExp(`(/user/images/)(${folderGroup})/([^\\s"'<>\\)\\]#?\\\\]+)`, 'g');
+        // Standalone URL property (msg.extra.image, msg.extra.media[].url) — filenames may contain unencoded spaces
+        const urlPattern = new RegExp(`(/user/images/)(${folderGroup})/([^#?]+)`, 'g');
+
+        matchers.push({ textPattern, urlPattern, newRaw: newSan, newEncoded, fileSet });
+    }
+    return matchers;
+}
+
+function rewriteMediaUrlsWithPattern(text, matchers, useUrlPattern = false) {
+    if (typeof text !== 'string' || !text.includes('/user/images/') || !matchers.length) {
+        return { text, count: 0 };
+    }
+    let result = text;
+    let total = 0;
+    for (const m of matchers) {
+        const re = useUrlPattern ? m.urlPattern : m.textPattern;
+        re.lastIndex = 0;
+        result = result.replace(re, (full, prefix, matchedFolder, matchedFile) => {
+            if (m.fileSet) {
+                let decodedFile = matchedFile;
+                try { decodedFile = decodeURIComponent(matchedFile); } catch {}
+                if (!m.fileSet.has(matchedFile) && !m.fileSet.has(decodedFile)) {
+                    return full;
+                }
+            }
+            total++;
+            const wasEncoded = /%[0-9A-Fa-f]{2}/.test(matchedFolder) || /%[0-9A-Fa-f]{2}/.test(matchedFile);
+            const targetFolder = (wasEncoded || /\s/.test(m.newRaw)) ? m.newEncoded : m.newRaw;
+            return `${prefix}${targetFolder}/${matchedFile}`;
+        });
+    }
+    return { text: result, count: total };
+}
+
+/**
+ * Rewrite /user/images/<oldFolder>/<file> links across a character's chats and card fields
+ * after gallery folder migration/rename/relocation.
+ * @param {object} char - Character object
+ * @param {Array<{oldFolder: string, newFolder: string, files?: Array<string>|Set<string>}>} folderPairs
+ * @param {{quiet?: boolean}} [opts]
+ * @returns {Promise<{chatsUpdated: number, chatLinksReplaced: number, cardFieldsUpdated: number, cardLinksReplaced: number, skippedActiveChats: number, errors: number}>}
+ */
+async function rewriteMediaLinksForCharacter(char, folderPairs, opts = {}) {
+    const summary = {
+        chatsUpdated: 0,
+        chatLinksReplaced: 0,
+        cardFieldsUpdated: 0,
+        cardLinksReplaced: 0,
+        skippedActiveChats: 0,
+        errors: 0,
+    };
+    if (!char || !char.avatar) return summary;
+
+    const matchers = buildFolderRewriteMatchers(folderPairs);
+    if (!matchers.length) return summary;
+
+    // 1. Rewrite links across the character's chats
+    try {
+        const listResp = await apiRequest(ENDPOINTS.CHARACTERS_CHATS, 'POST', { avatar_url: char.avatar, simple: true });
+        if (listResp.ok) {
+            const rawChats = await listResp.json().catch(() => []);
+            const chatList = Array.isArray(rawChats)
+                ? rawChats
+                : (rawChats && typeof rawChats === 'object' ? Object.values(rawChats) : []);
+            const activeChat = getActiveSTChatInfo();
+
+            for (const entry of chatList) {
+                const rawFileName = typeof entry === 'string' ? entry : entry?.file_name;
+                if (!rawFileName) continue;
+                const chatFileName = String(rawFileName).replace(/\.jsonl$/i, '');
+
+                if (activeChat && activeChat.avatar === char.avatar && activeChat.chatId === chatFileName) {
+                    summary.skippedActiveChats++;
+                    debugWarn(`[MediaLinks] Skipping active ST chat "${chatFileName}" for ${char.name}`);
+                    continue;
+                }
+
+                try {
+                    const getResp = await apiRequest(ENDPOINTS.CHATS_GET, 'POST', {
+                        ch_name: char.name,
+                        file_name: chatFileName,
+                        avatar_url: char.avatar,
+                    });
+                    if (!getResp.ok) continue;
+                    const messages = await getResp.json().catch(() => null);
+                    if (!Array.isArray(messages)) continue;
+
+                    let chatModified = false;
+                    let chatReplaced = 0;
+
+                    for (const msg of messages) {
+                        if (!msg || typeof msg !== 'object') continue;
+
+                        if (typeof msg.mes === 'string') {
+                            const r = rewriteMediaUrlsWithPattern(msg.mes, matchers, false);
+                            if (r.count > 0) {
+                                msg.mes = r.text;
+                                chatModified = true;
+                                chatReplaced += r.count;
+                            }
+                        }
+
+                        if (Array.isArray(msg.swipes)) {
+                            for (let i = 0; i < msg.swipes.length; i++) {
+                                if (typeof msg.swipes[i] === 'string') {
+                                    const r = rewriteMediaUrlsWithPattern(msg.swipes[i], matchers, false);
+                                    if (r.count > 0) {
+                                        msg.swipes[i] = r.text;
+                                        chatModified = true;
+                                        chatReplaced += r.count;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (typeof msg.extra?.image === 'string') {
+                            const r = rewriteMediaUrlsWithPattern(msg.extra.image, matchers, true);
+                            if (r.count > 0) {
+                                msg.extra.image = r.text;
+                                chatModified = true;
+                                chatReplaced += r.count;
+                            }
+                        }
+
+                        if (Array.isArray(msg.extra?.media)) {
+                            for (const mediaItem of msg.extra.media) {
+                                if (mediaItem && typeof mediaItem.url === 'string') {
+                                    const r = rewriteMediaUrlsWithPattern(mediaItem.url, matchers, true);
+                                    if (r.count > 0) {
+                                        mediaItem.url = r.text;
+                                        chatModified = true;
+                                        chatReplaced += r.count;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (chatModified) {
+                        const saveResp = await apiRequest(ENDPOINTS.CHATS_SAVE, 'POST', {
+                            ch_name: char.name,
+                            file_name: chatFileName,
+                            avatar_url: char.avatar,
+                            chat: messages,
+                        });
+                        if (saveResp.ok) {
+                            summary.chatsUpdated++;
+                            summary.chatLinksReplaced += chatReplaced;
+                            window.chatsModule?.clearChatCache?.();
+                        } else {
+                            summary.errors++;
+                            debugWarn(`[MediaLinks] Failed to save rewritten chat "${chatFileName}" for ${char.name}`);
+                        }
+                    }
+                } catch (chatErr) {
+                    summary.errors++;
+                    debugWarn(`[MediaLinks] Error processing chat "${chatFileName}" for ${char.name}:`, chatErr);
+                }
+            }
+        }
+    } catch (chatsErr) {
+        summary.errors++;
+        debugWarn(`[MediaLinks] Error listing chats for ${char.name}:`, chatsErr);
+    }
+
+    // 2. Rewrite links across the character's card text fields
+    try {
+        if (char._slim) await hydrateCharacter(char);
+        if (!char._slim) {
+            const data = char.data || {};
+            const fieldUpdates = {};
+
+            const stringFields = [
+                'description', 'personality', 'scenario', 'first_mes',
+                'mes_example', 'creator_notes', 'system_prompt', 'post_history_instructions',
+            ];
+            for (const field of stringFields) {
+                const raw = typeof data[field] === 'string' ? data[field] : (typeof char[field] === 'string' ? char[field] : '');
+                if (!raw || !raw.includes('/user/images/')) continue;
+                const r = rewriteMediaUrlsWithPattern(raw, matchers, false);
+                if (r.count > 0) {
+                    fieldUpdates[field] = r.text;
+                    summary.cardFieldsUpdated++;
+                    summary.cardLinksReplaced += r.count;
+                }
+            }
+
+            const altGreetings = Array.isArray(data.alternate_greetings)
+                ? data.alternate_greetings
+                : (Array.isArray(char.alternate_greetings) ? char.alternate_greetings : null);
+            if (altGreetings && altGreetings.length > 0) {
+                let altChanged = false;
+                const nextAlt = altGreetings.map(g => {
+                    if (typeof g !== 'string') return g;
+                    const r = rewriteMediaUrlsWithPattern(g, matchers, false);
+                    if (r.count > 0) {
+                        altChanged = true;
+                        summary.cardLinksReplaced += r.count;
+                        return r.text;
+                    }
+                    return g;
+                });
+                if (altChanged) {
+                    fieldUpdates.alternate_greetings = nextAlt;
+                    summary.cardFieldsUpdated++;
+                }
+            }
+
+            const dpPrompt = data.extensions?.depth_prompt?.prompt ?? char.extensions?.depth_prompt?.prompt;
+            if (typeof dpPrompt === 'string' && dpPrompt.includes('/user/images/')) {
+                const r = rewriteMediaUrlsWithPattern(dpPrompt, matchers, false);
+                if (r.count > 0) {
+                    fieldUpdates['depth_prompt.prompt'] = r.text;
+                    summary.cardFieldsUpdated++;
+                    summary.cardLinksReplaced += r.count;
+                }
+            }
+
+            const book = data.character_book || char.character_book;
+            if (book && Array.isArray(book.entries) && book.entries.length > 0) {
+                let bookChanged = false;
+                const clonedBook = JSON.parse(JSON.stringify(book));
+                for (const entry of clonedBook.entries) {
+                    if (entry && typeof entry.content === 'string' && entry.content.includes('/user/images/')) {
+                        const r = rewriteMediaUrlsWithPattern(entry.content, matchers, false);
+                        if (r.count > 0) {
+                            entry.content = r.text;
+                            bookChanged = true;
+                            summary.cardLinksReplaced += r.count;
+                        }
+                    }
+                }
+                if (bookChanged) {
+                    fieldUpdates.character_book = clonedBook;
+                    summary.cardFieldsUpdated++;
+                }
+            }
+
+            if (Object.keys(fieldUpdates).length > 0) {
+                const writeResult = await writeCardFields(char, fieldUpdates, { surgical: true });
+                if (writeResult.ok) {
+                    notifySTCharacterEdited(char.avatar);
+                } else {
+                    summary.errors++;
+                    debugWarn(`[MediaLinks] Failed to save rewritten card fields for ${char.name}`);
+                }
+            }
+        }
+    } catch (cardErr) {
+        summary.errors++;
+        debugWarn(`[MediaLinks] Error rewriting card fields for ${char.name}:`, cardErr);
+    }
+
+    if (summary.skippedActiveChats > 0 && !opts.quiet) {
+        showToast(
+            `Skipped ${summary.skippedActiveChats} active chat in SillyTavern for ${char.name} — switch chats and use Repair Orphaned Links to update it.`,
+            'warning',
+            6000
+        );
+    }
+
+    debugLog(`[MediaLinks] ${char.name}:`, summary);
+    return summary;
+}
+
+/**
+ * Scan all characters with a gallery_id for chats/cards still referencing /user/images/<legacyFolder>/<file>
+ * for files that already reside in the character's unique folder, and rewrite them.
+ */
+async function repairOrphanedMediaLinks(btn) {
+    const charsWithId = allCharacters.filter(c => getCharacterGalleryId(c));
+    if (charsWithId.length === 0) {
+        showToast('No characters with unique gallery IDs found', 'info');
+        return;
+    }
+
+    const originalHtml = btn ? btn.innerHTML : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Scanning...';
+    }
+
+    let totalCharsRepaired = 0;
+    let totalChatsUpdated = 0;
+    let totalCardFieldsUpdated = 0;
+    let totalLinksReplaced = 0;
+    let totalSkippedActive = 0;
+    let totalErrors = 0;
+
+    try {
+        for (let i = 0; i < charsWithId.length; i++) {
+            const char = charsWithId[i];
+            if (btn) {
+                btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${i + 1}/${charsWithId.length}...`;
+            }
+
+            const uniqueFolder = buildUniqueGalleryFolderName(char);
+            const legacyFolder = char.name || '';
+            if (!uniqueFolder || !legacyFolder || sanitizeFolderName(legacyFolder) === sanitizeFolderName(uniqueFolder)) {
+                continue;
+            }
+
+            let files;
+            try {
+                const resp = await apiRequest(ENDPOINTS.IMAGES_LIST, 'POST', { folder: uniqueFolder, type: 7 });
+                if (!resp.ok) continue;
+                files = await resp.json();
+            } catch {
+                continue;
+            }
+
+            if (!Array.isArray(files) || files.length === 0) continue;
+            const fileNames = files.map(f => typeof f === 'string' ? f : f?.name).filter(Boolean);
+            if (fileNames.length === 0) continue;
+
+            const res = await rewriteMediaLinksForCharacter(
+                char,
+                [{ oldFolder: legacyFolder, newFolder: uniqueFolder, files: fileNames }],
+                { quiet: true }
+            );
+
+            const replaced = res.chatLinksReplaced + res.cardLinksReplaced;
+            if (replaced > 0) totalCharsRepaired++;
+            totalChatsUpdated += res.chatsUpdated;
+            totalCardFieldsUpdated += res.cardFieldsUpdated;
+            totalLinksReplaced += replaced;
+            totalSkippedActive += res.skippedActiveChats;
+            totalErrors += res.errors;
+        }
+
+        if (totalLinksReplaced > 0) {
+            const parts = [];
+            if (totalChatsUpdated > 0) parts.push(`${totalChatsUpdated} chat${totalChatsUpdated === 1 ? '' : 's'}`);
+            if (totalCardFieldsUpdated > 0) parts.push(`${totalCardFieldsUpdated} card field${totalCardFieldsUpdated === 1 ? '' : 's'}`);
+            const skipNote = totalSkippedActive > 0 ? ` (${totalSkippedActive} active chat${totalSkippedActive === 1 ? '' : 's'} skipped)` : '';
+            showToast(
+                `Repaired ${totalLinksReplaced} orphaned link${totalLinksReplaced === 1 ? '' : 's'} across ${totalCharsRepaired} character${totalCharsRepaired === 1 ? '' : 's'} (${parts.join(', ')})${skipNote}`,
+                totalSkippedActive > 0 || totalErrors > 0 ? 'warning' : 'success',
+                6000
+            );
+        } else if (totalSkippedActive > 0) {
+            showToast(
+                `No links repaired — skipped ${totalSkippedActive} active chat in SillyTavern. Switch chats and try again.`,
+                'warning',
+                6000
+            );
+        } else {
+            showToast('No orphaned media links found', 'info');
+        }
+    } catch (err) {
+        console.error('[RepairOrphanedLinks] Error:', err);
+        showToast('Error repairing links: ' + err.message, 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = originalHtml;
+        }
     }
 }
 
@@ -8047,6 +8497,16 @@ async function relocateSharedFolderImages(characters, options = {}) {
         }
     }
     
+    const movedByChar = new Map(); // avatar -> { char, uniqueFolder, files: [] }
+    const recordMovedForChar = (targetChar, uniqueFolder, fileName) => {
+        let entry = movedByChar.get(targetChar.avatar);
+        if (!entry) {
+            entry = { char: targetChar, uniqueFolder, files: [] };
+            movedByChar.set(targetChar.avatar, entry);
+        }
+        entry.files.push(fileName);
+    };
+
     for (let i = 0; i < imagesToMove.length; i++) {
         if (shouldAbort && shouldAbort()) return results;
         
@@ -8071,6 +8531,7 @@ async function relocateSharedFolderImages(characters, options = {}) {
             const delResp = await apiRequest(ENDPOINTS.IMAGES_DELETE, 'POST', { path: deletePath });
             await delResp.text().catch(() => {});
             results.moved++; // Count as successful (file is where it should be)
+            recordMovedForChar(targetChar, uniqueFolder, fileName);
             continue;
         }
         
@@ -8082,12 +8543,19 @@ async function relocateSharedFolderImages(characters, options = {}) {
         
         if (moveResult.success) {
             results.moved++;
+            recordMovedForChar(targetChar, uniqueFolder, fileName);
         } else {
             results.errors++;
             console.error(`[Migration] Failed to move ${fileName}:`, moveResult.error);
         }
         
         if (onProgress) onProgress(i + 1, imagesToMove.length);
+    }
+
+    for (const { char: targetChar, uniqueFolder, files } of movedByChar.values()) {
+        if (files.length > 0) {
+            await rewriteMediaLinksForCharacter(targetChar, [{ oldFolder: sharedFolderName, newFolder: uniqueFolder, files }]);
+        }
     }
     
     if (onLogUpdate && logEntry) {
@@ -8184,16 +8652,22 @@ async function migrateCharacterImagesToUniqueFolder(char) {
         debugLog(`[MigrateAll] ${char.name}: Moving ${mediaFiles.length} files from "${oldFolderName}" to "${uniqueFolderName}"`);
         
         // Move each file
+        const movedFiles = [];
         for (const file of mediaFiles) {
             const fileName = typeof file === 'string' ? file : file.name;
             const moveResult = await moveImageToFolder(oldFolderName, uniqueFolderName, fileName, true);
             
             if (moveResult.success) {
                 result.moved++;
+                movedFiles.push(fileName);
             } else {
                 result.errors++;
                 console.warn(`[MigrateAll] Failed to move "${fileName}" from "${oldFolderName}" to "${uniqueFolderName}":`, moveResult.error);
             }
+        }
+
+        if (movedFiles.length > 0) {
+            await rewriteMediaLinksForCharacter(char, [{ oldFolder: oldFolderName, newFolder: uniqueFolderName, files: movedFiles }]);
         }
         
         debugLog(`[MigrateAll] ${char.name}: Moved ${result.moved} files, ${result.errors} errors`);
@@ -8264,16 +8738,22 @@ async function handleGalleryFolderRename(char, oldName, newName, galleryId) {
 
         debugLog(`[GalleryRename] Moving ${mediaFiles.length} files from "${oldFolderName}" to "${newFolderName}"`);
 
+        const movedFiles = [];
         for (const file of mediaFiles) {
             const fileName = typeof file === 'string' ? file : file.name;
             const moveResult = await moveImageToFolder(oldFolderName, newFolderName, fileName, true);
 
             if (moveResult.success) {
                 result.moved++;
+                movedFiles.push(fileName);
             } else {
                 result.errors++;
                 console.warn(`[GalleryRename] Failed to move "${fileName}":`, moveResult.error);
             }
+        }
+
+        if (movedFiles.length > 0) {
+            await rewriteMediaLinksForCharacter(char, [{ oldFolder: oldFolderName, newFolder: newFolderName, files: movedFiles }]);
         }
 
         result.success = result.errors === 0;
@@ -11449,6 +11929,7 @@ async function showLegacyFolderModal(char) {
         
         let successCount = 0;
         let errorCount = 0;
+        const movedFiles = [];
         
         for (let i = 0; i < selectedFiles.length; i++) {
             const fileName = selectedFiles[i];
@@ -11463,10 +11944,15 @@ async function showLegacyFolderModal(char) {
             
             if (result.success) {
                 successCount++;
+                movedFiles.push(fileName);
             } else {
                 errorCount++;
                 console.error(`Failed to move ${fileName}:`, result.error);
             }
+        }
+
+        if (movedFiles.length > 0) {
+            await rewriteMediaLinksForCharacter(char, [{ oldFolder: legacyInfo.legacyFolder, newFolder: legacyInfo.currentFolder, files: movedFiles }]);
         }
         
         closeModal();
@@ -11542,6 +12028,27 @@ function prefetchModalNeighbors(currentChar) {
         if (neighbor._slim) hydrateCharacter(neighbor);
         if (warmHero && neighbor.avatar) new Image().src = getCharacterAvatarUrl(neighbor.avatar);
     }
+}
+
+function bindBackdropClose(overlayEl, onClose) {
+    if (!overlayEl || typeof onClose !== 'function') return;
+    let mousedownTarget = null;
+    overlayEl.addEventListener('mousedown', (e) => {
+        mousedownTarget = e.target;
+    });
+    overlayEl.addEventListener('click', (e) => {
+        const startedOnOverlay = mousedownTarget === overlayEl;
+        mousedownTarget = null;
+        if (startedOnOverlay && e.target === overlayEl) {
+            onClose();
+        }
+    });
+}
+
+function parseDepthPromptDepth(raw, fallback = 4) {
+    const n = parseInt(String(raw ?? '').trim(), 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(999, n));
 }
 
 function isCharModalDirty() {
@@ -11756,6 +12263,10 @@ async function openModal(char, { navList } = {}) {
         document.getElementById('modalFirstMes').innerHTML = sk;
         const skAlt = document.getElementById('modalAltGreetingsBox');
         if (skAlt) skAlt.style.display = 'none';
+        const skEx = document.getElementById('modalMesExampleBox');
+        if (skEx) skEx.style.display = 'none';
+        const skDp = document.getElementById('modalDepthPromptBox');
+        if (skDp) skDp.style.display = 'none';
         const skLb = document.getElementById('modalLorebookBox');
         if (skLb) skLb.style.display = 'none';
     }
@@ -12042,6 +12553,16 @@ async function populateEditPane() {
     document.getElementById('editPostHistoryInstructions').value = postHistoryInstructions;
     document.getElementById('editCreatorNotes').value = creatorNotesEdit;
 
+    // Character's Note (depth_prompt)
+    const dp = char.data?.extensions?.depth_prompt || char.extensions?.depth_prompt || {};
+    const validDepthRoles = ['system', 'user', 'assistant'];
+    const dpPromptEl = document.getElementById('editDepthPrompt');
+    if (dpPromptEl) dpPromptEl.value = typeof dp.prompt === 'string' ? dp.prompt : '';
+    const dpDepthEl = document.getElementById('editDepthPromptDepth');
+    if (dpDepthEl) dpDepthEl.value = String(parseDepthPromptDepth(dp.depth, 4));
+    const dpRoleEl = document.getElementById('editDepthPromptRole');
+    if (dpRoleEl) dpRoleEl.value = validDepthRoles.includes(dp.role) ? dp.role : 'system';
+
     // Populate alternate greetings editor
     const altGreetings = char.alternate_greetings || (char.data ? char.data.alternate_greetings : []) || [];
     populateAltGreetingsEditor(altGreetings);
@@ -12072,6 +12593,9 @@ async function populateEditPane() {
         mes_example: document.getElementById('editMesExample').value,
         system_prompt: document.getElementById('editSystemPrompt').value,
         post_history_instructions: document.getElementById('editPostHistoryInstructions').value,
+        depth_prompt_prompt: document.getElementById('editDepthPrompt')?.value ?? '',
+        depth_prompt_depth: String(parseDepthPromptDepth(document.getElementById('editDepthPromptDepth')?.value, 4)),
+        depth_prompt_role: document.getElementById('editDepthPromptRole')?.value || 'system',
         creator_notes: document.getElementById('editCreatorNotes').value,
         alternate_greetings: getAltGreetingsFromEditor(),
         character_book: getCharacterBookFromEditor()
@@ -12167,6 +12691,10 @@ function closeModal() {
     // Clear alt greetings HTML
     const altGreetingsEl = document.getElementById('modalAltGreetings');
     if (altGreetingsEl) altGreetingsEl.innerHTML = '';
+    const mesExampleEl = document.getElementById('modalMesExample');
+    if (mesExampleEl) mesExampleEl.innerHTML = '';
+    const depthPromptEl = document.getElementById('modalDepthPrompt');
+    if (depthPromptEl) depthPromptEl.innerHTML = '';
     
     // Clear creator notes iframe - disconnect ResizeObserver and release its document
     const creatorNotesEl = document.getElementById('modalCreatorNotes');
@@ -13051,12 +13579,15 @@ function renderRelatedResults(related, sourceChar) {
     
     resultsEl.innerHTML = html;
 
-    // Event delegation for related card clicks
-    resultsEl.addEventListener('click', (e) => {
-        const card = e.target.closest('.related-card[data-avatar]');
-        if (!card) return;
-        openRelatedCharacter(card.dataset.avatar);
-    });
+    // Event delegation for related card clicks (bind once to prevent listener accumulation)
+    if (!resultsEl._relatedClickBound) {
+        resultsEl._relatedClickBound = true;
+        resultsEl.addEventListener('click', (e) => {
+            const card = e.target.closest('.related-card[data-avatar]');
+            if (!card) return;
+            openRelatedCharacter(card.dataset.avatar);
+        });
+    }
 
     // Setup filter change handlers
     setupRelatedFilters(sourceChar);
@@ -13080,7 +13611,7 @@ function renderRelatedCards(related) {
             const hasRareTags = r.breakdown.topTags?.some(t => t.count <= 5);
             const tagClass = hasRareTags ? 'tags rare' : 'tags';
             const topTagNames = r.breakdown.topTags?.slice(0, 2).map(t => t.tag).join(', ') || '';
-            pills.push(`<span class="related-pill ${tagClass}" title="${tagCount} shared tags: ${topTagNames}"><i class="fa-solid fa-tags"></i> ${tagCount}${hasRareTags ? '★' : ''}</span>`);
+            pills.push(`<span class="related-pill ${tagClass}" title="${tagCount} shared tags: ${escapeHtml(topTagNames)}"><i class="fa-solid fa-tags"></i> ${tagCount}${hasRareTags ? '★' : ''}</span>`);
         }
         if (r.breakdown.creator > 0) pills.push(`<span class="related-pill creator" title="Same creator"><i class="fa-solid fa-user-pen"></i></span>`);
         if (r.breakdown.content > 0) pills.push(`<span class="related-pill content" title="Similar content"><i class="fa-solid fa-file-lines"></i></span>`);
@@ -13092,7 +13623,7 @@ function renderRelatedCards(related) {
                 <div class="related-card-info">
                     <div class="related-card-name">${escapeHtml(name)}</div>
                     ${creator ? `<div class="related-card-creator">by ${escapeHtml(creator)}</div>` : ''}
-                    <div class="related-card-reasons">${r.matchReasons.slice(0, 2).join(' \u2022 ')}</div>
+                    <div class="related-card-reasons">${r.matchReasons.slice(0, 2).map(m => escapeHtml(m)).join(' \u2022 ')}</div>
                 </div>
                 <div class="related-card-score">
                     <div class="related-score-value">${r.score}</div>
@@ -13429,6 +13960,9 @@ function collectEditValues() {
         mes_example: document.getElementById('editMesExample').value,
         system_prompt: document.getElementById('editSystemPrompt').value,
         post_history_instructions: document.getElementById('editPostHistoryInstructions').value,
+        depth_prompt_prompt: document.getElementById('editDepthPrompt')?.value ?? '',
+        depth_prompt_depth: String(parseDepthPromptDepth(document.getElementById('editDepthPromptDepth')?.value, 4)),
+        depth_prompt_role: document.getElementById('editDepthPromptRole')?.value || 'system',
         creator_notes: document.getElementById('editCreatorNotes').value,
         alternate_greetings: getAltGreetingsFromEditor(),
         character_book: getCharacterBookFromEditor()
@@ -13452,6 +13986,9 @@ function generateChangesDiff(original, current) {
         mes_example: 'Example Dialogue',
         system_prompt: 'System Prompt',
         post_history_instructions: 'Post-History Instructions',
+        depth_prompt_prompt: "Character's Note",
+        depth_prompt_depth: "Character's Note Depth",
+        depth_prompt_role: "Character's Note Role",
         creator_notes: "Creator's Notes",
         alternate_greetings: 'Alternate Greetings',
         character_book: 'Embedded Lorebook'
@@ -13729,6 +14266,9 @@ function showSaveConfirmation() {
         mes_example: currentValues.mes_example,
         system_prompt: currentValues.system_prompt,
         post_history_instructions: currentValues.post_history_instructions,
+        'depth_prompt.prompt': currentValues.depth_prompt_prompt,
+        'depth_prompt.depth': parseDepthPromptDepth(currentValues.depth_prompt_depth, 4),
+        'depth_prompt.role': currentValues.depth_prompt_role || 'system',
         creator_notes: currentValues.creator_notes,
         creator: currentValues.creator,
         character_version: currentValues.character_version,
@@ -13942,6 +14482,45 @@ function paintModalHeavyContent(char, creatorNotes, gen) {
     // This updates the already-rendered content with localized URLs
     applyMediaLocalizationToModal(char, desc, firstMes, altGreetings, creatorNotes, gen);
 
+    // Example Dialogue (read-only collapsible in Details tab)
+    const mesExample = char.mes_example || (char.data ? char.data.mes_example : '') || '';
+    const mesExampleBox = document.getElementById('modalMesExampleBox');
+    const mesExampleEl = document.getElementById('modalMesExample');
+    if (mesExampleBox && mesExampleEl) {
+        if (mesExample.trim()) {
+            const detailsEl = document.getElementById('mesExampleDetails');
+            if (detailsEl) detailsEl.open = false;
+            mesExampleEl.innerHTML = formatRichText(mesExample, char.name);
+            mesExampleBox.style.display = 'block';
+        } else {
+            mesExampleEl.innerHTML = '';
+            mesExampleBox.style.display = 'none';
+        }
+    }
+
+    // Character's Note / depth_prompt (read-only collapsible in Details tab)
+    const dpDetails = char.data?.extensions?.depth_prompt || char.extensions?.depth_prompt || {};
+    const dpPromptText = typeof dpDetails.prompt === 'string' ? dpDetails.prompt : '';
+    const dpBox = document.getElementById('modalDepthPromptBox');
+    const dpEl = document.getElementById('modalDepthPrompt');
+    const dpMetaEl = document.getElementById('modalDepthPromptMeta');
+    if (dpBox && dpEl) {
+        if (dpPromptText.trim()) {
+            const detailsEl = document.getElementById('depthPromptDetails');
+            if (detailsEl) detailsEl.open = false;
+            const depthVal = parseDepthPromptDepth(dpDetails.depth, 4);
+            const validRoles = ['system', 'user', 'assistant'];
+            const roleVal = validRoles.includes(dpDetails.role) ? dpDetails.role : 'system';
+            if (dpMetaEl) dpMetaEl.textContent = `(depth ${depthVal}, ${roleVal})`;
+            dpEl.innerHTML = formatRichText(dpPromptText, char.name);
+            dpBox.style.display = 'block';
+        } else {
+            dpEl.innerHTML = '';
+            if (dpMetaEl) dpMetaEl.textContent = '';
+            dpBox.style.display = 'none';
+        }
+    }
+
     // Embedded Lorebook
     const characterBook = char.character_book || (char.data ? char.data.character_book : null);
     const lorebookBox = document.getElementById('modalLorebookBox');
@@ -14104,7 +14683,7 @@ function setEditLock(locked) {
         editInputs.forEach(input => {
             input.classList.add('locked');
             input.readOnly = true;
-            if (input.tagName === 'SELECT') input.disabled = true;
+            if (input.tagName === 'SELECT' || input.type === 'number') input.disabled = true;
         });
         
         if (saveBtn) saveBtn.disabled = true;
@@ -14170,7 +14749,7 @@ function setEditLock(locked) {
         editInputs.forEach(input => {
             input.classList.remove('locked');
             input.readOnly = false;
-            if (input.tagName === 'SELECT') input.disabled = false;
+            if (input.tagName === 'SELECT' || input.type === 'number') input.disabled = false;
         });
         
         if (saveBtn) saveBtn.disabled = false;
@@ -14215,8 +14794,12 @@ function setEditLock(locked) {
     }
 }
 
-function cancelEditing() {
+async function cancelEditing() {
     if (!activeChar) return;
+    if (isCharModalDirty()) {
+        const ok = await confirmDiscardCharModalEdits();
+        if (!ok) return;
+    }
     
     // Restore original values (text fields use originalValues which are already normalized)
     document.getElementById('editName').value = originalValues.name || '';
@@ -14231,6 +14814,12 @@ function cancelEditing() {
     document.getElementById('editMesExample').value = originalValues.mes_example || '';
     document.getElementById('editSystemPrompt').value = originalValues.system_prompt || '';
     document.getElementById('editPostHistoryInstructions').value = originalValues.post_history_instructions || '';
+    const dpPromptEl = document.getElementById('editDepthPrompt');
+    if (dpPromptEl) dpPromptEl.value = originalValues.depth_prompt_prompt || '';
+    const dpDepthEl = document.getElementById('editDepthPromptDepth');
+    if (dpDepthEl) dpDepthEl.value = originalValues.depth_prompt_depth ?? '4';
+    const dpRoleEl = document.getElementById('editDepthPromptRole');
+    if (dpRoleEl) dpRoleEl.value = originalValues.depth_prompt_role || 'system';
     document.getElementById('editCreatorNotes').value = originalValues.creator_notes || '';
     
     // Restore tag array from original values
@@ -15165,11 +15754,41 @@ function openGreetingsModal() {
         else if (action === 'reset') updateGreetingsZoom(100);
     };
     
-    // Close handlers
+    // Close handlers (dirty-checked)
+    const initialFirstMes = expandedFirstMes.value;
+    const readExpandedAltGreetings = () => Array.from(
+        modal.querySelectorAll('#expandedAltGreetingsContainer .expanded-greeting-textarea')
+    ).map(ta => ta.value);
+    const initialAltGreetings = readExpandedAltGreetings();
+    const isGreetingsDirty = () => {
+        if (expandedFirstMes.value !== initialFirstMes) return true;
+        const curAlt = readExpandedAltGreetings();
+        if (curAlt.length !== initialAltGreetings.length) return true;
+        return curAlt.some((v, i) => v !== initialAltGreetings[i]);
+    };
+
     const closeModal = () => modal.remove();
-    
-    document.getElementById('greetingsModalClose').onclick = closeModal;
-    modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+    let closing = false;
+    const maybeCloseModal = async () => {
+        if (closing) return;
+        if (isGreetingsDirty()) {
+            closing = true;
+            const ok = await showConfirm({
+                title: 'Discard unsaved edits?',
+                message: 'You have unapplied greeting changes. Discard them and close?',
+                confirmLabel: 'Discard',
+                cancelLabel: 'Keep Editing',
+                danger: true,
+            });
+            closing = false;
+            if (!ok) return;
+        }
+        closeModal();
+    };
+    modal._closeFn = maybeCloseModal;
+
+    document.getElementById('greetingsModalClose').onclick = maybeCloseModal;
+    bindBackdropClose(modal, maybeCloseModal);
     
     // Add greeting handler
     document.getElementById('addExpandedGreetingBtn').onclick = () => {
@@ -15309,7 +15928,6 @@ function openGreetingsModal() {
         }
         
         closeModal();
-        document.removeEventListener('keydown', handleKeydown);
         showToast('Greetings updated', 'success');
     };
 }
@@ -15420,11 +16038,46 @@ function openLorebookModal() {
         else if (action === 'reset') updateLorebookZoom(100);
     };
     
-    // Close handlers
+    // Close handlers (dirty-checked)
+    const serializeExpandedLorebook = () => {
+        const container = document.getElementById('expandedLorebookContainer');
+        if (!container) return '[]';
+        return JSON.stringify(Array.from(container.querySelectorAll('.expanded-lorebook-entry')).map(entryEl => ({
+            name: entryEl.querySelector('.expanded-lorebook-name')?.value || '',
+            keys: entryEl.querySelector('.expanded-lorebook-keys')?.value || '',
+            secondaryKeys: entryEl.querySelector('.expanded-lorebook-secondary-keys')?.value || '',
+            content: entryEl.querySelector('.expanded-lorebook-content')?.value || '',
+            enabled: entryEl.querySelector('.expanded-lorebook-enabled')?.checked ?? true,
+            selective: entryEl.querySelector('.expanded-lorebook-selective')?.checked ?? false,
+            constant: entryEl.querySelector('.expanded-lorebook-constant')?.checked ?? false,
+            order: String(entryEl.querySelector('.expanded-lorebook-order')?.value ?? ''),
+            priority: String(entryEl.querySelector('.expanded-lorebook-priority')?.value ?? ''),
+        })));
+    };
+    const initialLorebookSnapshot = serializeExpandedLorebook();
+
     const closeModal = () => modal.remove();
-    
-    document.getElementById('lorebookModalClose').onclick = closeModal;
-    modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+    let closing = false;
+    const maybeCloseModal = async () => {
+        if (closing) return;
+        if (serializeExpandedLorebook() !== initialLorebookSnapshot) {
+            closing = true;
+            const ok = await showConfirm({
+                title: 'Discard unsaved edits?',
+                message: 'You have unapplied lorebook changes. Discard them and close?',
+                confirmLabel: 'Discard',
+                cancelLabel: 'Keep Editing',
+                danger: true,
+            });
+            closing = false;
+            if (!ok) return;
+        }
+        closeModal();
+    };
+    modal._closeFn = maybeCloseModal;
+
+    document.getElementById('lorebookModalClose').onclick = maybeCloseModal;
+    bindBackdropClose(modal, maybeCloseModal);
     
     // Collapse/Expand All handlers
     document.getElementById('collapseAllLorebookBtn').onclick = () => {
@@ -15438,7 +16091,7 @@ function openLorebookModal() {
             const keys = entry.querySelector('.expanded-lorebook-keys')?.value || '';
             if (preview) {
                 const keysPreview = keys ? keys.substring(0, 100) + (keys.length > 100 ? '...' : '') : 'No keys';
-                preview.innerHTML = `<i class="fa-solid fa-key"></i> ${keysPreview}`;
+                preview.innerHTML = `<i class="fa-solid fa-key"></i> ${escapeHtml(keysPreview)}`;
             }
         });
     };
@@ -15533,7 +16186,6 @@ function openLorebookModal() {
 
         updateLorebookCount();
         closeModal();
-        document.removeEventListener('keydown', handleKeydown);
         showToast('Lorebook updated', 'success');
     };
 }
@@ -15616,7 +16268,7 @@ function setupExpandedLorebookEntryHandlers(entryEl) {
         if (isCollapsed && preview) {
             const keys = entryEl.querySelector('.expanded-lorebook-keys')?.value || '';
             const keysPreview = keys ? keys.substring(0, 100) + (keys.length > 100 ? '...' : '') : 'No keys';
-            preview.innerHTML = `<i class="fa-solid fa-key"></i> ${keysPreview}`;
+            preview.innerHTML = `<i class="fa-solid fa-key"></i> ${escapeHtml(keysPreview)}`;
         }
     };
     
@@ -15670,8 +16322,10 @@ function updateExpandedLorebookCount() {
 /**
  * Open expanded editor modal for a text field
  */
-function openExpandedFieldEditor(fieldId, fieldLabel) {
-    const originalField = document.getElementById(fieldId);
+function openExpandedFieldEditor(fieldIdOrEl, fieldLabel) {
+    const isElement = typeof fieldIdOrEl !== 'string' && fieldIdOrEl && typeof fieldIdOrEl === 'object';
+    const fieldId = isElement ? (fieldIdOrEl.id || '') : fieldIdOrEl;
+    const originalField = isElement ? fieldIdOrEl : document.getElementById(fieldIdOrEl);
     if (!originalField) {
         showToast('Field not found', 'error');
         return;
@@ -15685,12 +16339,15 @@ function openExpandedFieldEditor(fieldId, fieldLabel) {
         'editDescription': 'fa-solid fa-user',
         'editPersonality': 'fa-solid fa-brain',
         'editScenario': 'fa-solid fa-map',
+        'editFirstMes': 'fa-solid fa-message',
         'editSystemPrompt': 'fa-solid fa-terminal',
         'editPostHistoryInstructions': 'fa-solid fa-clock-rotate-left',
+        'editDepthPrompt': 'fa-solid fa-note-sticky',
         'editCreatorNotes': 'fa-solid fa-feather-pointed',
         'editMesExample': 'fa-solid fa-quote-left'
     };
-    const fieldIcon = fieldIcons[fieldId] || 'fa-solid fa-expand';
+    const fieldIcon = fieldIcons[fieldId]
+        || (!fieldId && String(fieldLabel || '').startsWith('Alternate Greeting') ? 'fa-solid fa-comments' : 'fa-solid fa-expand');
     
     // Preview toggle button only for Creator's Notes
     const previewToggleHtml = isCreatorNotes ? `
@@ -15727,6 +16384,7 @@ function openExpandedFieldEditor(fieldId, fieldLabel) {
     
     const expandModal = document.getElementById('expandFieldModal');
     const expandTextarea = document.getElementById('expandFieldTextarea');
+    const initialValue = expandTextarea.value;
     
     // Focus textarea and move cursor to end
     setTimeout(() => {
@@ -15761,29 +16419,46 @@ function openExpandedFieldEditor(fieldId, fieldLabel) {
         };
     }
     
-    // Close handlers
+    // Close handlers (dirty-checked)
     const closeExpandModal = () => {
         expandModal.remove();
     };
+    let closing = false;
+    const maybeCloseModal = async () => {
+        if (closing) return;
+        if (expandTextarea.value !== initialValue) {
+            closing = true;
+            const ok = await showConfirm({
+                title: 'Discard unsaved edits?',
+                message: `You have unapplied changes to ${fieldLabel || 'this field'}. Discard them and close?`,
+                confirmLabel: 'Discard',
+                cancelLabel: 'Keep Editing',
+                danger: true,
+            });
+            closing = false;
+            if (!ok) return;
+        }
+        closeExpandModal();
+    };
+    expandModal._closeFn = maybeCloseModal;
     
-    document.getElementById('expandFieldClose').onclick = closeExpandModal;
-    expandModal.onclick = (e) => { if (e.target === expandModal) closeExpandModal(); };
+    document.getElementById('expandFieldClose').onclick = maybeCloseModal;
+    bindBackdropClose(expandModal, maybeCloseModal);
     
     // Save/Apply handler
     document.getElementById('expandFieldSave').onclick = () => {
         const newValue = expandTextarea.value;
-        // Re-query the original field to ensure we have a fresh reference
-        const targetField = document.getElementById(fieldId);
+        // Re-query by ID if given a string, or reuse element ref when passed directly
+        const targetField = isElement ? originalField : document.getElementById(fieldIdOrEl);
         if (targetField) {
             targetField.value = newValue;
             // Trigger input event so any listeners know the value changed
             targetField.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
-            console.error('[ExpandField] Could not find target field:', fieldId);
+            console.error('[ExpandField] Could not find target field:', fieldIdOrEl);
         }
         
         closeExpandModal();
-        document.removeEventListener('keydown', handleKeydown);
         showToast('Changes applied to field', 'success');
     };
 }
@@ -16308,6 +16983,46 @@ function triggerAdvFilterSearch() {
 
 const debouncedAdvFilterSearch = debounce(triggerAdvFilterSearch, 150);
 
+function positionAdvFilterPanel() {
+    const panel = document.getElementById('advFilterPanel');
+    if (!panel || panel.classList.contains('hidden')) return;
+    // Mobile turns #advFilterPanel into a bottom sheet; do not override its positioning
+    if (isMobileMode() || panel.classList.contains('cl-sheet')) {
+        resetAdvFilterPanelPosition(panel);
+        return;
+    }
+    const searchBox = document.querySelector('.search-area .search-box') || document.querySelector('.search-area');
+    if (!searchBox) return;
+
+    const rect = searchBox.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const margin = 12;
+    const desiredWidth = Math.min(650, Math.max(rect.width, Math.min(540, vw - margin * 2)), vw - margin * 2);
+    const clampedLeft = Math.max(margin, Math.min(rect.left, vw - desiredWidth - margin));
+    const top = rect.bottom + 6;
+
+    // .topbar uses backdrop-filter, which establishes a containing block for position:fixed descendants.
+    const topbar = panel.closest('.topbar');
+    const cbRect = topbar ? topbar.getBoundingClientRect() : { top: 0, left: 0 };
+
+    panel.style.position = 'fixed';
+    panel.style.top = `${top - cbRect.top}px`;
+    panel.style.left = `${clampedLeft - cbRect.left}px`;
+    panel.style.right = 'auto';
+    panel.style.width = `${desiredWidth}px`;
+    panel.style.marginTop = '0';
+}
+
+function resetAdvFilterPanelPosition(panel = document.getElementById('advFilterPanel')) {
+    if (!panel) return;
+    panel.style.position = '';
+    panel.style.top = '';
+    panel.style.left = '';
+    panel.style.right = '';
+    panel.style.width = '';
+    panel.style.marginTop = '';
+}
+
 function toggleAdvFilterPanel() {
     const panel = document.getElementById('advFilterPanel');
     if (!panel) return;
@@ -16316,13 +17031,17 @@ function toggleAdvFilterPanel() {
     if (isHidden) {
         panel.classList.remove('hidden');
         if (getAdvFilterRules().length === 0) addAdvFilterRule();
+        positionAdvFilterPanel();
     } else {
         panel.classList.add('hidden');
+        resetAdvFilterPanelPosition(panel);
     }
 }
 
 function closeAdvFilterPanel() {
-    document.getElementById('advFilterPanel')?.classList.add('hidden');
+    const panel = document.getElementById('advFilterPanel');
+    panel?.classList.add('hidden');
+    resetAdvFilterPanelPosition(panel);
     closeAdvFilterPresetsPanel();
 }
 
@@ -16917,6 +17636,7 @@ function closeAllTopbarDropdowns(exceptId) {
     for (const id of TOPBAR_DROPDOWN_IDS) {
         if (id === exceptId) continue;
         document.getElementById(id)?.classList.add('hidden');
+        if (id === 'advFilterPanel') resetAdvFilterPanelPosition();
     }
     document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(m => m.classList.add('hidden'));
     window.closeActiveBrowseDropdowns?.();
@@ -17241,6 +17961,12 @@ function setupEventListeners() {
             }
         });
 
+        window.addEventListener('resize', () => {
+            if (!advFilterPanel.classList.contains('hidden')) {
+                positionAdvFilterPanel();
+            }
+        });
+
         window.registerOverlay?.({
             id: 'advFilterPanel',
             tier: 10,
@@ -17385,9 +18111,7 @@ function setupEventListeners() {
 
     // Close Modal
     on('modalClose', 'click', maybeCloseModal);
-    modal.addEventListener('click', (e) => {
-        if (e.target === modal) maybeCloseModal();
-    });
+    bindBackdropClose(modal, maybeCloseModal);
 
     // Char detail prev/next nav (desktop chevrons + keyboard; mobile swipe wired in library-mobile.js).
     on('charModalNavPrev', 'click', () => navigateModal(-1));
@@ -17472,7 +18196,19 @@ function setupEventListeners() {
     // Edit Lock Toggle Button
     const toggleEditLockBtn = document.getElementById('toggleEditLockBtn');
     if (toggleEditLockBtn) {
-        toggleEditLockBtn.onclick = () => setEditLock(!isEditLocked);
+        toggleEditLockBtn.onclick = async () => {
+            if (!isEditLocked && isCharModalDirty()) {
+                const ok = await showConfirm({
+                    title: 'Lock with unsaved edits?',
+                    message: `You have unsaved changes to ${getCharacterName(activeChar) || 'this character'}. Locking disables saving until you unlock again — lock anyway?`,
+                    confirmLabel: 'Lock Editing',
+                    cancelLabel: 'Keep Editing',
+                    danger: true,
+                });
+                if (!ok) return;
+            }
+            setEditLock(!isEditLocked);
+        };
     }
 
     // Card Image change controls (in-place hero overlay)
@@ -17614,6 +18350,7 @@ function addAltGreetingField(container, value = '', index = null) {
     if (!container) return;
     
     const idx = index !== null ? index : container.children.length;
+    const lockedHiddenClass = isEditLocked ? ' hidden' : '';
     
     const wrapper = document.createElement('div');
     wrapper.className = 'alt-greeting-item';
@@ -17623,9 +18360,14 @@ function addAltGreetingField(container, value = '', index = null) {
         <div style="display: flex; align-items: flex-start; gap: 8px;">
             <span style="color: var(--accent); font-weight: bold; padding-top: 8px;">#${idx + 1}</span>
             <textarea class="glass-input alt-greeting-input" rows="3" placeholder="Alternate greeting message..." style="flex: 1;"></textarea>
-            <button type="button" class="remove-alt-greeting-btn" title="Remove this greeting">
-                <i class="fa-solid fa-trash"></i>
-            </button>
+            <div class="alt-greeting-actions">
+                <button type="button" class="expand-field-btn${lockedHiddenClass}" title="Expand editor">
+                    <i class="fa-solid fa-expand"></i>
+                </button>
+                <button type="button" class="remove-alt-greeting-btn${lockedHiddenClass}" title="Remove this greeting">
+                    <i class="fa-solid fa-trash"></i>
+                </button>
+            </div>
         </div>
     `;
     
@@ -17633,8 +18375,24 @@ function addAltGreetingField(container, value = '', index = null) {
     
     // Set the textarea value directly (not via innerHTML) to ensure .value property is set
     const textarea = wrapper.querySelector('.alt-greeting-input');
-    if (textarea && value) {
-        textarea.value = value;
+    if (textarea) {
+        if (value) textarea.value = value;
+        if (isEditLocked) {
+            textarea.classList.add('locked');
+            textarea.readOnly = true;
+        }
+    }
+
+    // Per-item expand editor button
+    const expandBtn = wrapper.querySelector('.expand-field-btn');
+    if (expandBtn && textarea) {
+        expandBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const items = Array.from(container.querySelectorAll('.alt-greeting-item'));
+            const currentNum = Math.max(1, items.indexOf(wrapper) + 1);
+            openExpandedFieldEditor(textarea, `Alternate Greeting #${currentNum}`);
+        });
     }
     
     // Add remove button handler
@@ -28604,19 +29362,11 @@ function openCreatorNotesFullscreen(content, charName, urlMap) {
         else if (action === 'reset') updateIframeZoom(100);
     });
     
-    // Close handlers
-    const closeModal = () => {
-        modal.remove();
-        document.removeEventListener('keydown', handleKeydown);
-    };
-    
-    const handleKeydown = (e) => {
-        if (e.key === 'Escape') closeModal();
-    };
+    // Close handlers (Escape is handled by the global overlay registry for creatorNotesFullscreenModal)
+    const closeModal = () => modal.remove();
     
     document.getElementById('creatorNotesFullscreenClose').onclick = closeModal;
     modal.onclick = (e) => { if (e.target === modal) closeModal(); };
-    document.addEventListener('keydown', handleKeydown);
 }
 
 /**
@@ -28736,19 +29486,11 @@ function openContentFullscreen(content, title, icon, charName, urlMap) {
         modalInner.dataset.size = size;
     });
     
-    // Close handlers
-    const closeModal = () => {
-        modal.remove();
-        document.removeEventListener('keydown', handleKeydown);
-    };
-    
-    const handleKeydown = (e) => {
-        if (e.key === 'Escape') closeModal();
-    };
+    // Close handlers (Escape is handled by the global overlay registry for contentFullscreenModal)
+    const closeModal = () => modal.remove();
     
     document.getElementById('contentFullscreenClose').onclick = closeModal;
     modal.onclick = (e) => { if (e.target === modal) closeModal(); };
-    document.addEventListener('keydown', handleKeydown);
 }
 
 /**
@@ -28875,19 +29617,11 @@ function openAltGreetingsFullscreen(greetings, charName, urlMap) {
         modalInner.dataset.size = size;
     });
     
-    // Close handlers
-    const closeModal = () => {
-        modal.remove();
-        document.removeEventListener('keydown', handleKeydown);
-    };
-    
-    const handleKeydown = (e) => {
-        if (e.key === 'Escape') closeModal();
-    };
+    // Close handlers (Escape is handled by the global overlay registry for altGreetingsFullscreenModal)
+    const closeModal = () => modal.remove();
     
     document.getElementById('altGreetingsFullscreenClose').onclick = closeModal;
     modal.onclick = (e) => { if (e.target === modal) closeModal(); };
-    document.addEventListener('keydown', handleKeydown);
 }
 
 /**
@@ -28962,7 +29696,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
         const charModal = document.getElementById('charModal');
         if (charModal && !charModal.classList.contains('hidden')) {
-            closeModal();
+            maybeCloseModal();
             return;
         }
         const reg = window.ProviderRegistry;
@@ -29247,9 +29981,9 @@ function initThemeCustomizer() {
 // Overlay registrations for library.js modals
 window.registerOverlay?.({ id: 'charModal', tier: 8, close: () => maybeCloseModal() });
 window.registerOverlay?.({ id: 'disableGalleryFoldersModal', tier: 6, static: false, close: (el) => el?._closeFn ? el._closeFn() : el?.remove() });
-window.registerOverlay?.({ id: 'greetingsExpandModal', tier: 5, static: false, close: (el) => el.remove() });
-window.registerOverlay?.({ id: 'lorebookExpandModal', tier: 5, static: false, close: (el) => el.remove() });
-window.registerOverlay?.({ id: 'expandFieldModal', tier: 5, static: false, close: (el) => el.remove() });
+window.registerOverlay?.({ id: 'greetingsExpandModal', tier: 5, static: false, close: (el) => el?._closeFn ? el._closeFn() : el?.remove() });
+window.registerOverlay?.({ id: 'lorebookExpandModal', tier: 5, static: false, close: (el) => el?._closeFn ? el._closeFn() : el?.remove() });
+window.registerOverlay?.({ id: 'expandFieldModal', tier: 5, static: false, close: (el) => el?._closeFn ? el._closeFn() : el?.remove() });
 window.registerOverlay?.({ id: 'chubExpandModal', tier: 5, static: false, close: (el) => el.remove() });
 window.registerOverlay?.({ id: 'creatorNotesFullscreenModal', tier: 3, static: false, close: (el) => el.remove() });
 window.registerOverlay?.({ id: 'contentFullscreenModal', tier: 3, static: false, close: (el) => el.remove() });
@@ -29386,6 +30120,19 @@ document.addEventListener('keydown', (e) => {
         top.reg.close(top.el);
     }
 }, true);
+
+// Desktop guard against accidentally closing/reloading the tab with unsaved editor changes
+window.addEventListener('beforeunload', (e) => {
+    if (isMobileMode()) return;
+    const charModalDirty = isCharModalDirty();
+    const creatorModalEl = document.getElementById('creatorModal');
+    const creatorOpen = creatorModalEl && !creatorModalEl.classList.contains('hidden');
+    const creatorDirty = creatorOpen && !!window.isCharacterCreatorDirty?.();
+    if (charModalDirty || creatorDirty) {
+        e.preventDefault();
+        e.returnValue = '';
+    }
+});
 
 // API & Utilities
 window.apiRequest = apiRequest;

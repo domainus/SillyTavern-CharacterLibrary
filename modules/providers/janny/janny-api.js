@@ -3,6 +3,13 @@
 // Contains constants, tag mapping, MeiliSearch token management,
 // proxy fetch helpers, and text utilities.
 
+import CoreAPI from '../../core-api.js';
+import { CL_HELPER_PLUGIN_BASE, fetchWithProxy, readJsonClassified } from '../provider-utils.js';
+import { isJanitorBridgeAvailable, janitorBridgeFetch } from '../janitor-bridge.js';
+
+export { fetchWithProxy };
+export { slugify, stripHtml } from '../provider-utils.js';
+
 // ========================================
 // CONSTANTS
 // ========================================
@@ -34,10 +41,67 @@ export const TAG_MAP = {
 
 let _cachedToken = null;
 let _tokenFetchPromise = null;
+let _clHelperJannyMissing = false;
+
+/**
+ * Fetch a JannyAI HTML page via cl-helper's headless browser endpoint.
+ * Used as an automatic fallback when the userscript bridge is absent or blocked.
+ * @param {string} url - https://jannyai.com/characters/*
+ * @returns {Promise<{ok: boolean, status: number, body: string, error?: string}>}
+ */
+export async function clHelperJannyBrowserFetch(url) {
+    if (_clHelperJannyMissing) {
+        return { ok: false, status: 404, body: '', error: 'cl-helper janny-browser-fetch not available' };
+    }
+    try {
+        const resp = CoreAPI.apiRequest
+            ? await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/janny-browser-fetch`, 'POST', { url })
+            : await fetch(`/api${CL_HELPER_PLUGIN_BASE}/janny-browser-fetch`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url }),
+            });
+        if (resp.status === 404) {
+            _clHelperJannyMissing = true;
+            return { ok: false, status: 404, body: '', error: 'cl-helper janny-browser-fetch not installed' };
+        }
+        if (!resp.ok) {
+            return { ok: false, status: resp.status, body: '', error: `HTTP ${resp.status}` };
+        }
+        const data = await resp.json();
+        return {
+            ok: !!data?.ok,
+            status: data?.status || 0,
+            body: typeof data?.body === 'string' ? data.body : '',
+            error: data?.error || '',
+        };
+    } catch (e) {
+        return { ok: false, status: 0, body: '', error: e.message || String(e) };
+    }
+}
+
+async function fetchJannySearchPageHtml(url) {
+    // 1. Userscript bridge (carries browser cf_clearance when installed)
+    if (isJanitorBridgeAvailable()) {
+        try {
+            const res = await janitorBridgeFetch(url, '', { allowClearance: false });
+            if (res.ok && res.body && res.body.length > 200) return res.body;
+        } catch { /* fall through */ }
+    }
+    // 2. cl-helper browser fetch endpoint
+    try {
+        const res = await clHelperJannyBrowserFetch(url);
+        if (res.ok && res.body && res.body.length > 200) return res.body;
+    } catch { /* fall through */ }
+    // 3. Direct / ST proxy fallback
+    const pageResp = await fetchWithProxy(url);
+    return await pageResp.text();
+}
 
 /**
  * Fetch the MeiliSearch API key from JannyAI's client config JS bundle.
- * Falls back to a known hardcoded key if scraping fails.
+ * Tries userscript bridge and cl-helper /janny-browser-fetch before falling back
+ * to a known hardcoded key if scraping fails.
  * Token is cached across calls (shared between provider and browse view).
  */
 async function getSearchToken() {
@@ -46,8 +110,7 @@ async function getSearchToken() {
 
     _tokenFetchPromise = (async () => {
         try {
-            const pageResp = await fetchWithProxy(`${JANNY_SITE_BASE}/characters/search`);
-            const html = await pageResp.text();
+            const html = await fetchJannySearchPageHtml(`${JANNY_SITE_BASE}/characters/search`);
 
             let configPath = null;
             const configMatch = html.match(/client-config\.[a-zA-Z0-9_-]+\.js/);
@@ -93,10 +156,6 @@ async function getSearchToken() {
 // ========================================
 // NETWORK & TEXT UTILITIES (shared)
 // ========================================
-
-import { fetchWithProxy, readJsonClassified } from '../provider-utils.js';
-export { fetchWithProxy };
-export { slugify, stripHtml } from '../provider-utils.js';
 
 /**
  * One JannyAI MeiliSearch multi-search request. Callers own their filters, facets and

@@ -514,6 +514,20 @@
                             </details>
                         </div>
 
+                        <div class="mes-example-box" id="modalMesExampleBox" style="display:none; margin-top: 16px;">
+                            <details id="mesExampleDetails" class="detail-collapsible">
+                                <summary><i class="fa-solid fa-quote-left" style="margin-right: 8px; opacity: 0.7;"></i>Example Dialogue</summary>
+                                <div id="modalMesExample" class="scrolling-text detail-collapsible-body"></div>
+                            </details>
+                        </div>
+
+                        <div class="depth-prompt-box" id="modalDepthPromptBox" style="display:none; margin-top: 16px;">
+                            <details id="depthPromptDetails" class="detail-collapsible">
+                                <summary><i class="fa-solid fa-note-sticky" style="margin-right: 8px; opacity: 0.7;"></i>Character's Note <span id="modalDepthPromptMeta" style="font-weight: normal; opacity: 0.75; font-size: 0.85em;"></span></summary>
+                                <div id="modalDepthPrompt" class="scrolling-text detail-collapsible-body"></div>
+                            </details>
+                        </div>
+
                         <div class="lorebook-box" id="modalLorebookBox" style="display:none; margin-top: 16px;">
                             <details class="detail-collapsible">
                                 <summary><i class="fa-solid fa-book"></i> Embedded Lorebook (<span id="lorebookEntryCount">0</span> entries)</summary>
@@ -604,12 +618,15 @@
                         <div class="edit-section">
                             <h4 class="section-header">
                                 <i class="fa-solid fa-comments"></i> Messages
-                                <button type="button" id="expandGreetingsBtn" class="section-expand-btn hidden" title="Edit all greetings in expanded view">
+                                <button type="button" id="expandGreetingsBtn" class="section-expand-btn hidden" title="Manage all greetings in expanded view">
                                     <i class="fa-solid fa-expand"></i>
                                 </button>
                             </h4>
-                            <div class="form-group">
+                            <div class="form-group expandable-field">
                                 <label>First Message</label>
+                                <button type="button" class="expand-field-btn hidden" data-field="editFirstMes" data-label="First Message" title="Expand editor">
+                                    <i class="fa-solid fa-expand"></i>
+                                </button>
                                 <textarea id="editFirstMes" class="glass-input" rows="5" placeholder="Opening message from the character..." autocomplete="one-time-code"></textarea>
                             </div>
                             <div class="form-group">
@@ -645,6 +662,27 @@
                                     <i class="fa-solid fa-expand"></i>
                                 </button>
                                 <textarea id="editPostHistoryInstructions" class="glass-input" rows="4" placeholder="Instructions placed after chat history..." autocomplete="one-time-code"></textarea>
+                            </div>
+                            <div class="form-group expandable-field">
+                                <label>Character's Note <span class="label-hint">(Depth Prompt)</span></label>
+                                <button type="button" class="expand-field-btn hidden" data-field="editDepthPrompt" data-label="Character's Note" title="Expand editor">
+                                    <i class="fa-solid fa-expand"></i>
+                                </button>
+                                <textarea id="editDepthPrompt" class="glass-input" rows="4" placeholder="Note injected into the prompt at a specific depth..." autocomplete="one-time-code"></textarea>
+                            </div>
+                            <div class="form-row">
+                                <div class="form-group half">
+                                    <label>Character's Note Depth <span class="label-hint">(0–999)</span></label>
+                                    <input type="number" id="editDepthPromptDepth" class="glass-input" min="0" max="999" value="4" autocomplete="one-time-code">
+                                </div>
+                                <div class="form-group half">
+                                    <label>Character's Note Role</label>
+                                    <select id="editDepthPromptRole" class="glass-input">
+                                        <option value="system">System</option>
+                                        <option value="user">User</option>
+                                        <option value="assistant">Assistant</option>
+                                    </select>
+                                </div>
                             </div>
                             <div class="form-group expandable-field">
                                 <label>Creator's Notes <span class="label-hint">(For users, not sent to AI)</span></label>
@@ -3441,6 +3479,12 @@ https://jannyai.com/characters/uuid_slug
                                 </button>
                                 <span class="settings-hint">Find and redistribute images from old legacy folders.</span>
                             </div>
+                            <div class="settings-row" style="margin-top: 8px;">
+                                <button id="repairOrphanedMediaLinksBtn" class="settings-action-btn">
+                                    <i class="fa-solid fa-link-slash"></i> Repair Orphaned Links
+                                </button>
+                                <span class="settings-hint">Rewrite outdated <code>/user/images/</code> links in chats and cards to point to migrated unique folders.</span>
+                            </div>
                         </div>
                         
                         <div class="settings-group">
@@ -3504,10 +3548,10 @@ https://jannyai.com/characters/uuid_slug
                         <div class="settings-group">
                             <div class="settings-group-title"><i class="fa-solid fa-code-branch"></i> Repository</div>
                             <div class="settings-row">
-                                <a href="https://github.com/Sillyanonymous/SillyTavern-CharacterLibrary" target="_blank" rel="noopener noreferrer" class="settings-action-btn primary">
-                                    <i class="fa-brands fa-github"></i> View on GitHub
+                                <a href="https://github.com/domainus/SillyTavern-CharacterLibrary" target="_blank" rel="noopener noreferrer" class="settings-action-btn primary">
+                                    <i class="fa-brands fa-github"></i> View Fork on GitHub
                                 </a>
-                                <span class="settings-hint">If you find Character Library useful, consider starring the repo <i class="fa-solid fa-star"></i></span>
+                                <span class="settings-hint">Forked from <a href="https://github.com/Sillyanonymous/SillyTavern-CharacterLibrary" target="_blank" rel="noopener noreferrer">Sillyanonymous/SillyTavern-CharacterLibrary</a></span>
                             </div>
                         </div>
                     </div>

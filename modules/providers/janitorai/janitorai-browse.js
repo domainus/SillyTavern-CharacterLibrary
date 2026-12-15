@@ -2,8 +2,9 @@
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
 import { janitoraiSessionStatus } from '../janitor-session.js';
-import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError, buildProviderNotice } from '../provider-utils.js';
+import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError, buildProviderNotice, copyTextToClipboard } from '../provider-utils.js';
 import {
+    HAMPTER_MODES,
     HAMPTER_PAGE_SIZE,
     HAMPTER_SORTS,
     fetchJanitoraiCharacters,
@@ -66,7 +67,8 @@ let jaLoadToken = 0;
 // The token check discards a late response; only this stops the request itself.
 let jaFetchController = null;
 let jaCurrentSearch = '';
-let jaNsfwEnabled = false;
+/** @type {'sfw'|'all'|'nsfw'} 3-state content mode matching HAMPTER_MODES */
+let jaContentMode = 'sfw';
 let jaSortMode = 'popular';
 let jaSelectedChar = null;
 let jaGridRenderedCount = 0;
@@ -77,10 +79,21 @@ let jaFilterHideOwned = false;
 // false there. So this hides no-proxy rows, and only the preview can confirm a locked definition.
 let jaFilterHideNoProxy = false;
 let jaFilterHidePossible = false;
+let jaFilterMinTokens = 0;
+let jaFilterMaxTokens = 0;
+let _jaTokenFilterDebounce = null;
 /** @type {Set<number>} */
 let jaIncludeTags = new Set();
 /** @type {Set<number>} */
 let jaExcludeTags = new Set();
+/** @type {Set<string>} Session excluded tag keys (for custom tags without numeric IDs) */
+let jaSessionExcludeNames = new Set();
+
+function parseJaContentMode(raw) {
+    if (raw === 'nsfw') return 'nsfw';
+    if (raw === true || raw === 'all') return 'all';
+    return 'sfw';
+}
 /** @type {{id: string, name: string}|null} */
 let jaCreatorFilter = null;
 // Set when a creator is opened from the Following manager, so clearing lands back there.
@@ -135,6 +148,9 @@ function createCard(hit) {
         badges.push('<span class="browse-feature-badge in-library" title="In Your Library"><i class="fa-solid fa-check"></i></span>');
     } else if (possibleMatch) {
         badges.push(`<span class="browse-feature-badge possible-library pl-${possibleTier.tier}" title="${possibleTier.tooltip}"><i class="fa-solid fa-check"></i></span>`);
+    }
+    if (hit.is_proxy_enabled === false) {
+        badges.push('<span class="browse-feature-badge no-proxy" title="Proxy disabled by creator"><i class="fa-solid fa-lock"></i></span>');
     }
 
     const createdDate = hit.created_at ? new Date(hit.created_at).toLocaleDateString() : '';
@@ -211,10 +227,13 @@ function passesClientFilters(hit) {
     if (jaFilterHideOwned && isCharInLocalLibrary(hit)) return false;
     if (jaFilterHidePossible && isCharPossibleMatchObj(hit)) return false;
     if (jaFilterHideNoProxy && hit?.is_proxy_enabled === false) return false;
-    if (jaUnresolvedExcludes.length) {
+    if (jaFilterMinTokens > 0 && (hit?.total_tokens || 0) < jaFilterMinTokens) return false;
+    if (jaFilterMaxTokens > 0 && (hit?.total_tokens || 0) > jaFilterMaxTokens) return false;
+    if (jaUnresolvedExcludes.length || jaSessionExcludeNames.size) {
         // tagKey on both sides: hampter catalogue names carry an emoji prefix ("👨 Male")
         const names = (hit.tags || []).map(t => tagKey(t.name));
         if (jaUnresolvedExcludes.some(ex => names.includes(ex))) return false;
+        if (jaSessionExcludeNames.size && names.some(n => jaSessionExcludeNames.has(n))) return false;
     }
     return true;
 }
@@ -244,7 +263,7 @@ function renderQueueBanner(grid, err, waitMinutes, { expired = false } = {}) {
             ? `JanitorAI's waiting room is still up after ${elapsedMin} minutes, so automatic checking stopped. Press Retry to check again (it re-enters the queue).`
             : `JanitorAI put visitors in a waiting room (high load or maintenance). Character Library is holding your place in the queue and checks every 20 seconds; the grid loads by itself the moment you are through.${est}${waited}${stalled}`,
         view: jaMode,
-        flags: { nsfw: jaNsfwEnabled, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', hasEndpoint: !!getBrowserEndpoint() },
+        flags: { mode: jaContentMode, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', hasEndpoint: !!getBrowserEndpoint() },
         retry: () => loadCharacters(false),
     });
 }
@@ -319,7 +338,7 @@ async function loadCharacters(append = false) {
             sort: jaSortMode,
             page: jaCurrentPage,
             search: jaCurrentSearch,
-            mode: jaNsfwEnabled ? 'all' : 'sfw',
+            mode: HAMPTER_MODES.includes(jaContentMode) ? jaContentMode : 'sfw',
             tagIds: [...jaIncludeTags],
             excludeTagIds: [...new Set([...jaExcludeTags, ...excludeTagIds])],
             creatorIds,
@@ -349,7 +368,7 @@ async function loadCharacters(append = false) {
                 sort: jaSortMode,
                 page: jaCurrentPage,
                 search: jaCurrentSearch,
-                mode: jaNsfwEnabled ? 'all' : 'sfw',
+                mode: HAMPTER_MODES.includes(jaContentMode) ? jaContentMode : 'sfw',
                 tagIds: [...jaIncludeTags],
                 excludeTagIds: [...new Set([...jaExcludeTags, ...excludeTagIds])],
                 creatorIds,
@@ -468,7 +487,7 @@ function handleLoadError(err, append, grid) {
                     ? 'Cloudflare refuses every request that is not a real browser. Start the built-in browser under Settings > Online > JanitorAI, or point Character Library at one you run yourself.'
                     : `Load failed: ${err.message}`,
             view: jaMode,
-            flags: { nsfw: jaNsfwEnabled, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', hasEndpoint: !!getBrowserEndpoint() },
+            flags: { mode: jaContentMode, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', hasEndpoint: !!getBrowserEndpoint() },
             help: (endpointDown || noBrowser)
                 ? { label: 'How the JanitorAI browser works', section: 'providers', anchor: 'helpJanitorai' }
                 : undefined,
@@ -524,6 +543,9 @@ const MODAL_TEXT_IDS = [
 function openPreviewModal(hit) {
     jaSelectedChar = hit;
 
+    view.injectModals();
+    ensureModalEventsAttached();
+
     const modal = document.getElementById('janitoraiCharModal');
     if (!modal) return;
     CoreAPI.resetBrowseSectionCollapseState(modal);
@@ -536,6 +558,7 @@ function openPreviewModal(hit) {
 
     const avatarImg = document.getElementById('janitoraiCharAvatar');
     avatarImg.src = avatarUrl;
+    avatarImg.dataset.full = resolveJanitoraiAvatarUrl(hit, { preferOriginal: true }) || avatarUrl;
     avatarImg.onerror = () => { avatarImg.src = '/img/ai4.png'; };
     BrowseView.adjustPortraitPosition(avatarImg);
     document.getElementById('janitoraiCharName').textContent = name;
@@ -553,7 +576,11 @@ function openPreviewModal(hit) {
     setHiddenNotice(null);
 
     const tagsEl = document.getElementById('janitoraiCharTags');
-    tagsEl.innerHTML = (hit.tags || []).map(t => `<span class="browse-tag">${escapeHtml(t.name || '')}</span>`).join('');
+    tagsEl.innerHTML = (hit.tags || []).map(t => {
+        const tagName = t.name || '';
+        const idAttr = t.id != null ? ` data-tag-id="${Number(t.id)}"` : '';
+        return `<span class="browse-tag clickable"${idAttr} data-tag-name="${escapeHtml(tagName)}" title="Click to include tag · Shift+Click to exclude">${escapeHtml(tagName)}</span>`;
+    }).join('');
     // After paint: the clamp measures offsetTop, which is meaningless until layout has run.
     requestAnimationFrame(() => applyJanitoraiTagsClamp(tagsEl));
 
@@ -780,6 +807,9 @@ async function recoverDefinitionIntoPreview() {
             populateSection('janitoraiCharFirstMsgSection', 'janitoraiCharFirstMsg', rec.firstMessage, name,
                 (el, text) => { el.dataset.fullContent = text; });
         }
+        if (rec.firstMessages?.length) {
+            renderAltGreetings(rec.firstMessages, name, rec.firstMessage || '');
+        }
         setHiddenNotice(null);
         showToast('Definition and greeting recovered', 'success');
     } catch (err) {
@@ -824,6 +854,9 @@ async function recoverLockedIntoPreview() {
         if (rec.firstMessage) {
             populateSection('janitoraiCharFirstMsgSection', 'janitoraiCharFirstMsg', rec.firstMessage, name,
                 (el, text) => { el.dataset.fullContent = text; });
+        }
+        if (rec.firstMessages?.length) {
+            renderAltGreetings(rec.firstMessages, name, rec.firstMessage || '');
         }
         setHiddenNotice(null);
         showToast('Recovered from the model. Check it before relying on it: this is not the creator file.', 'warning', 9000);
@@ -886,6 +919,11 @@ async function fetchAndPopulateDetails(hit, token) {
 
         if (jaSelectedChar && (jaSelectedChar.character_id || jaSelectedChar.id) === charId) {
             jaSelectedChar._detail = detail;
+            const detailAvatarImg = document.getElementById('janitoraiCharAvatar');
+            if (detailAvatarImg) {
+                const fullRes = resolveJanitoraiAvatarUrl(detail, { preferOriginal: true });
+                if (fullRes) detailAvatarImg.dataset.full = fullRes;
+            }
         }
 
         setTokenStat(detail.token_counts?.total_tokens || hit.total_tokens || 0);
@@ -912,10 +950,16 @@ async function fetchAndPopulateDetails(hit, token) {
         const tagsEl = document.getElementById('janitoraiCharTags');
         if (tagsEl) {
             const allTags = [
-                ...(detail.tags || []).map(t => t?.name || ''),
-                ...(detail.custom_tags || []).map(t => (typeof t === 'string' ? t : t?.name || '')),
-            ].filter(Boolean);
-            tagsEl.innerHTML = allTags.map(t => `<span class="browse-tag">${escapeHtml(decodeHtmlEntities(t))}</span>`).join('');
+                ...(detail.tags || []).map(t => ({ id: t?.id ?? null, name: decodeHtmlEntities(t?.name || '') })),
+                ...(detail.custom_tags || []).map(t => ({
+                    id: null,
+                    name: decodeHtmlEntities(typeof t === 'string' ? t : t?.name || ''),
+                })),
+            ].filter(t => t.name);
+            tagsEl.innerHTML = allTags.map(t => {
+                const idAttr = t.id != null ? ` data-tag-id="${Number(t.id)}"` : '';
+                return `<span class="browse-tag clickable"${idAttr} data-tag-name="${escapeHtml(t.name)}" title="Click to include tag · Shift+Click to exclude">${escapeHtml(t.name)}</span>`;
+            }).join('');
             requestAnimationFrame(() => applyJanitoraiTagsClamp(tagsEl));
         }
 
@@ -925,7 +969,7 @@ async function fetchAndPopulateDetails(hit, token) {
             el.dataset.fullContent = text;
         });
         populateSection('janitoraiCharExamplesSection', 'janitoraiCharExamples', detail.example_dialogs, name);
-        renderAltGreetings(detail.first_messages, name);
+        renderAltGreetings(detail.first_messages, name, detail.first_message || '');
 
         // Lorebook content sits behind per-script fetches; hydrate AFTER the paint so the hidden
         // notice and sections never wait on those extra round-trips, while Import still finds it
@@ -986,16 +1030,19 @@ function populateSectionSecure(sectionId, elId, text, charName) {
     }
 }
 
-function renderAltGreetings(greetings, charName) {
+function renderAltGreetings(greetings, charName, primaryFirstMessage = '') {
     const section = document.getElementById('janitoraiCharAltGreetingsSection');
     const listEl = document.getElementById('janitoraiCharAltGreetings');
     const countEl = document.getElementById('janitoraiCharAltGreetingsCount');
     if (!section || !listEl) return;
 
-    // The API pads this with nulls and invisible-char placeholders, so require a letter or digit.
+    // The API pads this with nulls and invisible-char placeholders, so require a letter or digit,
+    // and strip the primary first_message so Alt Greeting #1 is not duplicated.
+    const primaryTrimmed = typeof primaryFirstMessage === 'string' ? primaryFirstMessage.trim() : '';
     const clean = (Array.isArray(greetings) ? greetings : [])
         .map(g => (typeof g === 'string' ? g : g?.first_message || g?.message || ''))
-        .filter(g => g && /[\p{L}\p{N}]/u.test(g));
+        .filter(g => g && /[\p{L}\p{N}]/u.test(g))
+        .filter(g => !primaryTrimmed || (g !== primaryFirstMessage && g.trim() !== primaryTrimmed));
 
     const greetStat = document.getElementById('janitoraiCharGreetingsStat');
     const greetStatCount = document.getElementById('janitoraiCharGreetingsCount');
@@ -1010,7 +1057,7 @@ function renderAltGreetings(greetings, charName) {
     }
 
     if (greetStat && greetStatCount) {
-        greetStatCount.textContent = String(clean.length);
+        greetStatCount.textContent = String(clean.length + (primaryTrimmed ? 1 : 0));
         greetStat.style.display = 'flex';
     }
 
@@ -1135,6 +1182,8 @@ function renderLorebookSummary(detail) {
 function cleanupCharModal() {
     BrowseView.closeAvatarViewer();
     CoreAPI.setBrowseAltGreetings(null);
+    const descEl = document.getElementById('janitoraiCharDescription');
+    if (descEl) cleanupCreatorNotesContainer(descEl);
     for (const id of MODAL_TEXT_IDS) {
         const el = document.getElementById(id);
         if (el) el.innerHTML = '';
@@ -1388,7 +1437,7 @@ function updateTagsButton() {
     const btn = document.getElementById('janitoraiTagsBtn');
     const label = document.getElementById('janitoraiTagsBtnLabel');
     if (!btn) return;
-    const count = jaIncludeTags.size + jaExcludeTags.size;
+    const count = jaIncludeTags.size + jaExcludeTags.size + jaSessionExcludeNames.size;
     btn.classList.toggle('has-filters', count > 0);
     if (label) label.innerHTML = count > 0 ? `Tags <span class="tag-count">(${count})</span>` : 'Tags';
 }
@@ -1396,7 +1445,13 @@ function updateTagsButton() {
 function updateFiltersButton() {
     const btn = document.getElementById('janitoraiFiltersBtn');
     if (!btn) return;
-    const count = [jaFilterHideOwned, jaFilterHidePossible, jaFilterHideNoProxy].filter(Boolean).length;
+    const count = [
+        jaFilterHideOwned,
+        jaFilterHidePossible,
+        jaFilterHideNoProxy,
+        jaFilterMinTokens > 0,
+        jaFilterMaxTokens > 0,
+    ].filter(Boolean).length;
     btn.classList.toggle('has-filters', count > 0);
     const span = btn.querySelector('span');
     if (span) span.textContent = count > 0 ? `Features (${count})` : 'Features';
@@ -1405,14 +1460,18 @@ function updateFiltersButton() {
 function updateNsfwToggle() {
     const btn = document.getElementById('janitoraiNsfwToggle');
     if (!btn) return;
-    if (jaNsfwEnabled) {
+    if (jaContentMode === 'nsfw') {
         btn.classList.add('active');
-        btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>NSFW On</span>';
-        btn.title = 'NSFW content enabled - click to show SFW only';
+        btn.innerHTML = '<i class="fa-solid fa-fire-flame-curved"></i> <span>NSFW Only</span>';
+        btn.title = 'Showing NSFW only — click to switch to SFW Only';
+    } else if (jaContentMode === 'all') {
+        btn.classList.add('active');
+        btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>All</span>';
+        btn.title = 'Showing SFW & NSFW — click to switch to NSFW Only';
     } else {
         btn.classList.remove('active');
         btn.innerHTML = '<i class="fa-solid fa-shield-halved"></i> <span>SFW Only</span>';
-        btn.title = 'Showing SFW only - click to include NSFW';
+        btn.title = 'Showing SFW only — click to show All (SFW + NSFW)';
     }
 }
 
@@ -1425,7 +1484,7 @@ const jaModeCache = { browse: null, following: null };
 
 // A cache entry taken under a different query signature is stale and discarded on restore.
 function jaQuerySignature() {
-    return JSON.stringify([jaSortMode, jaNsfwEnabled, jaCurrentSearch, jaCreatorFilter?.id || null, [...jaIncludeTags].sort(), [...jaExcludeTags].sort()]);
+    return JSON.stringify([jaSortMode, jaContentMode, jaCurrentSearch, jaCreatorFilter?.id || null, [...jaIncludeTags].sort(), [...jaExcludeTags].sort(), jaFilterMinTokens, jaFilterMaxTokens]);
 }
 
 function stashModeState(mode) {
@@ -1630,15 +1689,97 @@ async function resolveCreatorInput(raw) {
     return { id: pick.id, name: pick.name || 'Creator' };
 }
 
+function hideCreatorResultsDropdown() {
+    const dd = document.getElementById('janitoraiCreatorResults');
+    if (dd) {
+        dd.classList.add('hidden');
+        dd.innerHTML = '';
+    }
+}
+
+function renderCreatorResultsDropdown(results) {
+    const dd = document.getElementById('janitoraiCreatorResults');
+    if (!dd) return;
+
+    dd.innerHTML = results.map(r => {
+        const avatarUrl = r.avatar ? (resolveJanitoraiAvatarUrl(r, { width: 64 }) || '') : '';
+        const displayName = escapeHtml(r.name || r.username || 'Creator');
+        const handle = r.username ? `@${escapeHtml(r.username)}` : '';
+        const initial = escapeHtml((r.name || r.username || '?').charAt(0).toUpperCase());
+        const verifiedHtml = r.verified
+            ? '<i class="fa-solid fa-circle-check janitorai-creator-verified" title="Verified creator"></i>'
+            : '';
+        const botsText = `${formatNumber(r.characterCount || 0)} bot${r.characterCount === 1 ? '' : 's'}`;
+        const followersText = `${formatNumber(r.followersCount || 0)} follower${r.followersCount === 1 ? '' : 's'}`;
+        return `
+            <button type="button" class="janitorai-creator-result" data-creator-id="${escapeHtml(r.id)}" data-creator-name="${displayName}">
+                <div class="janitorai-creator-avatar">
+                    ${avatarUrl
+                        ? `<img src="${escapeHtml(avatarUrl)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"><span class="janitorai-creator-avatar-fallback" style="display:none">${initial}</span>`
+                        : `<span class="janitorai-creator-avatar-fallback">${initial}</span>`}
+                </div>
+                <div class="janitorai-creator-info">
+                    <div class="janitorai-creator-name-row">
+                        <span class="janitorai-creator-name">${displayName}</span>
+                        ${verifiedHtml}
+                        ${handle ? `<span class="janitorai-creator-handle">${handle}</span>` : ''}
+                    </div>
+                    <div class="janitorai-creator-stats">
+                        <span><i class="fa-solid fa-robot"></i> ${botsText}</span>
+                        <span><i class="fa-solid fa-users"></i> ${followersText}</span>
+                    </div>
+                </div>
+            </button>
+        `;
+    }).join('');
+    dd.classList.remove('hidden');
+}
+
 async function doCreatorSearch() {
     const input = document.getElementById('janitoraiCreatorSearchInput');
     const raw = (input?.value || '').trim();
-    if (!raw) return;
+    if (!raw) {
+        hideCreatorResultsDropdown();
+        return;
+    }
 
-    const resolved = await resolveCreatorInput(raw);
-    if (!resolved) return;
-    if (input) input.value = '';
-    filterByCreator(resolved.id, resolved.name);
+    // UUID or profile URL resolves directly without disambiguation dropdown
+    const uuidMatch = raw.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    if (uuidMatch) {
+        hideCreatorResultsDropdown();
+        const id = uuidMatch[0];
+        const known = jaCharacters.find(c => c.creator_id === id) || jaFollowed.find(c => c.id === id);
+        if (input) input.value = '';
+        filterByCreator(id, known?.creator_name || known?.name || 'Creator');
+        return;
+    }
+
+    let results;
+    try {
+        results = await searchJanitoraiCreators(raw);
+    } catch (e) {
+        hideCreatorResultsDropdown();
+        const msg = e?.code === 'HAMPTER_LOGIN_REQUIRED' ? 'Sign in to JanitorAI to search creators.'
+            : e?.code === 'HAMPTER_RATE_LIMITED' ? 'JanitorAI is rate limiting; try the search again in a moment.'
+            : (e?.message || 'Creator search failed.');
+        showToast(msg, 'error', 8000);
+        return;
+    }
+
+    if (!results.length) {
+        hideCreatorResultsDropdown();
+        showToast(`No JanitorAI creator found matching "${raw}".`, 'warning', 6000);
+        return;
+    }
+
+    if (results.length === 1) {
+        hideCreatorResultsDropdown();
+        if (input) input.value = '';
+        filterByCreator(results[0].id, results[0].name || results[0].username || 'Creator');
+        return;
+    }
+
+    renderCreatorResultsDropdown(results);
 }
 
 function clearCreatorFilter(reload = true) {
@@ -1695,9 +1836,9 @@ let delegatesInitialized = false;
 let modalEventsAttached = false;
 
 function initView() {
-    jaNsfwEnabled = getSetting('janitoraiNsfw') === true;
+    jaContentMode = parseJaContentMode(getSetting('janitoraiNsfw'));
 
-    // Seed checkboxes from state every init: the flags survive a provider switch but the markup is rebuilt.
+    // Seed checkboxes & range inputs from state every init: flags survive a provider switch while markup is rebuilt.
     for (const [id, value] of [
         ['janitoraiFilterHideOwned', jaFilterHideOwned],
         ['janitoraiFilterHidePossible', jaFilterHidePossible],
@@ -1706,6 +1847,10 @@ function initView() {
         const el = document.getElementById(id);
         if (el) el.checked = value;
     }
+    const minTokEl = document.getElementById('janitoraiFilterMinTokens');
+    if (minTokEl) minTokEl.value = jaFilterMinTokens > 0 ? String(jaFilterMinTokens) : '';
+    const maxTokEl = document.getElementById('janitoraiFilterMaxTokens');
+    if (maxTokEl) maxTokEl.value = jaFilterMaxTokens > 0 ? String(jaFilterMaxTokens) : '';
     updateFiltersButton();
     // Tag filters survive a provider switch the same way; reseed their button too
     updateTagsButton();
@@ -1764,9 +1909,10 @@ function initView() {
         loadCharacters(true);
     });
 
+    // 3-state content mode toggle: SFW Only -> All -> NSFW Only -> SFW Only
     on('janitoraiNsfwToggle', 'click', () => {
-        jaNsfwEnabled = !jaNsfwEnabled;
-        setSetting('janitoraiNsfw', jaNsfwEnabled);
+        jaContentMode = jaContentMode === 'sfw' ? 'all' : jaContentMode === 'all' ? 'nsfw' : 'sfw';
+        setSetting('janitoraiNsfw', jaContentMode === 'all' ? true : jaContentMode === 'sfw' ? false : 'nsfw');
         updateNsfwToggle();
         loadCharacters(false);
     });
@@ -1783,7 +1929,24 @@ function initView() {
     on('janitoraiCreatorSearchBtn', 'click', doCreatorSearch);
     on('janitoraiCreatorSearchInput', 'keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); doCreatorSearch(); }
+        else if (e.key === 'Escape') { hideCreatorResultsDropdown(); }
     });
+    on('janitoraiCreatorSearchInput', 'input', (e) => {
+        if (!e.target.value.trim()) hideCreatorResultsDropdown();
+    });
+    const creatorResultsEl = document.getElementById('janitoraiCreatorResults');
+    if (creatorResultsEl) {
+        creatorResultsEl.addEventListener('click', (e) => {
+            const row = e.target.closest('.janitorai-creator-result');
+            if (!row) return;
+            const id = row.dataset.creatorId;
+            const name = row.dataset.creatorName || 'Creator';
+            hideCreatorResultsDropdown();
+            const input = document.getElementById('janitoraiCreatorSearchInput');
+            if (input) input.value = '';
+            if (id) filterByCreator(id, name);
+        });
+    }
 
     // sort and user_id[] ride one request; guard against HAMPTER_SORTS (unknown = 400).
     on('janitoraiCreatorSortSelect', 'change', () => {
@@ -1838,6 +2001,7 @@ function initView() {
     on('janitoraiTagsClearBtn', 'click', () => {
         jaIncludeTags.clear();
         jaExcludeTags.clear();
+        jaSessionExcludeNames.clear();
         renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
         updateTagsButton();
         loadCharacters(false);
@@ -1868,19 +2032,112 @@ function initView() {
         loadCharacters(false);
     });
 
+    // Optional client-side Min/Max Token filters (paired with the auto-fetch top-up loop)
+    const applyTokenRange = () => {
+        const minEl = document.getElementById('janitoraiFilterMinTokens');
+        const maxEl = document.getElementById('janitoraiFilterMaxTokens');
+        const nextMin = Math.max(0, parseInt(minEl?.value || '', 10) || 0);
+        const nextMax = Math.max(0, parseInt(maxEl?.value || '', 10) || 0);
+        if (nextMin === jaFilterMinTokens && nextMax === jaFilterMaxTokens) return;
+        jaFilterMinTokens = nextMin;
+        jaFilterMaxTokens = nextMax;
+        updateFiltersButton();
+        loadCharacters(false);
+    };
+    for (const id of ['janitoraiFilterMinTokens', 'janitoraiFilterMaxTokens']) {
+        on(id, 'input', () => {
+            clearTimeout(_jaTokenFilterDebounce);
+            _jaTokenFilterDebounce = setTimeout(applyTokenRange, 400);
+        });
+        on(id, 'change', () => {
+            clearTimeout(_jaTokenFilterDebounce);
+            applyTokenRange();
+        });
+    }
+
     view._registerDropdownDismiss([
         { dropdownId: 'janitoraiTagsDropdown', buttonId: 'janitoraiTagsBtn' },
         { dropdownId: 'janitoraiFiltersDropdown', buttonId: 'janitoraiFiltersBtn' },
+        { dropdownId: 'janitoraiCreatorResults', buttonId: 'janitoraiCreatorSearchBtn' },
     ]);
 
-    // ── Preview modal ──
-    if (!modalEventsAttached) {
-        modalEventsAttached = true;
+    ensureModalEventsAttached();
+}
+
+function ensureModalEventsAttached() {
+    if (modalEventsAttached) return;
+    if (!document.getElementById('janitoraiCharModal')) return;
+    modalEventsAttached = true;
 
         const overlay = document.getElementById('janitoraiCharModal');
         BrowseView.wireTitleScroll(document.getElementById('janitoraiCharName'), overlay, overlay?.querySelector('.browse-char-modal'));
 
         on('janitoraiCharClose', 'click', () => closePreviewModal());
+
+        // Copy character URL button
+        on('janitoraiCopyUrlBtn', 'click', () => {
+            if (!jaSelectedChar) return;
+            const charId = jaSelectedChar.character_id || jaSelectedChar.id || '';
+            if (!charId) return;
+            const url = janitoraiCharacterUrl(charId, jaSelectedChar.name || 'Unknown');
+            copyTextToClipboard(url, 'Character URL copied');
+        });
+
+        // Clickable tag chips in preview modal (click = include, Shift+click = exclude)
+        const charTagsEl = document.getElementById('janitoraiCharTags');
+        if (charTagsEl) {
+            charTagsEl.addEventListener('click', async (e) => {
+                if (e.target.closest('.browse-tags-more')) return;
+                const chip = e.target.closest('.browse-tag[data-tag-name]');
+                if (!chip) return;
+                const tagName = chip.dataset.tagName || '';
+                if (!tagName) return;
+
+                let tagId = chip.dataset.tagId ? Number(chip.dataset.tagId) : null;
+                if (!tagId) {
+                    if (!jaTagCatalogue.length) await ensureTagCatalogue().catch(() => {});
+                    const key = tagKey(tagName);
+                    const match = jaTagCatalogue.find(t => tagKey(t.name) === key || tagKey(t.slug) === key);
+                    if (match) tagId = match.id;
+                }
+
+                if (e.shiftKey) {
+                    if (tagId) {
+                        jaIncludeTags.delete(tagId);
+                        jaExcludeTags.add(tagId);
+                    } else {
+                        jaSessionExcludeNames.add(tagKey(tagName));
+                    }
+                    updateTagsButton();
+                    renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
+                    closePreviewModal();
+                    if (jaMode === 'following') setMode('browse');
+                    loadCharacters(false);
+                    showToast(`Excluded tag "${tagName}"`, 'info');
+                    return;
+                }
+
+                if (tagId) {
+                    jaExcludeTags.delete(tagId);
+                    jaIncludeTags.add(tagId);
+                    updateTagsButton();
+                    renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
+                    closePreviewModal();
+                    if (jaMode === 'following') setMode('browse');
+                    loadCharacters(false);
+                    showToast(`Filtering by tag "${tagName}"`, 'info');
+                    return;
+                }
+
+                // Custom tag without catalogue ID: fall back to text search
+                closePreviewModal();
+                if (jaMode === 'following') setMode('browse');
+                const searchInput = document.getElementById('janitoraiSearchInput');
+                if (searchInput) searchInput.value = tagName;
+                doSearch();
+                showToast(`Searching for "${tagName}"`, 'info');
+            });
+        }
 
         const creatorLink = document.getElementById('janitoraiCharCreator');
         if (creatorLink) {
@@ -1902,7 +2159,10 @@ function initView() {
                 if (isMobileMode()) return;
                 e.stopPropagation();
                 if (!avatar.src || avatar.src.endsWith('/img/ai4.png')) return;
-                BrowseView.openAvatarViewer(avatar.src);
+                const fullUrl = (jaSelectedChar && resolveJanitoraiAvatarUrl(jaSelectedChar._detail || jaSelectedChar, { preferOriginal: true }))
+                    || avatar.dataset.full
+                    || avatar.src;
+                BrowseView.openAvatarViewer(fullUrl, avatar.src);
             });
         }
 
@@ -1924,7 +2184,6 @@ function initView() {
 
         window.registerOverlay?.({ id: 'janitoraiCharModal', tier: 7, close: () => closePreviewModal() });
         window.registerOverlay?.({ id: 'janitoraiCreatorBanner', tier: 9, close: () => clearCreatorFilter() });
-    }
 }
 
 // ========================================
@@ -2089,6 +2348,13 @@ class JanitoraiBrowseView extends BrowseView {
                     <label class="filter-checkbox"><input type="checkbox" id="janitoraiFilterHidePossible"> <i class="fa-solid fa-check" style="color: #f0a500;"></i> Hide Possible Matches</label>
                     <div class="dropdown-section-title">Definitions:</div>
                     <label class="filter-checkbox" title="Creators who turn off proxy access make a locked definition unrecoverable by the normal extraction."><input type="checkbox" id="janitoraiFilterHideNoProxy"> <i class="fa-solid fa-lock"></i> Hide No-Proxy Characters</label>
+                    <div class="dropdown-section-title">Tokens:</div>
+                    <div class="janitorai-token-range-row">
+                        <label for="janitoraiFilterMinTokens">Min</label>
+                        <input type="number" id="janitoraiFilterMinTokens" class="glass-input janitorai-token-num" min="0" step="100" placeholder="Any" title="Minimum total tokens (client-filtered)">
+                        <label for="janitoraiFilterMaxTokens">Max</label>
+                        <input type="number" id="janitoraiFilterMaxTokens" class="glass-input janitorai-token-num" min="0" step="500" placeholder="Any" title="Maximum total tokens (client-filtered)">
+                    </div>
                 </div>
             </div>
 
@@ -2118,7 +2384,7 @@ class JanitoraiBrowseView extends BrowseView {
                             <i class="fa-solid fa-arrow-right"></i>
                         </button>
                     </div>
-                    <div class="browse-creator-search">
+                    <div class="browse-creator-search" style="position: relative;">
                         <div class="browse-creator-search-wrapper">
                             <i class="fa-solid fa-user-pen"></i>
                             <input type="search" id="janitoraiCreatorSearchInput" placeholder="Creator name or profile URL..." autocomplete="one-time-code">
@@ -2126,6 +2392,7 @@ class JanitoraiBrowseView extends BrowseView {
                                 <i class="fa-solid fa-arrow-right"></i>
                             </button>
                         </div>
+                        <div id="janitoraiCreatorResults" class="janitorai-creator-dropdown hidden"></div>
                     </div>
                 </div>
 
@@ -2201,6 +2468,9 @@ class JanitoraiBrowseView extends BrowseView {
                     </div>
                 </div>
                 <div class="modal-controls">
+                    <button id="janitoraiCopyUrlBtn" class="action-btn secondary icon-only" title="Copy character URL">
+                        <i class="fa-solid fa-link"></i>
+                    </button>
                     <a id="janitoraiOpenInBrowserBtn" href="#" target="_blank" class="action-btn secondary" title="Open on JanitorAI">
                         <i class="fa-solid fa-external-link"></i> Open
                     </a>

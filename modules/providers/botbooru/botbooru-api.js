@@ -8,7 +8,8 @@
 // (the first direct attempt rejects, the origin is cached, ST's /proxy/
 // carries everything after; Authorization survives the proxy).
 
-import { fetchWithProxy as _rawFetchWithProxy, CL_HELPER_PLUGIN_BASE, readJsonClassified } from '../provider-utils.js';
+import CoreAPI from '../../core-api.js';
+import { CL_HELPER_PLUGIN_BASE, readJsonClassified, proxyEncode, classifyErrorPage } from '../provider-utils.js';
 
 // ========================================
 // CONSTANTS
@@ -83,8 +84,185 @@ async function probeClHelper() {
     return _clHelperProbe;
 }
 
-/** fetchWithProxy, signature-compatible, reroutes authed requests via cl-helper under basic auth. @param {string} url @param {Object} [opts] @returns {Promise<Response>} */
-export async function fetchWithProxy(url, opts = {}) {
+// ========================================
+// HOST-WIDE RATE LIMITER & COOLDOWN CIRCUIT-BREAKER (Issue #58)
+// ========================================
+// BotBooru enforces a strict 30 downloads/min quota on /download/png/* and
+// /download/json/* as well as overall API pacing. All BotBooru traffic shares
+// a coordinated two-lane scheduler and a single host-wide 429 cooldown window
+// so queued requests and thumbnails pause together instead of hammering 429s.
+
+let _bbCooldownUntil = 0;
+let _bbConsecutive429 = 0;
+let _bbLastRateLimitToastAt = 0;
+
+/**
+ * Remaining milliseconds in the shared BotBooru 429 cooldown window.
+ * @returns {number}
+ */
+export function getBotbooruCooldownRemainingMs() {
+    return Math.max(0, _bbCooldownUntil - Date.now());
+}
+
+/**
+ * Advance the shared BotBooru cooldown window after a 429 / rate-limit signal.
+ * Used by both the API/download scheduler and the thumbnail image queue.
+ * @param {number|null|undefined} [retryAfterSec] - Retry-After duration in seconds
+ * @returns {number} computed wait duration in milliseconds
+ */
+export function notifyBotbooruRateLimit(retryAfterSec) {
+    let waitMs;
+    if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+        waitMs = Math.max(3000, Math.min(120000, Math.ceil(retryAfterSec * 1000)));
+    } else {
+        // Exponential fallback: 10s -> 20s -> 40s
+        waitMs = 10000 * Math.pow(2, Math.min(_bbConsecutive429, 2));
+    }
+    _bbConsecutive429++;
+    const now = Date.now();
+    _bbCooldownUntil = Math.max(_bbCooldownUntil, now + waitMs);
+
+    if (now - _bbLastRateLimitToastAt > 6000) {
+        _bbLastRateLimitToastAt = now;
+        const secs = Math.max(1, Math.ceil((_bbCooldownUntil - now) / 1000));
+        CoreAPI.showToast?.(`BotBooru rate limited — waiting ${secs}s...`, 'warning');
+    }
+    return waitMs;
+}
+
+const BB_LANES = {
+    // /download/png/* and /download/json/*: 1 concurrent, >=3.5s spacing (~17/min max)
+    download: { concurrency: 1, minSpacingMs: 3500, active: 0, lastDispatchAt: 0, queue: [], timer: 0 },
+    // /posts/, /post/, /api/users/, /tags/, etc.: 2 concurrent, >=350ms spacing
+    api:      { concurrency: 2, minSpacingMs: 350,  active: 0, lastDispatchAt: 0, queue: [], timer: 0 },
+};
+
+function isDownloadUrl(url) {
+    return /\/download\/(png|json)\//i.test(String(url || ''));
+}
+
+function makeAbortError() {
+    const err = new Error('The operation was aborted.');
+    err.name = 'AbortError';
+    return err;
+}
+
+function _pumpLane(lane) {
+    while (lane.active < lane.concurrency && lane.queue.length > 0) {
+        // Drop aborted tasks up front without consuming spacing
+        if (lane.queue[0].signal?.aborted) {
+            const skipped = lane.queue.shift();
+            skipped.reject(makeAbortError());
+            continue;
+        }
+
+        const cooldownWait = getBotbooruCooldownRemainingMs();
+        const spacingWait = Math.max(0, lane.minSpacingMs - (Date.now() - lane.lastDispatchAt));
+        const waitMs = Math.max(cooldownWait, spacingWait);
+        if (waitMs > 0) {
+            if (!lane.timer) {
+                lane.timer = setTimeout(() => {
+                    lane.timer = 0;
+                    _pumpLane(lane);
+                }, waitMs + 15);
+            }
+            return;
+        }
+
+        const item = lane.queue.shift();
+        if (item.signal?.aborted) {
+            item.reject(makeAbortError());
+            continue;
+        }
+
+        lane.active++;
+        lane.lastDispatchAt = Date.now();
+        Promise.resolve()
+            .then(() => item.task())
+            .then(item.resolve, item.reject)
+            .finally(() => {
+                lane.active--;
+                _pumpLane(lane);
+            });
+    }
+}
+
+function scheduleBotbooruRequest(laneKey, task, signal) {
+    if (signal?.aborted) return Promise.reject(makeAbortError());
+    const lane = BB_LANES[laneKey] || BB_LANES.api;
+    return new Promise((resolve, reject) => {
+        lane.queue.push({ task, resolve, reject, signal });
+        _pumpLane(lane);
+    });
+}
+
+function parseRetryAfterSeconds(resp, bodyText = '') {
+    const raw = resp?.headers?.get?.('Retry-After');
+    if (raw) {
+        const trimmed = raw.trim();
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+            const sec = parseFloat(trimmed);
+            if (Number.isFinite(sec) && sec > 0) return sec;
+        } else {
+            const ts = Date.parse(trimmed);
+            if (Number.isFinite(ts)) {
+                const sec = Math.ceil((ts - Date.now()) / 1000);
+                if (sec > 0) return sec;
+            }
+        }
+    }
+    if (bodyText) {
+        try {
+            const j = JSON.parse(bodyText);
+            const ra = Number(j?.retry_after ?? j?.retryAfter);
+            if (Number.isFinite(ra) && ra > 0) return ra;
+        } catch { /* not JSON */ }
+    }
+    return null;
+}
+
+function makeRateLimitError(waitMs, detail = '') {
+    const secs = Math.max(1, Math.ceil((waitMs || 10000) / 1000));
+    const snippet = (detail || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 150);
+    const err = new Error(`BotBooru rate limited (HTTP 429 — retry in ${secs}s)${snippet ? ': ' + snippet : ''}`);
+    err.status = 429;
+    err.rateLimited = true;
+    err.retryAfterMs = waitMs || 10000;
+    err.classified = true;
+    err.bodySnippet = (detail || '').slice(0, 300);
+    return err;
+}
+
+function buildBotbooruHttpError(status, text) {
+    if (status === 500 && text.trim() === 'Internal Server Error') {
+        const err = new Error(`Your SillyTavern server could not reach ${BOTBOORU_BASE} (network, DNS, or VPN problem)`);
+        err.classified = true;
+        err.status = 500;
+        err.bodySnippet = text.slice(0, 300);
+        return err;
+    }
+    const pageMsg = classifyErrorPage(text, status);
+    let snippet = '';
+    if (!pageMsg && text) {
+        const t = text.trim();
+        try {
+            const j = JSON.parse(t);
+            const msg = j?.detail || j?.message || j?.error;
+            if (typeof msg === 'string' && msg) snippet = `: ${msg.slice(0, 200)}`;
+            else if (msg) snippet = `: ${JSON.stringify(msg).slice(0, 200)}`;
+        } catch {
+            snippet = `: ${t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)}`;
+        }
+    }
+    const err = new Error(pageMsg || `HTTP ${status}${snippet}`);
+    err.classified = true;
+    err.status = status;
+    err.bodySnippet = (text || '').slice(0, 300);
+    if (!pageMsg && (status === 401 || status === 403)) err.authFailed = true;
+    return err;
+}
+
+async function _executeBotbooruHttp(url, opts = {}) {
     const auth = opts.headers?.Authorization;
     if (auth && _apiRequest && url.startsWith(BOTBOORU_BASE)) {
         const { available, basicAuth } = await probeClHelper();
@@ -95,15 +273,61 @@ export async function fetchWithProxy(url, opts = {}) {
                 'X-CL-Botbooru-Auth': auth,
             };
             if (opts.body != null) headers['Content-Type'] = 'application/json';
-            const r = await _apiRequest(`${BOTBOORU_PROXY_BASE}${path}`, opts.method || 'GET', null, { headers, body: opts.body });
-            if (!r.ok) {
-                const detail = await r.text().catch(() => '');
-                throw new Error(`HTTP ${r.status}${detail ? ': ' + detail.slice(0, 200) : ''}`);
-            }
-            return r;
+            const fetchOpts = { headers, body: opts.body };
+            if (opts.signal) fetchOpts.signal = opts.signal;
+            return _apiRequest(`${BOTBOORU_PROXY_BASE}${path}`, opts.method || 'GET', null, fetchOpts);
         }
     }
-    return _rawFetchWithProxy(url, opts);
+    // BotBooru sends no CORS headers; ride ST's /proxy/ directly so we retain full
+    // Response headers (including Retry-After on HTTP 429) for the shared rate limiter.
+    try {
+        return await fetch(`/proxy/${proxyEncode(url)}`, opts);
+    } catch (e) {
+        if (e?.name === 'AbortError') throw e;
+        const err = new Error('Could not reach your SillyTavern server (connection dropped or ST is not running)');
+        err.classified = true;
+        err.status = null;
+        err.bodySnippet = '';
+        throw err;
+    }
+}
+
+/**
+ * Rate-limited BotBooru fetch with shared 429 cooldown, Retry-After backoff,
+ * automatic retry (up to 2x for idempotent GETs), and cl-helper basic-auth reroute.
+ * @param {string} url
+ * @param {Object} [opts]
+ * @returns {Promise<Response>}
+ */
+export async function fetchWithProxy(url, opts = {}) {
+    const laneKey = isDownloadUrl(url) ? 'download' : 'api';
+    const method = (opts.method || 'GET').toUpperCase();
+    const maxRetries = method === 'GET' ? 2 : 0;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const resp = await scheduleBotbooruRequest(laneKey, () => _executeBotbooruHttp(url, opts), opts.signal);
+
+        if (resp.status === 429) {
+            const text = await resp.text().catch(() => '');
+            const retryAfterSec = parseRetryAfterSeconds(resp, text);
+            const waitMs = notifyBotbooruRateLimit(retryAfterSec);
+            if (attempt < maxRetries && !opts.signal?.aborted) {
+                debugLog(`[Botbooru] 429 on ${url} (attempt ${attempt + 1}/${maxRetries + 1}), retrying after ${Math.ceil(waitMs / 1000)}s`);
+                continue;
+            }
+            throw makeRateLimitError(waitMs, text);
+        }
+
+        if (!resp.ok) {
+            const text = await resp.text().catch(() => '');
+            throw buildBotbooruHttpError(resp.status, text);
+        }
+
+        _bbConsecutive429 = 0;
+        return resp;
+    }
+
+    throw makeRateLimitError(10000);
 }
 
 // ========================================
@@ -185,6 +409,7 @@ export async function fetchBotbooruPost(id) {
         botbooruPostCache.set(id, { value: post, time: Date.now() });
         return post;
     } catch (e) {
+        if (e?.status === 429 || e?.rateLimited) throw e;
         debugLog('[Botbooru] post fetch failed:', id, e.message);
         return null;
     }
@@ -207,6 +432,7 @@ export async function fetchBotbooruCard(id) {
         if (!card?.data?.name) return null;
         return card;
     } catch (e) {
+        if (e?.status === 429 || e?.rateLimited) throw e;
         debugLog('[Botbooru] card json fetch failed:', id, e.message);
         return null;
     }
@@ -307,6 +533,7 @@ export async function fetchBotbooruUser(id, opts = {}) {
         if (Array.isArray(user.uploads)) user.uploads.forEach(normalizeBotbooruPostTags);
         return user;
     } catch (e) {
+        if (e?.status === 429 || e?.rateLimited) throw e;
         debugLog('[Botbooru] user fetch failed:', id, e.message);
         return null;
     }

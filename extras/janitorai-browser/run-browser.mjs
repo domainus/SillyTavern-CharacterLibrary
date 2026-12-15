@@ -17,6 +17,9 @@
  *   PROFILE=<path>     profile dir (default: ./.janitorai-profile next to this script)
  *   BROWSER=<path>     explicit browser binary
  *   ADVERTISE_HOST=<ip>  address to print as the one to paste, for containers (see compose.yaml)
+ *   CL_BROWSER_GPU=software  disable Linux hardware GPU flags even when /dev/dri exists
+ *   CL_BROWSER_NO_SANDBOX=1  pass --no-sandbox and --disable-dev-shm-usage
+ *   CL_BROWSER_ARGS=<flags>  extra whitespace-separated Chrome flags
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -111,12 +114,48 @@ async function freePort() {
     });
 }
 
+function extraBrowserArgs() {
+    const raw = (process.env.CL_BROWSER_ARGS || '').trim();
+    return raw ? raw.split(/\s+/).filter(Boolean) : [];
+}
+
+function sandboxBrowserFlags() {
+    if (process.platform === 'linux') {
+        const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+        let inContainer = false;
+        try { inContainer = fs.existsSync('/.dockerenv'); } catch {}
+        if (isRoot || inContainer || process.env.CL_BROWSER_NO_SANDBOX === '1') {
+            return ['--no-sandbox', '--disable-dev-shm-usage'];
+        }
+        return [];
+    }
+    return process.env.CL_BROWSER_NO_SANDBOX === '1' ? ['--no-sandbox', '--disable-dev-shm-usage'] : [];
+}
+
+function linuxGpuFlags(extra) {
+    if (process.platform !== 'linux') return [];
+    const out = ['--ignore-gpu-blocklist', '--enable-unsafe-swiftshader'];
+    let hasDri = false;
+    try { hasDri = fs.existsSync('/dev/dri'); } catch {}
+    if (hasDri && process.env.CL_BROWSER_GPU !== 'software') {
+        const hasFlagPrefix = (prefix) => extra.some(a => a === prefix || a.startsWith(prefix + '='));
+        if (!hasFlagPrefix('--enable-features')) {
+            out.push('--enable-features=AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoEncoder');
+        }
+        if (!hasFlagPrefix('--use-gl')) out.push('--use-gl=angle');
+        if (!hasFlagPrefix('--use-angle')) out.push('--use-angle=vulkan');
+    }
+    return out;
+}
+
 async function probeUserAgent() {
     const probePort = await freePort();
     const probeProfile = path.join(os.tmpdir(), `cl-ua-probe-${process.pid}-${probePort}`);
     const proc = spawn(BROWSER, [
         '--headless=new', `--remote-debugging-port=${probePort}`,
-        `--user-data-dir=${probeProfile}`, '--no-first-run', 'about:blank',
+        `--user-data-dir=${probeProfile}`, '--no-first-run',
+        ...sandboxBrowserFlags(),
+        'about:blank',
     ], { stdio: 'ignore' });
 
     let exited = false;
@@ -214,6 +253,7 @@ if (probed) {
     console.log('FAILED (will run with the default UA)');
 }
 
+const extraArgs = extraBrowserArgs();
 const flags = [
     '--headless=new',
     `--remote-debugging-port=${CHROME_PORT}`,
@@ -225,6 +265,9 @@ const flags = [
     '--password-store=basic',
     '--use-mock-keychain',
     '--window-size=1280,900',
+    ...sandboxBrowserFlags(),
+    ...linuxGpuFlags(extraArgs),
+    ...extraArgs,
 ];
 if (ua) flags.push(`--user-agent=${ua}`);
 
@@ -233,11 +276,18 @@ console.log(`profile : ${PROFILE}`);
 console.log(`user-agent: ${ua || '(browser default, the UA probe did not answer)'}`);
 
 const child = spawn(BROWSER, [...flags, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+let stderrTail = '';
 child.stderr.on('data', (d) => {
     const s = String(d);
+    stderrTail += s;
+    if (stderrTail.length > 2048) stderrTail = stderrTail.slice(-2048);
     if (/error|fatal/i.test(s) && !/WebGL|gcm|GCM|DEPRECATED_ENDPOINT|stun|dbus|D-Bus|Vulkan|gpu/i.test(s)) process.stderr.write(s);
 });
-child.on('exit', (code) => { console.error(`\nbrowser exited (${code})`); process.exit(code ?? 1); });
+child.on('exit', (code) => {
+    console.error(`\nbrowser exited (${code})`);
+    if (stderrTail.trim()) console.error(`last stderr:\n${stderrTail.trim()}`);
+    process.exit(code ?? 1);
+});
 child.once('error', (e) => { console.error(`could not launch ${BROWSER}: ${e.message}`); process.exit(1); });
 
 const relay = startRelay();
