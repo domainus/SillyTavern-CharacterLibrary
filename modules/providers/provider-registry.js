@@ -1,6 +1,7 @@
 // Provider Registry - manages external source providers for the Online tab
 
 import { invalidateSharedBaseLookup } from './browse-view.js';
+import { hasOnlineLorebooks, openOnlineLorebooksModal } from './online-lorebooks.js';
 
 /** @type {Map<string, import('./provider-interface.js').ProviderBase>} */
 const providers = new Map();
@@ -179,6 +180,17 @@ export async function activateProvider(providerId, container, filterContainer) {
             const filterHtml = provider.renderFilterBar();
             filterContainer.innerHTML = filterHtml || '';
             filterContainer.dataset.renderedProvider = providerId;
+        }
+        // Inject Online Lorebooks button for providers with a standalone Lorebooks catalog
+        if (hasOnlineLorebooks(providerId) && !filterContainer.querySelector('#providerLorebooksBtn')) {
+            const lbBtn = document.createElement('button');
+            lbBtn.type = 'button';
+            lbBtn.id = 'providerLorebooksBtn';
+            lbBtn.className = 'glass-btn browse-lorebooks-btn';
+            lbBtn.title = `Browse & import ${provider.name} Lorebooks`;
+            lbBtn.innerHTML = '<i class="fa-solid fa-book-atlas"></i><span>Lorebooks</span>';
+            lbBtn.addEventListener('click', () => openOnlineLorebooksModal(providerId));
+            filterContainer.appendChild(lbBtn);
         }
     }
 

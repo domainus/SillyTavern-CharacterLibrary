@@ -38,6 +38,362 @@ let pendingAvatarPreviewUrl = null;
 let showFavoritesOnly = false;
 
 // ========================================
+// TAG UTILS & SILLYTAVERN NATIVE TAG SYNC
+// ========================================
+
+let _tagUtilsMod = null;
+let _tagUtilsLoadPromise = null;
+
+function ensureTagUtilsLoaded() {
+    if (_tagUtilsMod) return Promise.resolve(_tagUtilsMod);
+    if (window.TagUtils) {
+        _tagUtilsMod = window.TagUtils;
+        return Promise.resolve(_tagUtilsMod);
+    }
+    if (!_tagUtilsLoadPromise) {
+        _tagUtilsLoadPromise = import('../modules/tag-utils.js')
+            .then(mod => {
+                _tagUtilsMod = mod;
+                window.TagUtils = window.TagUtils || mod;
+                return mod;
+            })
+            .catch(err => {
+                console.warn('[TagUtils] Failed to load ../modules/tag-utils.js:', err);
+                _tagUtilsLoadPromise = null;
+                return null;
+            });
+    }
+    return _tagUtilsLoadPromise;
+}
+
+// Kick off preload immediately so synchronous search/filter paths have it ready before user input
+ensureTagUtilsLoaded();
+
+function _getTagUtils() {
+    return _tagUtilsMod || window.TagUtils || null;
+}
+
+function _hasWildcard(pattern) {
+    const tu = _getTagUtils();
+    if (tu?.hasWildcard) return tu.hasWildcard(pattern);
+    return typeof pattern === 'string' && (pattern.includes('*') || pattern.includes('?'));
+}
+
+function _matchesWildcard(value, pattern) {
+    const tu = _getTagUtils();
+    if (tu?.matchesWildcard) return tu.matchesWildcard(value, pattern);
+    const v = String(value ?? '').trim().toLowerCase();
+    const p = String(pattern ?? '').trim().toLowerCase();
+    if (!v || !p) return false;
+    if (!_hasWildcard(p)) return v.includes(p);
+    const re = new RegExp('^#?' + p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+    return re.test(v);
+}
+
+function _characterMatchesTagPattern(tagsArray, pattern) {
+    const tu = _getTagUtils();
+    if (tu?.characterMatchesTagPattern) return tu.characterMatchesTagPattern(tagsArray, pattern);
+    return Array.isArray(tagsArray) && tagsArray.some(t => _matchesWildcard(t, pattern));
+}
+
+function _getMergedCharacterTags(char, stTags, stTagMap) {
+    const tu = _getTagUtils();
+    if (tu?.getMergedCharacterTags) return tu.getMergedCharacterTags(char, stTags, stTagMap);
+    return getTags(char);
+}
+
+// SillyTavern native tags & tag_map state
+let stNativeTags = [];
+let stNativeTagMap = {};
+
+async function loadStNativeTags() {
+    try {
+        const st = await fetchStSettings();
+        if (st?.settings) {
+            stNativeTags = Array.isArray(st.settings.tags) ? st.settings.tags : [];
+            stNativeTagMap = (st.settings.tag_map && typeof st.settings.tag_map === 'object') ? st.settings.tag_map : {};
+            return { tags: stNativeTags, tag_map: stNativeTagMap };
+        }
+    } catch (e) {
+        debugLog('[ST Tag Sync] /settings/get failed, trying host context:', e?.message || e);
+    }
+
+    try {
+        const ctx = getSTContext();
+        if (ctx) {
+            stNativeTags = Array.isArray(ctx.tags) ? ctx.tags : [];
+            const tm = ctx.tagMap || ctx.tag_map;
+            stNativeTagMap = (tm && typeof tm === 'object') ? tm : {};
+            return { tags: stNativeTags, tag_map: stNativeTagMap };
+        }
+    } catch (e) {
+        debugLog('[ST Tag Sync] Host context fallback failed:', e?.message || e);
+    }
+
+    return { tags: stNativeTags, tag_map: stNativeTagMap };
+}
+
+function getEffectiveTags(char) {
+    if (!char) return [];
+    if (getSetting('syncReadStTags')) {
+        return _getMergedCharacterTags(char, stNativeTags, stNativeTagMap);
+    }
+    return getTags(char);
+}
+
+function refreshTagIndexAndDisplay() {
+    const allTags = new Map();
+    for (const c of allCharacters) {
+        if (!c) continue;
+        const tags = getEffectiveTags(c);
+        c._tagsLower = tags.length > 0 ? tags.join(' ').toLowerCase() : '';
+        for (const t of tags) {
+            allTags.set(t, (allTags.get(t) || 0) + 1);
+        }
+    }
+    populateTagFilter(allTags);
+    if ((getCurrentView() || 'characters') === 'characters') {
+        performSearch();
+    }
+    if (activeChar && isEditLocked) {
+        renderSidebarTags(getEffectiveTags(activeChar), false);
+    }
+}
+
+async function pushCardTagsToSt(charactersToSync = null, { interactive = true } = {}) {
+    const tu = await ensureTagUtilsLoaded();
+    if (!tu?.computeStTagPushPlan || !tu?.applyStTagPushPlan) {
+        if (interactive) showToast('Tag utilities module unavailable', 'error');
+        return false;
+    }
+
+    const st = await fetchStSettings();
+    if (!st?.settings) {
+        if (interactive) showToast('Could not read SillyTavern settings', 'error');
+        return false;
+    }
+
+    const currentStTags = Array.isArray(st.settings.tags) ? st.settings.tags : [];
+    const currentStTagMap = (st.settings.tag_map && typeof st.settings.tag_map === 'object') ? st.settings.tag_map : {};
+    const targetChars = Array.isArray(charactersToSync) ? charactersToSync : allCharacters;
+
+    const plan = tu.computeStTagPushPlan(targetChars, currentStTags, currentStTagMap);
+    if (plan.totalLinksAdded === 0 && plan.newTags.length === 0) {
+        if (interactive) showToast('All card tags are already synced to SillyTavern', 'info');
+        return true;
+    }
+
+    if (interactive) {
+        const confirmed = await showConfirm({
+            title: 'Push Card Tags → SillyTavern',
+            message: `Push ${plan.totalLinksAdded.toLocaleString()} tag link(s) across ${plan.affectedCharacters.toLocaleString()} character(s) to SillyTavern?`,
+            confirmLabel: 'Push Tags',
+            content: [
+                {
+                    type: 'stats',
+                    items: [
+                        { icon: 'fa-solid fa-users', label: 'characters', value: plan.affectedCharacters.toLocaleString() },
+                        { icon: 'fa-solid fa-tags', label: 'new ST tags', value: plan.newTags.length.toLocaleString() },
+                        { icon: 'fa-solid fa-link', label: 'links added', value: plan.totalLinksAdded.toLocaleString() },
+                    ],
+                },
+                { type: 'note', text: 'Non-destructive: existing SillyTavern tags and assignments are preserved.' },
+            ],
+        });
+        if (!confirmed) return false;
+    }
+
+    const { tags: nextTags, tag_map: nextTagMap } = tu.applyStTagPushPlan(currentStTags, currentStTagMap, plan);
+    const updatedSettings = { ...st.settings, tags: nextTags, tag_map: nextTagMap };
+
+    const saveResp = await apiRequest('/settings/save', 'POST', updatedSettings);
+    if (!saveResp.ok) {
+        if (interactive) showToast(`Failed to save SillyTavern settings (${saveResp.status})`, 'error');
+        return false;
+    }
+
+    stNativeTags = nextTags;
+    stNativeTagMap = nextTagMap;
+
+    // Keep live SillyTavern context in sync when embedded or opened from ST
+    try {
+        const ctx = getSTContext();
+        if (ctx) {
+            if (Array.isArray(ctx.tags)) {
+                ctx.tags.splice(0, ctx.tags.length, ...nextTags.map(t => ({ ...t })));
+            }
+            if (ctx.tagMap && typeof ctx.tagMap === 'object') {
+                for (const [av, ids] of Object.entries(nextTagMap)) {
+                    ctx.tagMap[av] = [...ids];
+                }
+            }
+            if (ctx.tag_map && typeof ctx.tag_map === 'object') {
+                for (const [av, ids] of Object.entries(nextTagMap)) {
+                    ctx.tag_map[av] = [...ids];
+                }
+            }
+            if (typeof ctx.saveSettingsDebounced === 'function') {
+                ctx.saveSettingsDebounced();
+            }
+        }
+    } catch (e) {
+        debugLog('[ST Tag Sync] Live ST context update skipped:', e?.message || e);
+    }
+
+    if (interactive) {
+        showToast(
+            `Pushed ${plan.totalLinksAdded} tag link(s) (${plan.newTags.length} new tag(s)) across ${plan.affectedCharacters} character(s) to SillyTavern`,
+            'success'
+        );
+    }
+    if (getSetting('syncReadStTags')) {
+        refreshTagIndexAndDisplay();
+    }
+    return true;
+}
+
+async function pullStTagsToCards() {
+    const tu = await ensureTagUtilsLoaded();
+    if (!tu?.computeStTagPullPlan) {
+        showToast('Tag utilities module unavailable', 'error');
+        return;
+    }
+
+    await loadStNativeTags();
+    const plan = tu.computeStTagPullPlan(allCharacters, stNativeTags, stNativeTagMap);
+    if (plan.length === 0) {
+        showToast('All SillyTavern native tags are already embedded in your character cards', 'info');
+        return;
+    }
+
+    const totalTags = plan.reduce((sum, item) => sum + item.addedTags.length, 0);
+    const confirmed = await showConfirm({
+        title: 'Pull SillyTavern Tags → Cards',
+        message: `Embed ${totalTags.toLocaleString()} SillyTavern tag(s) into ${plan.length.toLocaleString()} character card(s)?`,
+        confirmLabel: 'Pull Tags into Cards',
+        content: [
+            {
+                type: 'stats',
+                items: [
+                    { icon: 'fa-solid fa-users', label: 'cards updated', value: plan.length.toLocaleString() },
+                    { icon: 'fa-solid fa-tags', label: 'tags added', value: totalTags.toLocaleString() },
+                ],
+            },
+            { type: 'note', text: 'Non-destructive: existing embedded card tags are preserved.' },
+        ],
+    });
+    if (!confirmed) return;
+
+    showToast(`Pulling SillyTavern tags into ${plan.length} card(s)...`, 'info');
+    let done = 0;
+    let failed = 0;
+
+    for (const item of plan) {
+        const char = allCharacters.find(c => c.avatar === item.avatar);
+        if (!char) continue;
+        try {
+            const res = await writeCardFields(char, { tags: item.mergedTags }, { surgical: true });
+            if (res?.ok) done++;
+            else failed++;
+        } catch (err) {
+            console.warn('[ST Tag Sync] Pull write failed for:', item.avatar, err);
+            failed++;
+        }
+    }
+
+    await fetchCharacters(true);
+    if ((getCurrentView() || 'characters') === 'characters') performSearch();
+
+    if (failed === 0) {
+        showToast(`Pulled SillyTavern tags into ${done} character card(s)`, 'success');
+    } else {
+        showToast(`Pulled tags into ${done} card(s), ${failed} failed`, 'warning');
+    }
+}
+
+function maybeAutoSyncCharTagsToSt(char) {
+    if (!getSetting('autoSyncTagsToSt') || !char?.avatar) return;
+    pushCardTagsToSt([char], { interactive: false }).catch(err => {
+        console.warn('[ST Tag Sync] Auto-push failed:', err?.message || err);
+    });
+}
+
+// ========================================
+// CARD FILE OPS (Duplicate Card & Update from File)
+// ========================================
+
+function getCardFileOpsDeps() {
+    return {
+        apiRequest,
+        showToast,
+        escapeHtml,
+        hydrateCharacter,
+        writeCardFields,
+        createVersionSnapshot: async (char, labelOrSource = 'update-file', opts = {}) => {
+            if (typeof window.autoSnapshotBeforeChange === 'function') {
+                return await window.autoSnapshotBeforeChange(char, labelOrSource, opts);
+            }
+        },
+        fetchAndAddCharacter,
+        reloadCharacters: async (force = true) => {
+            await fetchCharacters(force);
+            if ((getCurrentView() || 'characters') === 'characters') performSearch();
+        },
+        refreshCharacter: async (charOrAvatar) => {
+            const avatar = typeof charOrAvatar === 'string' ? charOrAvatar : charOrAvatar?.avatar;
+            if (!avatar) return;
+            bumpAvatarCacheBust(avatar);
+            notifySTCharacterEdited(avatar);
+            await fetchCharacters(true);
+            const fresh = allCharacters.find(c => c.avatar === avatar);
+            if (fresh && activeChar && activeChar.avatar === avatar) {
+                activeChar = fresh;
+                await hydrateCharacter(fresh);
+                refreshModalDisplay();
+                const heroImg = document.getElementById('modalImage');
+                if (heroImg) heroImg.src = getCharacterAvatarUrl(avatar);
+            }
+            if ((getCurrentView() || 'characters') === 'characters') performSearch();
+        },
+        openCharacterModal: openModal,
+        generateGalleryId,
+        sanitizeFolderName,
+        getSetting,
+        getCSRFToken,
+        getCharacterAvatarUrl,
+        getCharacterGalleryInfo,
+        bumpAvatarCacheBust,
+        embedCharacterDataInPng,
+        performSearch,
+    };
+}
+
+async function duplicateCharacterCard(char) {
+    if (!char) return;
+    try {
+        const mod = await import('../modules/card-file-ops.js');
+        return await mod.openDuplicateCardModal(char, getCardFileOpsDeps());
+    } catch (err) {
+        console.error('[CardFileOps] Failed to open Duplicate Card modal:', err);
+        showToast('Could not open Duplicate Card dialog', 'error');
+    }
+}
+
+async function updateCharacterFromFile(char) {
+    if (!char) return;
+    try {
+        const mod = await import('../modules/card-file-ops.js');
+        return await mod.openUpdateFromFileModal(char, getCardFileOpsDeps());
+    } catch (err) {
+        console.error('[CardFileOps] Failed to open Update from File modal:', err);
+        showToast('Could not open Update from File dialog', 'error');
+    }
+}
+
+window.duplicateCharacterCard = duplicateCharacterCard;
+window.updateCharacterFromFile = updateCharacterFromFile;
+
+// ========================================
 // SCROLLBAR AUTO-HIDE
 // ========================================
 
@@ -496,7 +852,7 @@ function prepareCharacterKeys(chars) {
         c._lowerCreator = String(c.creator || c.data?.creator || '').toLowerCase();
         c._lowerListingName = (getListingNameFromExtensions(c) || '').toLowerCase();
         c._lowerTagline = getDisplayTagline(c).toLowerCase();
-        const tags = getTags(c);
+        const tags = getEffectiveTags(c);
         c._tagsLower = tags.length > 0 ? tags.join(' ').toLowerCase() : '';
         c._lowerNotes = String(c.creator_notes || c.data?.creator_notes || '').toLowerCase();
         // Pre-compute numeric timestamps for date sorting
@@ -564,6 +920,19 @@ const DEFAULT_SETTINGS = {
     botbooruUseTagWeights: false,
     ctCookie: null,
     ctAutoKeepAlive: true,
+    charavaultAppPassword: null,
+    charavaultGatewayUrl: null,
+    charavaultGatewayKey: null,
+    chubGatewayBaseUrl: null,
+    chubGatewayApiUrl: null,
+    chubGatewayGatewayUrl: null,
+    chubGatewayAvatarUrl: null,
+    chubGatewayKey: null,
+    chartavernGatewayBaseUrl: null,
+    chartavernGatewayApiUrl: null,
+    chartavernGatewaySiteUrl: null,
+    chartavernGatewayCdnUrl: null,
+    chartavernGatewayKey: null,
     civitaiApiKey: null,
     pixivCookie: null,
 
@@ -590,6 +959,10 @@ const DEFAULT_SETTINGS = {
     searchInTagline: false,
     tagIncludeMode: 'any',
     tagExcludeMode: 'all',
+
+    // ---- SillyTavern Native Tag Sync ----
+    syncReadStTags: false,
+    autoSyncTagsToSt: false,
 
     // ---- Duplicate Detection ----
     duplicateMinScore: 35,
@@ -1925,6 +2298,27 @@ function setupSettingsModal() {
     const ctPluginBanner = document.getElementById('ctPluginBanner');
     const ctSettingsFields = document.getElementById('ctSettingsFields');
     const ctAutoKeepAliveCheckbox = document.getElementById('settingsCtAutoKeepAlive');
+    const charavaultAppPasswordInput = document.getElementById('settingsCharavaultAppPassword');
+    const toggleCharavaultAppPasswordVisibility = document.getElementById('toggleCharavaultAppPasswordVisibility');
+    const charavaultGatewayUrlInput = document.getElementById('settingsCharavaultGatewayUrl');
+    const charavaultGatewayKeyInput = document.getElementById('settingsCharavaultGatewayKey');
+    const toggleCharavaultGatewayKeyVisibility = document.getElementById('toggleCharavaultGatewayKeyVisibility');
+    const chubGatewayBaseUrlInput = document.getElementById('settingsChubGatewayBaseUrl');
+    const chubGatewayApiUrlInput = document.getElementById('settingsChubGatewayApiUrl');
+    const chubGatewayGatewayUrlInput = document.getElementById('settingsChubGatewayGatewayUrl');
+    const chubGatewayAvatarUrlInput = document.getElementById('settingsChubGatewayAvatarUrl');
+    const chubGatewayKeyInput = document.getElementById('settingsChubGatewayKey');
+    const toggleChubGatewayKeyVisibility = document.getElementById('toggleChubGatewayKeyVisibility');
+    const chartavernGatewayBaseUrlInput = document.getElementById('settingsChartavernGatewayBaseUrl');
+    const chartavernGatewayApiUrlInput = document.getElementById('settingsChartavernGatewayApiUrl');
+    const chartavernGatewaySiteUrlInput = document.getElementById('settingsChartavernGatewaySiteUrl');
+    const chartavernGatewayCdnUrlInput = document.getElementById('settingsChartavernGatewayCdnUrl');
+    const chartavernGatewayKeyInput = document.getElementById('settingsChartavernGatewayKey');
+    const toggleChartavernGatewayKeyVisibility = document.getElementById('toggleChartavernGatewayKeyVisibility');
+    const syncReadStTagsCheckbox = document.getElementById('settingsSyncReadStTags');
+    const autoSyncTagsToStCheckbox = document.getElementById('settingsAutoSyncTagsToSt');
+    const syncPushTagsToStBtn = document.getElementById('syncPushTagsToStBtn');
+    const syncPullTagsFromStBtn = document.getElementById('syncPullTagsFromStBtn');
     const wyvernEmailInput = document.getElementById('settingsWyvernEmail');
     const wyvernPasswordInput = document.getElementById('settingsWyvernPassword');
     const wyvernRememberCredsCheckbox = document.getElementById('settingsWyvernRememberCredentials');
@@ -2463,6 +2857,7 @@ function setupSettingsModal() {
         { id: 'saucepan', inputId: 'saucepanExcludeTagsInput', pillsId: 'saucepanExcludeTagsPills' },
         { id: 'botbooru', inputId: 'botbooruExcludeTagsInput', pillsId: 'botbooruExcludeTagsPills' },
         { id: 'janitorai', inputId: 'janitoraiExcludeTagsInput', pillsId: 'janitoraiExcludeTagsPills' },
+        { id: 'charavault', inputId: 'charavaultExcludeTagsInput', pillsId: 'charavaultExcludeTagsPills' },
     ];
 
     function renderExcludeTagPills(providerId, pillsId) {
@@ -2527,6 +2922,21 @@ function setupSettingsModal() {
         if (pygmalionRememberCredsCheckbox) pygmalionRememberCredsCheckbox.checked = getSetting('pygmalionRememberCredentials') || false;
         if (ctCookieInput) ctCookieInput.value = getSetting('ctCookie') || '';
         if (ctAutoKeepAliveCheckbox) ctAutoKeepAliveCheckbox.checked = getSetting('ctAutoKeepAlive') !== false;
+        if (charavaultAppPasswordInput) charavaultAppPasswordInput.value = getSetting('charavaultAppPassword') || '';
+        if (charavaultGatewayUrlInput) charavaultGatewayUrlInput.value = getSetting('charavaultGatewayUrl') || '';
+        if (charavaultGatewayKeyInput) charavaultGatewayKeyInput.value = getSetting('charavaultGatewayKey') || '';
+        if (chubGatewayBaseUrlInput) chubGatewayBaseUrlInput.value = getSetting('chubGatewayBaseUrl') || '';
+        if (chubGatewayApiUrlInput) chubGatewayApiUrlInput.value = getSetting('chubGatewayApiUrl') || '';
+        if (chubGatewayGatewayUrlInput) chubGatewayGatewayUrlInput.value = getSetting('chubGatewayGatewayUrl') || '';
+        if (chubGatewayAvatarUrlInput) chubGatewayAvatarUrlInput.value = getSetting('chubGatewayAvatarUrl') || '';
+        if (chubGatewayKeyInput) chubGatewayKeyInput.value = getSetting('chubGatewayKey') || '';
+        if (chartavernGatewayBaseUrlInput) chartavernGatewayBaseUrlInput.value = getSetting('chartavernGatewayBaseUrl') || '';
+        if (chartavernGatewayApiUrlInput) chartavernGatewayApiUrlInput.value = getSetting('chartavernGatewayApiUrl') || '';
+        if (chartavernGatewaySiteUrlInput) chartavernGatewaySiteUrlInput.value = getSetting('chartavernGatewaySiteUrl') || '';
+        if (chartavernGatewayCdnUrlInput) chartavernGatewayCdnUrlInput.value = getSetting('chartavernGatewayCdnUrl') || '';
+        if (chartavernGatewayKeyInput) chartavernGatewayKeyInput.value = getSetting('chartavernGatewayKey') || '';
+        if (syncReadStTagsCheckbox) syncReadStTagsCheckbox.checked = getSetting('syncReadStTags') === true;
+        if (autoSyncTagsToStCheckbox) autoSyncTagsToStCheckbox.checked = getSetting('autoSyncTagsToSt') === true;
         renderCtSessionTimer();
         if (wyvernEmailInput) wyvernEmailInput.value = getSetting('wyvernEmail') || '';
         if (wyvernPasswordInput) wyvernPasswordInput.value = getSetting('wyvernPassword') || '';
@@ -3296,6 +3706,56 @@ function setupSettingsModal() {
             toggleDatacatTokenVisibility.innerHTML = `<i class="fa-solid fa-eye${isPassword ? '-slash' : ''}"></i>`;
         };
     }
+
+    if (toggleCharavaultAppPasswordVisibility && charavaultAppPasswordInput) {
+        toggleCharavaultAppPasswordVisibility.onclick = () => {
+            const isPassword = charavaultAppPasswordInput.type === 'password';
+            charavaultAppPasswordInput.type = isPassword ? 'text' : 'password';
+            toggleCharavaultAppPasswordVisibility.innerHTML = `<i class="fa-solid fa-eye${isPassword ? '-slash' : ''}"></i>`;
+        };
+    }
+    if (toggleCharavaultGatewayKeyVisibility && charavaultGatewayKeyInput) {
+        toggleCharavaultGatewayKeyVisibility.onclick = () => {
+            const isPassword = charavaultGatewayKeyInput.type === 'password';
+            charavaultGatewayKeyInput.type = isPassword ? 'text' : 'password';
+            toggleCharavaultGatewayKeyVisibility.innerHTML = `<i class="fa-solid fa-eye${isPassword ? '-slash' : ''}"></i>`;
+        };
+    }
+    if (toggleChubGatewayKeyVisibility && chubGatewayKeyInput) {
+        toggleChubGatewayKeyVisibility.onclick = () => {
+            const isPassword = chubGatewayKeyInput.type === 'password';
+            chubGatewayKeyInput.type = isPassword ? 'text' : 'password';
+            toggleChubGatewayKeyVisibility.innerHTML = `<i class="fa-solid fa-eye${isPassword ? '-slash' : ''}"></i>`;
+        };
+    }
+    if (toggleChartavernGatewayKeyVisibility && chartavernGatewayKeyInput) {
+        toggleChartavernGatewayKeyVisibility.onclick = () => {
+            const isPassword = chartavernGatewayKeyInput.type === 'password';
+            chartavernGatewayKeyInput.type = isPassword ? 'text' : 'password';
+            toggleChartavernGatewayKeyVisibility.innerHTML = `<i class="fa-solid fa-eye${isPassword ? '-slash' : ''}"></i>`;
+        };
+    }
+
+    if (syncPushTagsToStBtn) {
+        syncPushTagsToStBtn.onclick = async () => {
+            syncPushTagsToStBtn.disabled = true;
+            try {
+                await pushCardTagsToSt(allCharacters, { interactive: true });
+            } finally {
+                syncPushTagsToStBtn.disabled = false;
+            }
+        };
+    }
+    if (syncPullTagsFromStBtn) {
+        syncPullTagsFromStBtn.onclick = async () => {
+            syncPullTagsFromStBtn.disabled = true;
+            try {
+                await pullStTagsToCards();
+            } finally {
+                syncPullTagsFromStBtn.disabled = false;
+            }
+        };
+    }
     
     // Slider value display
     const formatMinScore = (val) => parseInt(val) >= 120 ? 'Exact' : val;
@@ -3536,6 +3996,8 @@ function setupSettingsModal() {
 
     const doSaveSettings = () => {
         const newHighlightColor = highlightColorInput ? highlightColorInput.value : DEFAULT_SETTINGS.highlightColor;
+        const prevSyncReadStTags = getSetting('syncReadStTags') === true;
+        const nextSyncReadStTags = syncReadStTagsCheckbox ? syncReadStTagsCheckbox.checked : false;
         
         setSettings({
             chubToken: chubTokenInput.value || null,
@@ -3547,6 +4009,21 @@ function setupSettingsModal() {
             botbooruPassword: botbooruPasswordInput ? (botbooruPasswordInput.value || null) : null,
             ctCookie: ctCookieInput ? (ctCookieInput.value?.trim() || null) : null,
             ctAutoKeepAlive: ctAutoKeepAliveCheckbox ? ctAutoKeepAliveCheckbox.checked : true,
+            charavaultAppPassword: charavaultAppPasswordInput ? (charavaultAppPasswordInput.value?.trim() || null) : null,
+            charavaultGatewayUrl: charavaultGatewayUrlInput ? (charavaultGatewayUrlInput.value?.trim() || null) : null,
+            charavaultGatewayKey: charavaultGatewayKeyInput ? (charavaultGatewayKeyInput.value?.trim() || null) : null,
+            chubGatewayBaseUrl: chubGatewayBaseUrlInput ? (chubGatewayBaseUrlInput.value?.trim() || null) : null,
+            chubGatewayApiUrl: chubGatewayApiUrlInput ? (chubGatewayApiUrlInput.value?.trim() || null) : null,
+            chubGatewayGatewayUrl: chubGatewayGatewayUrlInput ? (chubGatewayGatewayUrlInput.value?.trim() || null) : null,
+            chubGatewayAvatarUrl: chubGatewayAvatarUrlInput ? (chubGatewayAvatarUrlInput.value?.trim() || null) : null,
+            chubGatewayKey: chubGatewayKeyInput ? (chubGatewayKeyInput.value?.trim() || null) : null,
+            chartavernGatewayBaseUrl: chartavernGatewayBaseUrlInput ? (chartavernGatewayBaseUrlInput.value?.trim() || null) : null,
+            chartavernGatewayApiUrl: chartavernGatewayApiUrlInput ? (chartavernGatewayApiUrlInput.value?.trim() || null) : null,
+            chartavernGatewaySiteUrl: chartavernGatewaySiteUrlInput ? (chartavernGatewaySiteUrlInput.value?.trim() || null) : null,
+            chartavernGatewayCdnUrl: chartavernGatewayCdnUrlInput ? (chartavernGatewayCdnUrlInput.value?.trim() || null) : null,
+            chartavernGatewayKey: chartavernGatewayKeyInput ? (chartavernGatewayKeyInput.value?.trim() || null) : null,
+            syncReadStTags: nextSyncReadStTags,
+            autoSyncTagsToSt: autoSyncTagsToStCheckbox ? autoSyncTagsToStCheckbox.checked : false,
             wyvernEmail: wyvernEmailInput ? (wyvernEmailInput.value || null) : null,
             wyvernPassword: wyvernPasswordInput ? (wyvernPasswordInput.value || null) : null,
             wyvernRememberCredentials: wyvernRememberCredsCheckbox ? wyvernRememberCredsCheckbox.checked : false,
@@ -3659,8 +4136,16 @@ function setupSettingsModal() {
         
         showToast('Settings saved', 'success');
         closeModal();
-        
-        performSearch();
+
+        if (prevSyncReadStTags !== nextSyncReadStTags) {
+            if (nextSyncReadStTags) {
+                loadStNativeTags().then(() => refreshTagIndexAndDisplay());
+            } else {
+                refreshTagIndexAndDisplay();
+            }
+        } else {
+            performSearch();
+        }
 
         // Update gallery sync indicator visibility
         if (typeof window.updateGallerySyncWarning === 'function') {
@@ -3724,6 +4209,21 @@ function setupSettingsModal() {
         if (pygmalionPasswordInput) pygmalionPasswordInput.value = '';
         if (pygmalionRememberCredsCheckbox) pygmalionRememberCredsCheckbox.checked = false;
         if (ctCookieInput) ctCookieInput.value = '';
+        if (charavaultAppPasswordInput) charavaultAppPasswordInput.value = '';
+        if (charavaultGatewayUrlInput) charavaultGatewayUrlInput.value = '';
+        if (charavaultGatewayKeyInput) charavaultGatewayKeyInput.value = '';
+        if (chubGatewayBaseUrlInput) chubGatewayBaseUrlInput.value = '';
+        if (chubGatewayApiUrlInput) chubGatewayApiUrlInput.value = '';
+        if (chubGatewayGatewayUrlInput) chubGatewayGatewayUrlInput.value = '';
+        if (chubGatewayAvatarUrlInput) chubGatewayAvatarUrlInput.value = '';
+        if (chubGatewayKeyInput) chubGatewayKeyInput.value = '';
+        if (chartavernGatewayBaseUrlInput) chartavernGatewayBaseUrlInput.value = '';
+        if (chartavernGatewayApiUrlInput) chartavernGatewayApiUrlInput.value = '';
+        if (chartavernGatewaySiteUrlInput) chartavernGatewaySiteUrlInput.value = '';
+        if (chartavernGatewayCdnUrlInput) chartavernGatewayCdnUrlInput.value = '';
+        if (chartavernGatewayKeyInput) chartavernGatewayKeyInput.value = '';
+        if (syncReadStTagsCheckbox) syncReadStTagsCheckbox.checked = DEFAULT_SETTINGS.syncReadStTags;
+        if (autoSyncTagsToStCheckbox) autoSyncTagsToStCheckbox.checked = DEFAULT_SETTINGS.autoSyncTagsToSt;
         if (wyvernEmailInput) wyvernEmailInput.value = '';
         if (wyvernPasswordInput) wyvernPasswordInput.value = '';
         if (wyvernRememberCredsCheckbox) wyvernRememberCredsCheckbox.checked = false;
@@ -3851,6 +4351,19 @@ function setupSettingsModal() {
             datacatJanitoraiRefreshToken: getSetting('datacatJanitoraiRefreshToken') || null,
             saucepanToken: getSetting('saucepanToken') || null,
             ctCookie: getSetting('ctCookie') || null,
+            charavaultAppPassword: getSetting('charavaultAppPassword') || null,
+            charavaultGatewayUrl: getSetting('charavaultGatewayUrl') || null,
+            charavaultGatewayKey: getSetting('charavaultGatewayKey') || null,
+            chubGatewayBaseUrl: getSetting('chubGatewayBaseUrl') || null,
+            chubGatewayApiUrl: getSetting('chubGatewayApiUrl') || null,
+            chubGatewayGatewayUrl: getSetting('chubGatewayGatewayUrl') || null,
+            chubGatewayAvatarUrl: getSetting('chubGatewayAvatarUrl') || null,
+            chubGatewayKey: getSetting('chubGatewayKey') || null,
+            chartavernGatewayBaseUrl: getSetting('chartavernGatewayBaseUrl') || null,
+            chartavernGatewayApiUrl: getSetting('chartavernGatewayApiUrl') || null,
+            chartavernGatewaySiteUrl: getSetting('chartavernGatewaySiteUrl') || null,
+            chartavernGatewayCdnUrl: getSetting('chartavernGatewayCdnUrl') || null,
+            chartavernGatewayKey: getSetting('chartavernGatewayKey') || null,
             janitoraiToken: getSetting('janitoraiToken') || null,
             janitoraiRefreshToken: getSetting('janitoraiRefreshToken') || null,
             janitoraiEmail: getSetting('janitoraiEmail') || null,
@@ -8822,6 +9335,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Run once at boot on any settings-load path; idempotent (renamed keys are gone, so re-runs no-op).
     migrateSettings();
 
+    // Load SillyTavern native tags/tag_map (non-blocking failure) before rendering cards
+    await loadStNativeTags().catch(() => {});
+
     // Must run after loadGallerySettings; the legacy-to-file migration reads gallerySettings.
     loadCompletedMediaLocalizations().catch(() => {});
 
@@ -9534,6 +10050,8 @@ async function fetchAndAddCharacter(avatarFileName, options = {}) {
         allCharacters.push(slim);
         currentCharacters.push(slim);
 
+        maybeAutoSyncCharTagsToSt(slim);
+
         _needsCharacterRefresh = true;
         return slim;
     } catch (e) {
@@ -9849,7 +10367,7 @@ function processAndRender(data) {
     // Populate Tags set for the filter dropdown
     const allTags = new Map();
     allCharacters.forEach(c => {
-         const tags = getTags(c);
+         const tags = getEffectiveTags(c);
          if (Array.isArray(tags)) {
              tags.forEach(t => allTags.set(t, (allTags.get(t) || 0) + 1));
          }
@@ -10085,8 +10603,8 @@ function populateTagFilter(tagMap) {
         };
 
         const renderList = (filterText = '') => {
-            const lowerFilter = filterText.toLowerCase();
-            matchedTags = !lowerFilter ? sortedTags : sortedTags.filter(t => t.toLowerCase().includes(lowerFilter));
+            const query = filterText.trim();
+            matchedTags = !query ? sortedTags : sortedTags.filter(t => _matchesWildcard(t, query));
             renderedCount = 0;
             content.innerHTML = '';
             renderChunk();
@@ -10742,6 +11260,15 @@ function setupCharacterGridDelegates() {
     if (!grid) return;
 
     grid.addEventListener('click', (e) => {
+        const tagChip = e.target.closest('.card-tag.cl-tag-clickable');
+        if (tagChip && grid.contains(tagChip) && !document.body.classList.contains('multi-select-mode')) {
+            const tag = tagChip.dataset.tag || tagChip.textContent;
+            if (tag) {
+                handleLocalTagChipClick(tag, e);
+                return;
+            }
+        }
+
         const card = e.target.closest('.char-card');
         if (!card || !grid.contains(card)) return;
 
@@ -10815,7 +11342,7 @@ function buildCharacterCardHTML(char, virtualIndex) {
     const imgPath = getSetting('useGridThumbnails') === true
         ? getCharacterAvatarThumbUrl(char.avatar)
         : getCharacterAvatarUrl(char.avatar);
-    const tagsAll = getTags(char);
+    const tagsAll = getEffectiveTags(char);
     const tags = tagsAll.length > 3 ? tagsAll.slice(0, 3) : tagsAll;
 
     const initiallyLoaded = _seenAvatarUrls.has(imgPath);
@@ -10837,7 +11364,7 @@ function buildCharacterCardHTML(char, virtualIndex) {
     parts.push('<div class="char-card-checkbox" aria-hidden="true"><i class="fa-solid fa-check"></i></div>');
     parts.push('<img class="card-image" src="', escapeHtml(imgPath), '" alt="" decoding="async">');
     parts.push('<div class="card-overlay"><div class="card-name">', escapeHtml(name), '</div><div class="card-tags">');
-    for (const tag of tags) parts.push('<span class="card-tag">', escapeHtml(tag), '</span>');
+    for (const tag of tags) parts.push('<span class="card-tag cl-tag-clickable" data-tag="', escapeHtml(tag), '" title="Click to filter • Shift+click to exclude">', escapeHtml(tag), '</span>');
     parts.push('</div></div></div>');
 
     return parts.join('');
@@ -10878,7 +11405,7 @@ function createCharacterCard(char) {
     const imgPath = (getSetting('useGridThumbnails') === true && getSetting('gridThumbnailsDesktop') === true)
         ? getCharacterAvatarThumbUrl(char.avatar)
         : getCharacterAvatarUrl(char.avatar);
-    const tags = getTags(char);
+    const tags = getEffectiveTags(char);
     
     // Use creator_notes as hover tooltip - extract plain text only
     // For online imports, this contains the public character description (often with HTML/CSS)
@@ -10960,7 +11487,9 @@ function createCharacterCard(char) {
     const tagSlice = tags.length > 3 ? tags.slice(0, 3) : tags;
     for (let i = 0; i < tagSlice.length; i++) {
         const tagSpan = document.createElement('span');
-        tagSpan.className = 'card-tag';
+        tagSpan.className = 'card-tag cl-tag-clickable';
+        tagSpan.dataset.tag = tagSlice[i];
+        tagSpan.title = 'Click to filter • Shift+click to exclude';
         tagSpan.textContent = tagSlice[i]; // auto-escaped
         tagsDiv.appendChild(tagSpan);
     }
@@ -12280,7 +12809,7 @@ async function openModal(char, { navList } = {}) {
     _editPanePopulated = false;
     
     // Render tags in sidebar (will be made editable when edit is unlocked)
-    renderSidebarTags(getTags(char));
+    renderSidebarTags(getEffectiveTags(char));
 
     // Render playlist chips in sidebar
     renderSidebarPlaylists(char.avatar);
@@ -13246,7 +13775,7 @@ function getTagFrequencies() {
     
     const frequencies = new Map();
     for (const char of allCharacters) {
-        const tags = getTags(char);
+        const tags = getEffectiveTags(char);
         for (const tag of tags) {
             const normalizedTag = tag.toLowerCase().trim();
             if (normalizedTag) {
@@ -14427,6 +14956,9 @@ async function performSave() {
             // without requiring a tab refresh. Best-effort, non-blocking.
             notifySTCharacterEdited(activeChar.avatar);
 
+            // Auto-push embedded tags to SillyTavern native tag system if enabled (non-blocking)
+            maybeAutoSyncCharTagsToSt(activeChar);
+
             // Fetch from server for full sync (in background)
             // forceRefresh avoids stale opener data overwriting recent changes
             fetchCharacters(true);
@@ -14596,7 +15128,7 @@ function refreshModalDisplay() {
     populateLinkedLorebookBox(char);
 
     // Update tags in sidebar
-    renderSidebarTags(getTags(char), !isEditLocked);
+    renderSidebarTags(isEditLocked ? getEffectiveTags(char) : getTags(char), !isEditLocked);
 }
 
 // Legacy saveCharacter now shows confirmation
@@ -14736,7 +15268,7 @@ function setEditLock(locked) {
         // Hide tag input and show non-editable tags
         if (tagInputWrapper) tagInputWrapper.classList.add('hidden');
         if (tagsContainer) tagsContainer.classList.remove('editable');
-        if (activeChar) renderSidebarTags(getCurrentTagsArray(), false);
+        if (activeChar) renderSidebarTags(getEffectiveTags(activeChar), false);
     } else {
         lockHeader?.classList.add('unlocked');
         if (lockStatus) {
@@ -15096,7 +15628,7 @@ function toggleFavoritesFilter(forceState) {
 function getAllAvailableTags() {
     const tags = new Set();
     allCharacters.forEach(c => {
-        const charTags = getTags(c);
+        const charTags = getEffectiveTags(c);
         if (Array.isArray(charTags)) {
             charTags.forEach(t => tags.add(t));
         }
@@ -15155,6 +15687,58 @@ function removeTag(tag) {
 }
 
 /**
+ * Handle clicking a local tag chip (grid card or detail modal sidebar).
+ * Left-click toggles include in the active tag filter; Shift+click toggles exclude.
+ * Closes the character details modal if open.
+ */
+function handleLocalTagChipClick(tag, event) {
+    if (!tag) return;
+    if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+    }
+
+    const currentState = activeTagFilters.get(tag);
+    let nextState = null;
+    if (event?.shiftKey) {
+        if (currentState === 'exclude') {
+            activeTagFilters.delete(tag);
+        } else {
+            activeTagFilters.set(tag, 'exclude');
+            nextState = 'exclude';
+        }
+    } else {
+        if (currentState === 'include') {
+            activeTagFilters.delete(tag);
+        } else {
+            activeTagFilters.set(tag, 'include');
+            nextState = 'include';
+        }
+    }
+
+    syncTagFilterPopupRows();
+
+    const charModalEl = document.getElementById('charModal');
+    if (charModalEl && !charModalEl.classList.contains('hidden')) {
+        closeModal();
+    }
+
+    if ((getCurrentView() || 'characters') !== 'characters') {
+        switchView('characters');
+    }
+
+    performSearch();
+
+    if (nextState === 'include') {
+        showToast(`Filtered by tag: ${tag}`, 'info');
+    } else if (nextState === 'exclude') {
+        showToast(`Excluded tag: ${tag}`, 'info');
+    } else {
+        showToast(`Cleared tag filter: ${tag}`, 'info');
+    }
+}
+
+/**
  * Render tags in the sidebar with optional edit controls
  */
 function renderSidebarTags(tags, editable = false) {
@@ -15187,9 +15771,22 @@ function renderSidebarTags(tags, editable = false) {
             };
         });
     } else {
-        tagsContainer.innerHTML = tags.map(t => 
-            `<span class="modal-tag">${escapeHtml(t)}</span>`
-        ).join('');
+        tagsContainer.innerHTML = tags.map(t => {
+            const state = activeTagFilters.get(t);
+            const stateCls = state === 'include'
+                ? ' cl-tag-active-include'
+                : state === 'exclude'
+                    ? ' cl-tag-active-exclude'
+                    : '';
+            return `<span class="modal-tag cl-tag-clickable${stateCls}" data-tag="${escapeHtml(t)}" title="Click to filter by tag • Shift+click to exclude">${escapeHtml(t)}</span>`;
+        }).join('');
+
+        tagsContainer.querySelectorAll('.cl-tag-clickable').forEach(chip => {
+            chip.addEventListener('click', (e) => {
+                const tag = chip.dataset.tag;
+                if (tag) handleLocalTagChipClick(tag, e);
+            });
+        });
     }
 }
 
@@ -16699,7 +17296,7 @@ const ADV_FILTER_FIELDS = {
     name: { label: 'Name', type: 'text', operators: ['contains', 'not_contains', 'equals', 'starts_with', 'is_empty', 'is_not_empty'] },
     listingName: { label: 'Listing Name', type: 'text', operators: ['contains', 'not_contains', 'equals', 'starts_with', 'is_empty', 'is_not_empty'] },
     creator: { label: 'Creator', type: 'text', operators: ['contains', 'not_contains', 'equals', 'starts_with', 'is_empty', 'is_not_empty'] },
-    tags: { label: 'Tags', type: 'tag', operators: ['includes', 'excludes'] },
+    tags: { label: 'Tags', type: 'tag', operators: ['includes', 'excludes', 'contains', 'not_contains', 'equals'] },
     creatorNotes: { label: 'Creator Notes', type: 'text', operators: ['contains', 'not_contains', 'is_empty', 'is_not_empty'] },
     favorite: { label: 'Favorite', type: 'boolean', operators: ['is_true', 'is_false'] },
     providerLink: { label: 'Provider Link', type: 'provider', operators: ['is_linked', 'is_not_linked', 'linked_to', 'not_linked_to'] },
@@ -16721,7 +17318,7 @@ const CHAT_ADV_FILTER_FIELDS = {
     isGroupChat: { label: 'Group Chat', type: 'boolean', operators: ['is_true', 'is_false'] },
     groupMember: { label: 'Group Member', type: 'text', operators: ['contains', 'not_contains', 'equals'] },
     charFavorite: { label: 'Char Favorite', type: 'boolean', operators: ['is_true', 'is_false'] },
-    charTags: { label: 'Char Tags', type: 'tag', operators: ['includes', 'excludes'] },
+    charTags: { label: 'Char Tags', type: 'tag', operators: ['includes', 'excludes', 'contains', 'not_contains', 'equals'] },
     charProviderLink: { label: 'Char Provider Link', type: 'provider', operators: ['is_linked', 'is_not_linked', 'linked_to', 'not_linked_to'] },
     charPlaylist: { label: 'Char Playlist', type: 'playlist', operators: ['in', 'not_in', 'in_any', 'not_in_any'] },
     chatLorebook: { label: 'Chat Lorebook', type: 'text', operators: ['is_not_empty', 'is_empty', 'contains', 'equals'] },
@@ -16773,6 +17370,8 @@ const ADV_FILTER_PROVIDERS = [
     { value: 'datacat', label: 'DataCat' },
     { value: 'saucepan', label: 'Saucepan' },
     { value: 'botbooru', label: 'Botbooru' },
+    { value: 'spicychat', label: 'SpicyChat' },
+    { value: 'charavault', label: 'CharaVault' },
 ];
 
 // ========== FILTER PRESETS ==========
@@ -17171,8 +17770,9 @@ function buildAdvFilterValueHtml(rule, fieldDef) {
         return `<div class="adv-filter-value"><select class="adv-filter-input" data-rule-id="${rule.id}">${opts}</select></div>`;
     }
 
+    const placeholder = fieldDef.type === 'tag' ? 'Tag or wildcard (*elf*)...' : 'Value...';
     return `<div class="adv-filter-value">
-        <input type="search" class="adv-filter-input" data-rule-id="${rule.id}" value="${escapeHtml(rule.value || '')}" placeholder="Value..." autocomplete="off">
+        <input type="search" class="adv-filter-input" data-rule-id="${rule.id}" value="${escapeHtml(rule.value || '')}" placeholder="${placeholder}" autocomplete="off">
     </div>`;
 }
 
@@ -17228,9 +17828,19 @@ function evalTextOp(text, op, val) {
 }
 
 function evalTagOp(c, op, val) {
-    const tags = getTags(c);
+    const tags = getEffectiveTags(c);
+    if (_hasWildcard(val)) {
+        const matched = _characterMatchesTagPattern(tags, val);
+        return (op === 'excludes' || op === 'not_contains') ? !matched : matched;
+    }
+    if (op === 'contains') {
+        return tags.some(t => t.toLowerCase().includes(val));
+    }
+    if (op === 'not_contains') {
+        return !tags.some(t => t.toLowerCase().includes(val));
+    }
     const hasTag = tags.some(t => t.toLowerCase() === val);
-    return op === 'includes' ? hasTag : !hasTag;
+    return (op === 'includes' || op === 'equals') ? hasTag : !hasTag;
 }
 
 function evalProviderOp(c, op, val) {
@@ -17381,9 +17991,11 @@ function performSearch() {
     // ========================================================================
     
     // favorite before fav: alternation is first-match, so a token that prefixes another must come second.
-    const prefixPattern = /(?:^|\s)((?:creator|version|gallery|uid|favorite|fav|linked|chub|janitorai|jai|janny|charactertavern|ct|pygmalion|wyvern|datacat|dc|saucepan|botbooru|bb|playlist):(?:[^\s]+))/gi;
+    // Supports optional negation on tag: (-tag:...) and quoted values with spaces (creator:"John Doe", tag:"high fantasy").
+    const prefixPattern = /(?:^|\s)((?:-?(?:tags|tag)|creator|version|gallery|uid|favorite|fav|linked|chub|charavault|cv|spicychat|sc|janitorai|jai|janny|charactertavern|ct|pygmalion|wyvern|datacat|dc|saucepan|botbooru|bb|playlist):(?:"[^"]+"|[^\s]+))/gi;
     
     let creatorFilter = null;
+    const tagSearchFilters = [];
     let versionFilter = null;
     let galleryFilter = null;
     let uidFilter = null;
@@ -17401,13 +18013,19 @@ function performSearch() {
         const token = match[1];
         const colonIdx = token.indexOf(':');
         const prefix = token.substring(0, colonIdx).toLowerCase();
-        const value = token.substring(colonIdx + 1).trim().toLowerCase();
+        let value = token.substring(colonIdx + 1).trim();
+        if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+            value = value.slice(1, -1).trim();
+        }
+        value = value.toLowerCase();
         if (!value) continue;
         
         query = query.replace(token, '');
         
         if (prefix === 'creator') {
             creatorFilter = value;
+        } else if (prefix === 'tag' || prefix === 'tags' || prefix === '-tag' || prefix === '-tags') {
+            tagSearchFilters.push({ pattern: value, negated: prefix.startsWith('-') });
         } else if (prefix === 'version') {
             versionFilter = value;
         } else if (prefix === 'gallery') {
@@ -17418,7 +18036,7 @@ function performSearch() {
             favoriteFilter = value;
             filterFavoriteYes = value === 'yes' || value === 'true';
             filterFavoriteNo = value === 'no' || value === 'false';
-        } else if (['linked', 'chub', 'janitorai', 'jai', 'janny', 'charactertavern', 'ct', 'pygmalion', 'wyvern', 'datacat', 'dc', 'saucepan', 'botbooru', 'bb'].includes(prefix)) {
+        } else if (['linked', 'chub', 'charavault', 'cv', 'spicychat', 'sc', 'janitorai', 'jai', 'janny', 'charactertavern', 'ct', 'pygmalion', 'wyvern', 'datacat', 'dc', 'saucepan', 'botbooru', 'bb'].includes(prefix)) {
             linkFilterPrefix = prefix;
             linkFilterWantLinked = value === 'yes' || value === 'true' || value === 'linked';
         } else if (prefix === 'playlist') {
@@ -17427,6 +18045,7 @@ function performSearch() {
     }
     
     query = query.trim().toLowerCase();
+    const queryHasWildcard = !!query && _hasWildcard(query);
 
     // built once outside the per-char loop, picks up whatever the playlist
     // actually contains right now (no stale cache between mutations).
@@ -17449,7 +18068,18 @@ function performSearch() {
         // Prefix filters: each is an AND constraint
         
         if (creatorFilter) {
-            if (!(c._lowerCreator === creatorFilter || c._lowerCreator.includes(creatorFilter))) return false;
+            const creatorMatches = _hasWildcard(creatorFilter)
+                ? _matchesWildcard(c._lowerCreator, creatorFilter)
+                : (c._lowerCreator === creatorFilter || c._lowerCreator.includes(creatorFilter));
+            if (!creatorMatches) return false;
+        }
+
+        if (tagSearchFilters.length > 0) {
+            const charTags = getEffectiveTags(c);
+            for (const tf of tagSearchFilters) {
+                const matched = _characterMatchesTagPattern(charTags, tf.pattern);
+                if (tf.negated ? matched : !matched) return false;
+            }
         }
         
         if (versionFilter) {
@@ -17491,6 +18121,8 @@ function performSearch() {
                 isLinked = !!window.ProviderRegistry?.getLinkInfo(c);
             } else {
                 const provId = linkFilterPrefix === 'chub' ? 'chub'
+                    : (linkFilterPrefix === 'charavault' || linkFilterPrefix === 'cv') ? 'charavault'
+                    : (linkFilterPrefix === 'spicychat' || linkFilterPrefix === 'sc') ? 'spicychat'
                     : (linkFilterPrefix === 'janitorai' || linkFilterPrefix === 'jai') ? 'janitorai'
                     : linkFilterPrefix === 'janny' ? 'jannyai'
                     : (linkFilterPrefix === 'charactertavern' || linkFilterPrefix === 'ct') ? 'chartavern'
@@ -17538,6 +18170,13 @@ function performSearch() {
         let matchesSearch = false;
         if (!query) {
             matchesSearch = true;
+        } else if (queryHasWildcard) {
+            if (useName && _matchesWildcard(c._lowerName, query)) matchesSearch = true;
+            if (!matchesSearch && useListingName && c._lowerListingName && _matchesWildcard(c._lowerListingName, query)) matchesSearch = true;
+            if (!matchesSearch && useTags && _characterMatchesTagPattern(getEffectiveTags(c), query)) matchesSearch = true;
+            if (!matchesSearch && useAuthor && _matchesWildcard(c._lowerCreator, query)) matchesSearch = true;
+            if (!matchesSearch && useNotes && _matchesWildcard(c._lowerNotes || '', query)) matchesSearch = true;
+            if (!matchesSearch && useTagline && _matchesWildcard(c._lowerTagline || '', query)) matchesSearch = true;
         } else {
             if (useName && c._lowerName.includes(query)) matchesSearch = true;
             if (!matchesSearch && useListingName && c._lowerListingName && c._lowerListingName.includes(query)) matchesSearch = true;
@@ -17551,7 +18190,7 @@ function performSearch() {
         //    Include mode: 'any' = OR (has at least one), 'all' = AND (has every one)
         //    Exclude mode: 'any' = reject if has any, 'all' = reject only if has all
         if (activeTagFilters.size > 0) {
-             const charTags = getTags(c);
+             const charTags = getEffectiveTags(c);
 
              if (excludedTags.length > 0) {
                  const hasExcluded = tagExcludeMode === 'all'
@@ -17607,13 +18246,20 @@ function filterLocalByCreator(creatorName) {
         switchView('characters');
     }
     
-    // Set search input to creator filter syntax
+    // Set search input to creator filter syntax (quote names containing whitespace)
     const searchInput = document.getElementById('searchInput');
     const clearSearchBtn = document.getElementById('clearSearchBtn');
     if (searchInput) {
-        searchInput.value = `creator:${creatorName}`;
+        const formattedCreator = /\s/.test(creatorName) ? `"${creatorName}"` : creatorName;
+        searchInput.value = `creator:${formattedCreator} `;
         // Show clear button since we're populating programmatically
         if (clearSearchBtn) clearSearchBtn.classList.remove('hidden');
+        // Focus at the end so the user can immediately type to search within this creator
+        searchInput.focus();
+        try {
+            const len = searchInput.value.length;
+            searchInput.setSelectionRange(len, len);
+        } catch (_) { /* ignore */ }
     }
     
     const authorCheckbox = document.getElementById('searchAuthor');
@@ -18083,6 +18729,26 @@ function setupEventListeners() {
         });
     }
 
+    // Duplicate Character Card Button in Modal
+    const duplicateCharBtn = document.getElementById('duplicateCharBtn');
+    if (duplicateCharBtn) {
+        duplicateCharBtn.addEventListener('click', () => {
+            if (activeChar) {
+                duplicateCharacterCard(activeChar);
+            }
+        });
+    }
+
+    // Update Character from Local File Button in Modal
+    const updateCharFromFileBtn = document.getElementById('updateCharFromFileBtn');
+    if (updateCharFromFileBtn) {
+        updateCharFromFileBtn.addEventListener('click', () => {
+            if (activeChar) {
+                updateCharacterFromFile(activeChar);
+            }
+        });
+    }
+
     // Refresh - preserves current filters and search
     on('menuRefreshBtn', 'click', async () => {
         document.getElementById('characterGrid').innerHTML = '';
@@ -18095,6 +18761,7 @@ function setupEventListeners() {
             }
         } catch (e) { /* host unavailable */ }
         
+        await loadStNativeTags().catch(() => {});
         await fetchCharacters(true);
         performSearch();
     });

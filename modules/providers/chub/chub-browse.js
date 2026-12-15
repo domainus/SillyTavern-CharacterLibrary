@@ -4,9 +4,9 @@ import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
 import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, proxyEncode, readJsonClassified, renderBrowseError, copyTextToClipboard } from '../provider-utils.js';
 import {
-    CHUB_API_BASE,
-    CHUB_GATEWAY_BASE,
-    CHUB_AVATAR_BASE,
+    getChubApiBase,
+    getChubGatewayBase,
+    getChubAvatarBase,
     getChubHeaders,
     extractNodes,
     fetchWithProxy,
@@ -248,7 +248,7 @@ class ChubBrowseView extends BrowseView {
         if (creator.avatar) return creator.avatar;
         const fp = chubTimelineCharacters.find(c =>
             (c.fullPath || c.full_path || '').toLowerCase().startsWith(creator.id + '/'));
-        return fp ? `${CHUB_AVATAR_BASE}${fp.fullPath || fp.full_path}/avatar.webp` : '';
+        return fp ? `${getChubAvatarBase()}${fp.fullPath || fp.full_path}/avatar.webp` : '';
     }
 
     async followCreator(query) {
@@ -265,7 +265,7 @@ class ChubBrowseView extends BrowseView {
         }
 
         try {
-            const response = await fetch(`${CHUB_API_BASE}/api/follow/${username}`, {
+            const response = await fetchWithProxy(`${getChubApiBase()}/api/follow/${username}`, {
                 method: 'POST',
                 headers: { ...getChubHeaders(true), 'Content-Type': 'application/json' },
             });
@@ -283,7 +283,7 @@ class ChubBrowseView extends BrowseView {
     async unfollowCreator(id) {
         if (!chubToken) return false;
         try {
-            const response = await fetch(`${CHUB_API_BASE}/api/follow/${id}`, {
+            const response = await fetchWithProxy(`${getChubApiBase()}/api/follow/${id}`, {
                 method: 'DELETE',
                 headers: getChubHeaders(true),
             });
@@ -1554,7 +1554,7 @@ async function fetchChubPopularTags() {
                         min_tokens: '50'
                     });
                     
-                    const response = await fetch(`${CHUB_API_BASE}/search?${params.toString()}`, {
+                    const response = await fetchWithProxy(`${getChubApiBase()}/search?${params.toString()}`, {
                         method: 'GET',
                         headers
                     });
@@ -2165,7 +2165,7 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         
         debugLog('[ChubTimeline] Loading timeline, nsfw:', chubNsfwEnabled);
         
-        const response = await fetch(`${CHUB_API_BASE}/api/timeline/v1?${params.toString()}`, {
+        const response = await fetchWithProxy(`${getChubApiBase()}/api/timeline/v1?${params.toString()}`, {
             method: 'GET',
             headers
         });
@@ -2304,6 +2304,10 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         chubBrowseView.updateLoadMoreVisibility('chubTimelineLoadMore', chubTimelineHasMore || chubTimelineAuthorHasMore, true);
         
     } catch (e) {
+        if (e?.status === 401) {
+            renderTimelineEmpty('login');
+            return;
+        }
         console.error('[ChubTimeline] Load error:', e);
         if (grid) {
             renderBrowseError(grid, {
@@ -2360,7 +2364,7 @@ async function supplementTimelineWithAuthorFetches(page = 1) {
                     params.set('nsfl', (chubNsfwEnabled && chubAllowNsfl).toString());
                     params.set('include_forks', 'true');
                     
-                    const response = await fetch(`${CHUB_API_BASE}/search?${params.toString()}`, {
+                    const response = await fetchWithProxy(`${getChubApiBase()}/search?${params.toString()}`, {
                         headers: getChubHeaders(true)
                     });
                     
@@ -2708,7 +2712,7 @@ async function fetchChubMyUsername(forceRefresh = false) {
     if (chubMyUsername && !forceRefresh) return chubMyUsername;
     if (!chubToken) return null;
     try {
-        const accountResp = await fetchWithProxy(`${CHUB_API_BASE}/api/account`, {
+        const accountResp = await fetchWithProxy(`${getChubApiBase()}/api/account`, {
             headers: getChubHeaders(true)
         });
         const accountData = await accountResp.json();
@@ -2740,7 +2744,7 @@ async function fetchMyFollowsList(forceRefresh = false) {
         }
         
         // Now get who we follow
-        const followsResp = await fetch(`${CHUB_API_BASE}/api/follows/${myUsername}?page=1`, {
+        const followsResp = await fetchWithProxy(`${getChubApiBase()}/api/follows/${myUsername}?page=1`, {
             headers: getChubHeaders(true)
         });
         
@@ -2768,7 +2772,7 @@ async function fetchMyFollowsList(forceRefresh = false) {
         const totalCount = followsData.count || 0;
         let page = 2;
         while (followedUsernames.size < totalCount && page <= 20) {
-            const moreResp = await fetch(`${CHUB_API_BASE}/api/follows/${myUsername}?page=${page}`, {
+            const moreResp = await fetchWithProxy(`${getChubApiBase()}/api/follows/${myUsername}?page=${page}`, {
                 headers: getChubHeaders(true)
             });
             
@@ -2857,7 +2861,7 @@ async function toggleFollowAuthor() {
         const headers = getChubHeaders(true);
         headers['Content-Type'] = 'application/json';
         
-        const response = await fetch(`${CHUB_API_BASE}/api/follow/${chubAuthorFilter}`, {
+        const response = await fetchWithProxy(`${getChubApiBase()}/api/follow/${chubAuthorFilter}`, {
             method: method,
             headers
         });
@@ -2961,7 +2965,7 @@ async function toggleChubPreviewFollow() {
     try {
         const method = wasFollowing ? 'DELETE' : 'POST';
         const headers = { ...getChubHeaders(true), 'Content-Type': 'application/json' };
-        await fetchWithProxy(`${CHUB_API_BASE}/api/follow/${encodeURIComponent(authorName)}`, { method, headers });
+        await fetchWithProxy(`${getChubApiBase()}/api/follow/${encodeURIComponent(authorName)}`, { method, headers });
         const nowFollowing = !wasFollowing;
         if (chubMyFollowsList) {
             if (nowFollowing) chubMyFollowsList.add(authorName.toLowerCase());
@@ -3203,7 +3207,7 @@ async function loadChubCharacters(forceRefresh = false) {
         
         const headers = getChubHeaders(true);
         
-        const response = await fetch(`${CHUB_API_BASE}/search?${params.toString()}`, {
+        const response = await fetchWithProxy(`${getChubApiBase()}/search?${params.toString()}`, {
             method: 'GET',
             headers
         });
@@ -3265,7 +3269,7 @@ async function loadChubCharacters(forceRefresh = false) {
                 chubCurrentPage++;
                 params.set('page', chubCurrentPage.toString());
                 
-                const moreRes = await fetch(`${CHUB_API_BASE}/search?${params.toString()}`, {
+                const moreRes = await fetchWithProxy(`${getChubApiBase()}/search?${params.toString()}`, {
                     method: 'GET',
                     headers
                 });
@@ -3340,14 +3344,17 @@ async function fetchChubUserFavoriteIds({ maxAgeMs = 0 } = {}) {
     if (maxAgeMs > 0 && chubFavoriteIdsFetchedAt && (Date.now() - chubFavoriteIdsFetchedAt) < maxAgeMs) return;
 
     try {
-        const url = `${CHUB_GATEWAY_BASE}/api/favorites?first=500`;
+        const url = `${getChubGatewayBase()}/api/favorites?first=500`;
+        const favHeaders = {
+            'Accept': 'application/json',
+            'samwise': chubToken,
+            'CH-API-KEY': chubToken
+        };
+        const gwKey = getSetting?.('chubGatewayKey');
+        if (gwKey) favHeaders['Authorization'] = `Bearer ${gwKey}`;
         const response = await fetchWithProxy(url, {
             method: 'GET',
-            headers: {
-                'Accept': 'application/json',
-                'samwise': chubToken,
-                'CH-API-KEY': chubToken
-            }
+            headers: favHeaders
         });
 
         if (response.ok) {
@@ -3389,16 +3396,19 @@ async function loadChubFavorites(forceRefresh = false, loadToken = 0) {
             params.set('page', chubCurrentPage.toString());
         }
         
-        const url = `${CHUB_GATEWAY_BASE}/api/favorites?${params.toString()}`;
+        const url = `${getChubGatewayBase()}/api/favorites?${params.toString()}`;
         debugLog('[ChubAI] Loading favorites from:', url);
         
+        const favHeaders = {
+            'Accept': 'application/json',
+            'samwise': chubToken,
+            'CH-API-KEY': chubToken
+        };
+        const gwKey = getSetting?.('chubGatewayKey');
+        if (gwKey) favHeaders['Authorization'] = `Bearer ${gwKey}`;
         const response = await fetchWithProxy(url, {
             method: 'GET',
-            headers: {
-                'Accept': 'application/json',
-                'samwise': chubToken,
-                'CH-API-KEY': chubToken
-            }
+            headers: favHeaders
         });
         
         const data = await readJsonClassified(response);
@@ -3608,7 +3618,7 @@ function createChubCard(char, isTimeline = false) {
     // ChubAI's weird naming: starCount is actually downloads, n_favorites is the heart/favorite count
     const downloads = formatNumber(char.starCount || 0);
     const favorites = formatNumber(char.n_favorites || char.nFavorites || 0);
-    const avatarUrl = char.avatar_url || (fullPath ? `https://avatars.charhub.io/avatars/${fullPath}/avatar.webp` : '/img/ai4.png');
+    const avatarUrl = char.avatar_url || (fullPath ? `${getChubAvatarBase()}${fullPath}/avatar.webp` : '/img/ai4.png');
 
     const inLibrary = isCharInLocalLibrary(char);
     const possibleTier = inLibrary ? null : view.getPossibleMatchTier(char.name || '', creatorName);
@@ -3815,7 +3825,7 @@ async function openChubCharPreview(char) {
     const galleryLabel = document.getElementById('chubCharGalleryLabel');
     
     const fullPath = getChubFullPath(char);
-    const avatarUrl = char.avatar_url || (fullPath ? `https://avatars.charhub.io/avatars/${fullPath}/avatar.webp` : '/img/ai4.png');
+    const avatarUrl = char.avatar_url || (fullPath ? `${getChubAvatarBase()}${fullPath}/avatar.webp` : '/img/ai4.png');
     const creatorName = fullPath.split('/')[0] || 'Unknown';
     const inLibrary = isCharInLocalLibrary(char);
     const possibleTier = inLibrary ? null : view.getPossibleMatchTier(char.name || '', creatorName);
@@ -4176,10 +4186,12 @@ async function openChubCharPreview(char) {
         chubDetailFetchController = new AbortController();
         const fetchSignal = chubDetailFetchController.signal;
         try {
-            const detailUrl = `https://api.chub.ai/api/characters/${fullPath}?full=true`;
+            const detailUrl = `${getChubApiBase()}/api/characters/${fullPath}?full=true`;
 
             // Gateway only allow-origins https://chub.ai so direct CORS-rejects; inline /proxy/ fallback keeps the Response for the 401/403 auth-required hint.
             const galleryHeaders = { 'Accept': 'application/json' };
+            const gwKey = getSetting?.('chubGatewayKey');
+            if (gwKey) galleryHeaders['Authorization'] = `Bearer ${gwKey}`;
             if (chubToken) {
                 galleryHeaders['samwise'] = chubToken;
                 galleryHeaders['CH-API-KEY'] = chubToken;
@@ -4188,7 +4200,7 @@ async function openChubCharPreview(char) {
             // Search-result hasGallery is unreliable (returns false for chars whose detail says true),
             // so always probe by project id. Empty response is fine; render already handles no-gallery.
             const galleryPromise = charProjectId
-                ? fetchWithProxy(`${CHUB_GATEWAY_BASE}/api/gallery/project/${charProjectId}?limit=100&count=false`, {
+                ? fetchWithProxy(`${getChubGatewayBase()}/api/gallery/project/${charProjectId}?limit=100&count=false`, {
                     headers: galleryHeaders,
                     signal: fetchSignal
                 })
@@ -4442,17 +4454,20 @@ async function toggleChubCharFavorite() {
     favoriteBtn.classList.add('loading');
     
     try {
-        const url = `${CHUB_GATEWAY_BASE}/api/favorites/${charId}`;
+        const url = `${getChubGatewayBase()}/api/favorites/${charId}`;
         debugLog('[ChubAI] Toggle favorite:', isCurrentlyFavorited ? 'DELETE' : 'POST', url);
         
+        const favHeaders = {
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'samwise': chubToken,
+            'CH-API-KEY': chubToken
+        };
+        const gwKey = getSetting?.('chubGatewayKey');
+        if (gwKey) favHeaders['Authorization'] = `Bearer ${gwKey}`;
         const response = await fetchWithProxy(url, {
             method: isCurrentlyFavorited ? 'DELETE' : 'POST',
-            headers: {
-                'Accept': 'application/json',
-                'Content-Type': 'application/json',
-                'samwise': chubToken,
-                'CH-API-KEY': chubToken
-            },
+            headers: favHeaders,
             body: '{}'  // ChubAI expects empty JSON body
         });
         
@@ -4595,7 +4610,7 @@ async function downloadChubCharacter() {
                 name: characterName,
                 creator: characterCreator,
                 fullPath: fullPath,
-                avatarUrl: chubSelectedChar.avatar_url || `${CHUB_AVATAR_BASE}${fullPath}/avatar.webp`
+                avatarUrl: chubSelectedChar.avatar_url || `${getChubAvatarBase()}${fullPath}/avatar.webp`
             }, duplicateMatches);
             
             if (result.choice === 'skip') {

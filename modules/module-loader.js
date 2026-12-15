@@ -14,7 +14,7 @@ import CoreAPI from './core-api.js';
 // CSS LOADER
 // ========================================
 
-const MODULE_CSS_VERSION = 82;
+const MODULE_CSS_VERSION = 83;
 
 function loadModuleCSS(path) {
     return new Promise((resolve) => {
@@ -352,9 +352,21 @@ async function initModuleSystem() {
     }
     window.ensureExtractorsLoaded = ensureExtractorsLoaded;
 
+    try {
+        const tagUtilsModule = await import('./tag-utils.js');
+        window.TagUtils = tagUtilsModule;
+    } catch (err) {
+        console.warn('[ModuleLoader] Could not load tag-utils module:', err);
+    }
+
+    loadModuleCSS('./card-file-ops.css');
+
     // Providers - must be Tier 1 because ProviderRegistry is queried
     // during character grid rendering (link indicators, taglines, etc.)
     loadModuleCSS('./providers/browse-shared.css');
+    loadModuleCSS('./providers/online-lorebooks.css');
+    loadModuleCSS('./providers/charavault/charavault-browse.css');
+    loadModuleCSS('./providers/spicychat/spicychat-browse.css');
     loadModuleCSS('./providers/chub/chub-browse.css');
     loadModuleCSS('./providers/chartavern/chartavern-browse.css');
     loadModuleCSS('./providers/pygmalion/pygmalion-browse.css');
@@ -378,6 +390,8 @@ async function initModuleSystem() {
             { name: 'datacat', load: () => import('./providers/datacat/datacat-provider.js') },
             { name: 'saucepan', load: () => import('./providers/saucepan/saucepan-provider.js') },
             { name: 'botbooru', load: () => import('./providers/botbooru/botbooru-provider.js') },
+            { name: 'spicychat', load: () => import('./providers/spicychat/spicychat-provider.js') },
+            { name: 'charavault', load: () => import('./providers/charavault/charavault-provider.js') },
         ];
         const results = await Promise.allSettled(providerImports.map(p => p.load()));
         for (let i = 0; i < results.length; i++) {

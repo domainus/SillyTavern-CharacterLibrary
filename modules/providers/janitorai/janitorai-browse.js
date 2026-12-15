@@ -86,8 +86,10 @@ let _jaTokenFilterDebounce = null;
 let jaIncludeTags = new Set();
 /** @type {Set<number>} */
 let jaExcludeTags = new Set();
-/** @type {Set<string>} Session excluded tag keys (for custom tags without numeric IDs) */
-let jaSessionExcludeNames = new Set();
+/** @type {Set<string>} Client-side custom / wildcard include tag patterns (e.g. "#slowburn", "*vamp*") */
+let jaCustomIncludeTags = new Set();
+/** @type {Set<string>} Client-side custom / wildcard exclude tag patterns */
+let jaCustomExcludeTags = new Set();
 
 function parseJaContentMode(raw) {
     if (raw === 'nsfw') return 'nsfw';
@@ -223,17 +225,81 @@ async function resolvePersistentExcludes() {
     return ids;
 }
 
+function normalizeCustomTagPattern(raw) {
+    return String(raw || '').trim().toLowerCase();
+}
+
+function isWildcardPattern(pattern) {
+    return String(pattern || '').includes('*');
+}
+
+/**
+ * Match a custom #tag or *wildcard* pattern case-insensitively against a card's tag name
+ * (handles #-prefixed community tags and emoji-prefixed official tags alike).
+ */
+function matchesCustomTagPattern(pattern, tagName) {
+    const rawPat = normalizeCustomTagPattern(pattern);
+    if (!rawPat) return false;
+    const strippedPat = rawPat.replace(/^#+/, '').trim();
+    if (!strippedPat) return false;
+
+    const rawTag = String(tagName || '').trim().toLowerCase();
+    if (!rawTag) return false;
+    const strippedTag = rawTag.replace(/^#+/, '').trim();
+    const keyTag = tagKey(tagName);
+
+    if (strippedPat.includes('*')) {
+        const escaped = strippedPat
+            .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+            .replace(/\*/g, '.*');
+        const re = new RegExp(`^${escaped}$`, 'i');
+        return re.test(rawTag) || re.test(strippedTag) || re.test(keyTag);
+    }
+
+    const keyPat = tagKey(strippedPat);
+    return rawTag === rawPat
+        || strippedTag === strippedPat
+        || (keyPat && keyTag === keyPat);
+}
+
+function cardMatchesCustomTagPattern(hit, pattern) {
+    const tags = hit?.tags || [];
+    return tags.some(t => {
+        const name = typeof t === 'string' ? t : (t?.name || '');
+        const slug = typeof t === 'string' ? '' : (t?.slug || '');
+        return matchesCustomTagPattern(pattern, name)
+            || (slug && matchesCustomTagPattern(pattern, slug));
+    });
+}
+
+function findOfficialTagMatch(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || isWildcardPattern(trimmed)) return null;
+    const key = tagKey(trimmed);
+    if (!key) return null;
+    return jaTagCatalogue.find(t => tagKey(t.name) === key || tagKey(t.slug) === key) || null;
+}
+
 function passesClientFilters(hit) {
     if (jaFilterHideOwned && isCharInLocalLibrary(hit)) return false;
     if (jaFilterHidePossible && isCharPossibleMatchObj(hit)) return false;
     if (jaFilterHideNoProxy && hit?.is_proxy_enabled === false) return false;
     if (jaFilterMinTokens > 0 && (hit?.total_tokens || 0) < jaFilterMinTokens) return false;
     if (jaFilterMaxTokens > 0 && (hit?.total_tokens || 0) > jaFilterMaxTokens) return false;
-    if (jaUnresolvedExcludes.length || jaSessionExcludeNames.size) {
+    if (jaUnresolvedExcludes.length) {
         // tagKey on both sides: hampter catalogue names carry an emoji prefix ("👨 Male")
         const names = (hit.tags || []).map(t => tagKey(t.name));
         if (jaUnresolvedExcludes.some(ex => names.includes(ex))) return false;
-        if (jaSessionExcludeNames.size && names.some(n => jaSessionExcludeNames.has(n))) return false;
+    }
+    if (jaCustomExcludeTags.size) {
+        for (const pat of jaCustomExcludeTags) {
+            if (cardMatchesCustomTagPattern(hit, pat)) return false;
+        }
+    }
+    if (jaCustomIncludeTags.size) {
+        for (const pat of jaCustomIncludeTags) {
+            if (!cardMatchesCustomTagPattern(hit, pat)) return false;
+        }
     }
     return true;
 }
@@ -358,23 +424,36 @@ async function loadCharacters(append = false) {
         jaTotalPages = data.total > 0 ? Math.ceil(data.total / (data.pageSize || HAMPTER_PAGE_SIZE)) : 0;
 
         // Client filters can empty a page, so pull a few more while pages remain.
+        // Allow extra pages when client-side custom/wildcard tag filters are active.
+        const maxAutoFetches = jaCustomIncludeTags.size > 0 ? 5 : 3;
         let autoFetches = 0;
-        while (hits.length < 12 && jaCurrentPage < jaTotalPages && autoFetches < 3 && delegatesInitialized) {
+        let autoFetchGated = false;
+        while (hits.length < 12 && jaCurrentPage < jaTotalPages && autoFetches < maxAutoFetches && delegatesInitialized) {
             autoFetches++;
             jaCurrentPage++;
-            const more = await fetchJanitoraiCharacters({
-                signal,
-                following,
-                sort: jaSortMode,
-                page: jaCurrentPage,
-                search: jaCurrentSearch,
-                mode: HAMPTER_MODES.includes(jaContentMode) ? jaContentMode : 'sfw',
-                tagIds: [...jaIncludeTags],
-                excludeTagIds: [...new Set([...jaExcludeTags, ...excludeTagIds])],
-                creatorIds,
-            });
-            if (thisToken !== jaLoadToken || !delegatesInitialized) return;
-            hits = hits.concat(more.characters.filter(passesClientFilters));
+            try {
+                const more = await fetchJanitoraiCharacters({
+                    signal,
+                    following,
+                    sort: jaSortMode,
+                    page: jaCurrentPage,
+                    search: jaCurrentSearch,
+                    mode: HAMPTER_MODES.includes(jaContentMode) ? jaContentMode : 'sfw',
+                    tagIds: [...jaIncludeTags],
+                    excludeTagIds: [...new Set([...jaExcludeTags, ...excludeTagIds])],
+                    creatorIds,
+                });
+                if (thisToken !== jaLoadToken || !delegatesInitialized) return;
+                hits = hits.concat(more.characters.filter(passesClientFilters));
+            } catch (autoErr) {
+                if (autoErr?.name === 'AbortError') throw autoErr;
+                jaCurrentPage = Math.max(1, jaCurrentPage - 1);
+                if (autoErr?.code === 'HAMPTER_LOGIN_REQUIRED' || autoErr?.code === 'HAMPTER_TOKEN_EXPIRED') {
+                    autoFetchGated = true;
+                }
+                debugLog('[JanitoraiBrowse] Auto-fetch stopped early:', autoErr?.message);
+                break;
+            }
         }
 
         if (append) {
@@ -383,17 +462,20 @@ async function loadCharacters(append = false) {
         } else {
             jaCharacters = hits;
         }
-        jaHasMore = jaCurrentPage < jaTotalPages;
+        jaHasMore = !autoFetchGated && jaCurrentPage < jaTotalPages;
         jaQueueWatchSince = 0;
 
         renderGrid(jaCharacters, append);
 
         if (!append && jaCharacters.length === 0 && grid) {
+            const scopeNote = (jaCreatorFilter && jaCurrentSearch)
+                ? `No characters by <strong>${escapeHtml(jaCreatorFilter.name)}</strong> matched "${escapeHtml(jaCurrentSearch)}".`
+                : 'Try a different search term or relax your tag filters.';
             grid.innerHTML = `
                 <div style="grid-column: 1 / -1; padding: 40px; text-align: center; color: var(--text-muted);">
                     <i class="fa-solid fa-ghost" style="font-size: 2rem; opacity: 0.5;"></i>
                     <p style="margin-top: 12px; font-weight: 600;">No characters found</p>
-                    <p style="margin-top: 8px; font-size: 0.9em;">Try a different search term or relax your tag filters.</p>
+                    <p style="margin-top: 8px; font-size: 0.9em;">${scopeNote}</p>
                 </div>
             `;
         }
@@ -1381,26 +1463,114 @@ async function ensureTagCatalogue() {
     return jaTagCatalogue;
 }
 
+async function addTagFilterFromInput(raw, exclude = false) {
+    const trimmed = String(raw || '').trim();
+    const stripped = trimmed.replace(/^#+/, '').trim();
+    if (!stripped) return;
+
+    if (!jaTagCatalogue.length) {
+        await ensureTagCatalogue().catch(() => []);
+    }
+
+    const official = findOfficialTagMatch(trimmed);
+    if (official) {
+        if (exclude) {
+            jaIncludeTags.delete(official.id);
+            jaExcludeTags.add(official.id);
+            showToast(`Excluded tag "${official.name}"`, 'info');
+        } else {
+            jaExcludeTags.delete(official.id);
+            jaIncludeTags.add(official.id);
+            showToast(`Filtering by tag "${official.name}"`, 'info');
+        }
+    } else {
+        const norm = normalizeCustomTagPattern(trimmed);
+        for (const existing of [...jaCustomIncludeTags]) {
+            if (normalizeCustomTagPattern(existing) === norm) jaCustomIncludeTags.delete(existing);
+        }
+        for (const existing of [...jaCustomExcludeTags]) {
+            if (normalizeCustomTagPattern(existing) === norm) jaCustomExcludeTags.delete(existing);
+        }
+        if (exclude) {
+            jaCustomExcludeTags.add(trimmed);
+            showToast(`Excluded ${isWildcardPattern(trimmed) ? 'wildcard' : 'custom'} tag "${trimmed}"`, 'info');
+        } else {
+            jaCustomIncludeTags.add(trimmed);
+            showToast(`Filtering by ${isWildcardPattern(trimmed) ? 'wildcard' : 'custom'} tag "${trimmed}"`, 'info');
+        }
+    }
+
+    const input = document.getElementById('janitoraiTagsSearchInput');
+    if (input) input.value = '';
+    renderTagsList('');
+    updateTagsButton();
+    if (jaMode === 'following') setMode('browse');
+    loadCharacters(false);
+}
+
 function renderTagsList(filter = '') {
     const container = document.getElementById('janitoraiTagsList');
     if (!container) return;
 
-    if (!jaTagCatalogue.length) {
+    const filterTrim = String(filter || '').trim();
+    const needle = filterTrim.toLowerCase();
+    const strippedNeedle = needle.replace(/^#+/, '').trim();
+    const wildcardQuery = isWildcardPattern(filterTrim);
+
+    // Active custom / wildcard patterns (shown at top of list for easy toggling/removal)
+    const activeCustom = [
+        ...[...jaCustomIncludeTags].map(pattern => ({ pattern, state: 'include' })),
+        ...[...jaCustomExcludeTags].map(pattern => ({ pattern, state: 'exclude' })),
+    ].filter(entry => !strippedNeedle || entry.pattern.toLowerCase().includes(strippedNeedle) || entry.pattern.toLowerCase().includes(needle));
+
+    const hasExactOfficial = !!findOfficialTagMatch(filterTrim);
+    const hasExactCustom = strippedNeedle && [...jaCustomIncludeTags, ...jaCustomExcludeTags]
+        .some(p => normalizeCustomTagPattern(p) === needle);
+    const showCustomAdd = strippedNeedle.length >= 1 && !hasExactOfficial && !hasExactCustom;
+
+    if (!jaTagCatalogue.length && !activeCustom.length && !showCustomAdd) {
         container.innerHTML = '<div class="browse-tags-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading tags...</div>';
         return;
     }
 
-    const needle = filter.toLowerCase();
-    const filtered = needle
-        ? jaTagCatalogue.filter(t => t.name.toLowerCase().includes(needle) || t.slug.toLowerCase().includes(needle))
+    const filtered = strippedNeedle
+        ? jaTagCatalogue.filter(t => wildcardQuery
+            ? (matchesCustomTagPattern(filterTrim, t.name) || matchesCustomTagPattern(filterTrim, t.slug))
+            : (t.name.toLowerCase().includes(strippedNeedle) || t.slug.toLowerCase().includes(strippedNeedle)))
         : jaTagCatalogue;
 
-    if (!filtered.length) {
+    // Float active official tags above neutral ones while keeping alphabetical order within each tier
+    const rankOfficial = (t) => jaIncludeTags.has(t.id) ? 0 : jaExcludeTags.has(t.id) ? 1 : 2;
+    const sortedOfficial = [...filtered].sort((a, b) => rankOfficial(a) - rankOfficial(b));
+
+    if (!sortedOfficial.length && !activeCustom.length && !showCustomAdd) {
         container.innerHTML = '<div class="browse-tags-empty">No matching tags</div>';
         return;
     }
 
-    container.innerHTML = filtered.map(tag => {
+    const customAddHtml = showCustomAdd ? `
+        <div class="browse-tag-filter-item browse-tag-custom-add" data-custom-tag="${escapeHtml(filterTrim)}">
+            <button type="button" class="browse-tag-state-btn state-include" title="Add filter (Shift+Click to exclude)"><i class="fa-solid fa-plus"></i></button>
+            <span class="tag-label">Add ${wildcardQuery ? 'wildcard' : 'custom tag'} <strong>${escapeHtml(filterTrim)}</strong></span>
+        </div>
+    ` : '';
+
+    const activeCustomHtml = activeCustom.map(({ pattern, state }) => {
+        const included = state === 'include';
+        const stateClass = included ? 'state-include' : 'state-exclude';
+        const stateIcon = included ? '<i class="fa-solid fa-plus"></i>' : '<i class="fa-solid fa-minus"></i>';
+        const stateTitle = included ? 'Included (click to exclude)' : 'Excluded (click to clear)';
+        const kindLabel = isWildcardPattern(pattern) ? 'wildcard' : 'custom';
+        return `
+            <div class="browse-tag-filter-item" data-custom-pattern="${escapeHtml(pattern)}">
+                <button type="button" class="browse-tag-state-btn ${stateClass}" title="${stateTitle}">${stateIcon}</button>
+                <span class="tag-label">${escapeHtml(pattern)}</span>
+                <span class="tag-count">${kindLabel}</span>
+            </div>
+        `;
+    }).join('');
+
+    const officialHtml = sortedOfficial.map(tag => {
         const included = jaIncludeTags.has(tag.id);
         const excluded = jaExcludeTags.has(tag.id);
         const stateClass = included ? 'state-include' : excluded ? 'state-exclude' : 'state-neutral';
@@ -1408,15 +1578,41 @@ function renderTagsList(filter = '') {
         const stateTitle = included ? 'Included (click to exclude)' : excluded ? 'Excluded (click to clear)' : 'Click to include';
         return `
             <div class="browse-tag-filter-item" data-tag-id="${tag.id}">
-                <button class="browse-tag-state-btn ${stateClass}" title="${stateTitle}">${stateIcon}</button>
+                <button type="button" class="browse-tag-state-btn ${stateClass}" title="${stateTitle}">${stateIcon}</button>
                 <span class="tag-label">${escapeHtml(tag.name)}</span>
             </div>
         `;
     }).join('');
 
-    container.querySelectorAll('.browse-tag-filter-item').forEach(item => {
+    container.innerHTML = customAddHtml + activeCustomHtml + officialHtml;
+
+    container.querySelector('.browse-tag-custom-add')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void addTagFilterFromInput(filterTrim, e.shiftKey);
+    });
+
+    container.querySelectorAll('.browse-tag-filter-item[data-custom-pattern]').forEach(item => {
+        const pattern = item.dataset.customPattern;
+        item.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (jaCustomIncludeTags.has(pattern)) {
+                jaCustomIncludeTags.delete(pattern);
+                jaCustomExcludeTags.add(pattern);
+            } else if (jaCustomExcludeTags.has(pattern)) {
+                jaCustomExcludeTags.delete(pattern);
+            } else {
+                jaCustomIncludeTags.add(pattern);
+            }
+            renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
+            updateTagsButton();
+            loadCharacters(false);
+        });
+    });
+
+    container.querySelectorAll('.browse-tag-filter-item[data-tag-id]').forEach(item => {
         const tagId = Number(item.dataset.tagId);
-        item.addEventListener('click', () => {
+        item.addEventListener('click', (e) => {
+            e.stopPropagation();
             // neutral -> include -> exclude -> neutral
             if (jaIncludeTags.has(tagId)) {
                 jaIncludeTags.delete(tagId);
@@ -1437,7 +1633,7 @@ function updateTagsButton() {
     const btn = document.getElementById('janitoraiTagsBtn');
     const label = document.getElementById('janitoraiTagsBtnLabel');
     if (!btn) return;
-    const count = jaIncludeTags.size + jaExcludeTags.size + jaSessionExcludeNames.size;
+    const count = jaIncludeTags.size + jaExcludeTags.size + jaCustomIncludeTags.size + jaCustomExcludeTags.size;
     btn.classList.toggle('has-filters', count > 0);
     if (label) label.innerHTML = count > 0 ? `Tags <span class="tag-count">(${count})</span>` : 'Tags';
 }
@@ -1484,7 +1680,18 @@ const jaModeCache = { browse: null, following: null };
 
 // A cache entry taken under a different query signature is stale and discarded on restore.
 function jaQuerySignature() {
-    return JSON.stringify([jaSortMode, jaContentMode, jaCurrentSearch, jaCreatorFilter?.id || null, [...jaIncludeTags].sort(), [...jaExcludeTags].sort(), jaFilterMinTokens, jaFilterMaxTokens]);
+    return JSON.stringify([
+        jaSortMode,
+        jaContentMode,
+        jaCurrentSearch,
+        jaCreatorFilter?.id || null,
+        [...jaIncludeTags].sort(),
+        [...jaExcludeTags].sort(),
+        [...jaCustomIncludeTags].sort(),
+        [...jaCustomExcludeTags].sort(),
+        jaFilterMinTokens,
+        jaFilterMaxTokens,
+    ]);
 }
 
 function stashModeState(mode) {
@@ -1626,6 +1833,14 @@ async function toggleCreatorFollow() {
     }
 }
 
+function syncSearchPlaceholder() {
+    const input = document.getElementById('janitoraiSearchInput');
+    if (!input) return;
+    input.placeholder = jaCreatorFilter
+        ? `Search within ${jaCreatorFilter.name}'s characters...`
+        : 'Search JanitorAI characters...';
+}
+
 function filterByCreator(creatorId, creatorName) {
     if (!creatorId) {
         showToast('That card did not carry a creator id', 'warning');
@@ -1639,6 +1854,7 @@ function filterByCreator(creatorId, creatorName) {
 
     const searchInput = document.getElementById('janitoraiSearchInput');
     if (searchInput) searchInput.value = '';
+    syncSearchPlaceholder();
     document.getElementById('janitoraiClearSearchBtn')?.classList.add('hidden');
 
     // Entering a creator resets sort to newest instead of inheriting the global sort.
@@ -1787,6 +2003,7 @@ function clearCreatorFilter(reload = true) {
     jaFollowingCurrentCreator = false;
     document.getElementById('janitoraiCreatorBanner')?.classList.add('hidden');
     syncCreatorFollowBtn();
+    syncSearchPlaceholder();
     if (reload && _returnToFollowing) {
         _returnToFollowing = false;
         // Drop creator-scoped results so setMode does not stash them as the Browse cache.
@@ -1796,9 +2013,14 @@ function clearCreatorFilter(reload = true) {
         return;
     }
     _returnToFollowing = false;
-    // Resync jaSortMode to the main sort select, which creator entry left untouched.
+    // Resync jaSortMode to the main sort select, or keep relevance if a search query is active.
     const mainSort = document.getElementById('janitoraiSortSelect');
-    if (mainSort && HAMPTER_SORTS.includes(mainSort.value)) jaSortMode = mainSort.value;
+    if (jaCurrentSearch) {
+        jaSortMode = 'relevance';
+        if (mainSort) { mainSort.value = 'relevance'; mainSort._customSelect?.update?.(); }
+    } else if (mainSort && HAMPTER_SORTS.includes(mainSort.value)) {
+        jaSortMode = mainSort.value;
+    }
     if (reload) {
         jaCharacters = [];
         loadCharacters(false);
@@ -1810,19 +2032,25 @@ function doSearch() {
     const clearBtn = document.getElementById('janitoraiClearSearchBtn');
     const val = (input?.value || '').trim();
 
-    if (jaCreatorFilter) clearCreatorFilter(false);
-
+    // Keep jaCreatorFilter active so typing a keyword filters within that creator's cards;
+    // the creator banner's clear button returns to global search.
     jaCurrentSearch = val;
     if (clearBtn) clearBtn.classList.toggle('hidden', !val);
 
     // The ranked sorts score over a recency window, so pairing one with a query narrows the
     // results to whatever matches AND happens to be ranking right now. A query always wants
     // relevance; the sort select stays live, so a deliberate ordering is still one click away.
-    const sortSelect = document.getElementById('janitoraiSortSelect');
-    if (val && sortSelect && jaSortMode !== 'relevance') {
+    const activeSortEl = document.getElementById(jaCreatorFilter ? 'janitoraiCreatorSortSelect' : 'janitoraiSortSelect');
+    if (val && activeSortEl && jaSortMode !== 'relevance') {
         jaSortMode = 'relevance';
-        sortSelect.value = 'relevance';
-        sortSelect._customSelect?.update?.();
+        activeSortEl.value = 'relevance';
+        activeSortEl._customSelect?.update?.();
+    } else if (!val && jaCreatorFilter && jaSortMode === 'relevance') {
+        jaSortMode = 'latest';
+        if (activeSortEl) {
+            activeSortEl.value = 'latest';
+            activeSortEl._customSelect?.update?.();
+        }
     }
 
     loadCharacters(false);
@@ -1895,7 +2123,12 @@ function initView() {
         if (input) input.value = '';
         document.getElementById('janitoraiClearSearchBtn')?.classList.add('hidden');
         jaCurrentSearch = '';
-        clearCreatorFilter(false);
+        // Preserve active creator filter; only the creator banner's clear button returns to global search.
+        if (jaCreatorFilter && jaSortMode === 'relevance') {
+            jaSortMode = 'latest';
+            const creatorSort = document.getElementById('janitoraiCreatorSortSelect');
+            if (creatorSort) { creatorSort.value = 'latest'; creatorSort._customSelect?.update?.(); }
+        }
         loadCharacters(false);
     });
 
@@ -1953,6 +2186,8 @@ function initView() {
         const el = document.getElementById('janitoraiCreatorSortSelect');
         if (!el || !HAMPTER_SORTS.includes(el.value)) return;
         jaSortMode = el.value;
+        const input = document.getElementById('janitoraiSearchInput');
+        if (input) jaCurrentSearch = input.value.trim();
         jaCharacters = [];
         jaGridRenderedCount = 0;
         jaCurrentPage = 1;
@@ -1996,12 +2231,19 @@ function initView() {
     if (tagSearchInput) {
         const debouncedFilter = debounce((val) => renderTagsList(val), 200);
         tagSearchInput.addEventListener('input', () => debouncedFilter(tagSearchInput.value));
+        tagSearchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                void addTagFilterFromInput(tagSearchInput.value, e.shiftKey);
+            }
+        });
     }
 
     on('janitoraiTagsClearBtn', 'click', () => {
         jaIncludeTags.clear();
         jaExcludeTags.clear();
-        jaSessionExcludeNames.clear();
+        jaCustomIncludeTags.clear();
+        jaCustomExcludeTags.clear();
         renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
         updateTagsButton();
         loadCharacters(false);
@@ -2106,7 +2348,14 @@ function ensureModalEventsAttached() {
                         jaIncludeTags.delete(tagId);
                         jaExcludeTags.add(tagId);
                     } else {
-                        jaSessionExcludeNames.add(tagKey(tagName));
+                        const norm = normalizeCustomTagPattern(tagName);
+                        for (const p of [...jaCustomIncludeTags]) {
+                            if (normalizeCustomTagPattern(p) === norm) jaCustomIncludeTags.delete(p);
+                        }
+                        for (const p of [...jaCustomExcludeTags]) {
+                            if (normalizeCustomTagPattern(p) === norm) jaCustomExcludeTags.delete(p);
+                        }
+                        jaCustomExcludeTags.add(tagName);
                     }
                     updateTagsButton();
                     renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
@@ -2120,22 +2369,22 @@ function ensureModalEventsAttached() {
                 if (tagId) {
                     jaExcludeTags.delete(tagId);
                     jaIncludeTags.add(tagId);
-                    updateTagsButton();
-                    renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
-                    closePreviewModal();
-                    if (jaMode === 'following') setMode('browse');
-                    loadCharacters(false);
-                    showToast(`Filtering by tag "${tagName}"`, 'info');
-                    return;
+                } else {
+                    const norm = normalizeCustomTagPattern(tagName);
+                    for (const p of [...jaCustomExcludeTags]) {
+                        if (normalizeCustomTagPattern(p) === norm) jaCustomExcludeTags.delete(p);
+                    }
+                    for (const p of [...jaCustomIncludeTags]) {
+                        if (normalizeCustomTagPattern(p) === norm) jaCustomIncludeTags.delete(p);
+                    }
+                    jaCustomIncludeTags.add(tagName);
                 }
-
-                // Custom tag without catalogue ID: fall back to text search
+                updateTagsButton();
+                renderTagsList(document.getElementById('janitoraiTagsSearchInput')?.value || '');
                 closePreviewModal();
                 if (jaMode === 'following') setMode('browse');
-                const searchInput = document.getElementById('janitoraiSearchInput');
-                if (searchInput) searchInput.value = tagName;
-                doSearch();
-                showToast(`Searching for "${tagName}"`, 'info');
+                loadCharacters(false);
+                showToast(`Filtering by tag "${tagName}"`, 'info');
             });
         }
 
@@ -2329,7 +2578,7 @@ class JanitoraiBrowseView extends BrowseView {
                 </button>
                 <div id="janitoraiTagsDropdown" class="dropdown-menu browse-tags-dropdown hidden">
                     <div class="browse-tags-search-row">
-                        <input type="search" id="janitoraiTagsSearchInput" placeholder="Search tags..." autocomplete="one-time-code">
+                        <input type="search" id="janitoraiTagsSearchInput" placeholder="Search or add #tag / *wildcard*..." autocomplete="one-time-code">
                         <button id="janitoraiTagsClearBtn" class="glass-btn icon-only" title="Clear all tag filters">
                             <i class="fa-solid fa-rotate-left"></i>
                         </button>
@@ -2407,6 +2656,7 @@ class JanitoraiBrowseView extends BrowseView {
                             <option value="popular">Popular</option>
                             <option value="trending">Trending</option>
                             <option value="trending24">Trending (24h)</option>
+                            <option value="relevance">Relevance</option>
                         </select>
                         <button id="janitoraiFollowCreatorBtn" class="glass-btn browse-author-follow-btn" title="Follow this creator on JanitorAI" style="display: none;">
                             <i class="fa-solid fa-heart"></i> <span>Follow</span>

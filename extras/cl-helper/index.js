@@ -1669,13 +1669,18 @@ const SAUCEPAN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 const SAUCEPAN_MAX_BYTES = 10 * 1024 * 1024;
 const SAUCEPAN_ALLOWED_PATHS = [
     /^\/api\/v1\/search$/,
+    /^\/api\/v1\/search\/lorebooks$/,
     /^\/api\/v1\/fandoms$/,
     /^\/api\/v2\/users\/[A-Za-z0-9_.-]+\/companions$/,
     /^\/api\/v2\/companions\/[a-zA-Z0-9-]+$/,
+    /^\/api\/v2\/companions\/[a-zA-Z0-9-]+\/lorebooks$/,
+    /^\/api\/v2\/lorebooks\/[a-zA-Z0-9-]+$/,
+    /^\/api\/v2\/lorebooks\/[a-zA-Z0-9-]+\/chapters$/,
     /^\/api\/v1\/companion\/definition$/,
     /^\/cdn\/.+$/,
 ];
 const SAUCEPAN_POST_PATH = '/api/v1/search';
+const SAUCEPAN_LOREBOOK_POST_PATH = '/api/v1/search/lorebooks';
 const SAUCEPAN_MAX_SEARCH_LEN = 500;
 const SAUCEPAN_MAX_TAG_LEN = 64;
 const SAUCEPAN_MAX_TAGS = 100;
@@ -1763,6 +1768,40 @@ function sanitizeSaucepanSearchBody(input) {
         hide_hidden_content: asBool(input.hide_hidden_content),
         open_definition_only: asBool(input.open_definition_only),
     };
+}
+
+const SAUCEPAN_LOREBOOK_ORDERS = new Set([
+    'posted_at', 'companion_count', 'relevance', 'random',
+    'created', 'updated', 'name', 'total_word_count', 'favorite_count', 'favorited_at',
+]);
+
+function sanitizeSaucepanLorebookSearchBody(input) {
+    if (!input || typeof input !== 'object') return null;
+    const asString = (v, max) => (typeof v === 'string' && v.length <= max) ? v : null;
+    const asBool = (v) => typeof v === 'boolean' ? v : false;
+    const asTagArray = (v) => Array.isArray(v)
+        ? v.filter(t => typeof t === 'string' && t.length <= SAUCEPAN_MAX_TAG_LEN).slice(0, SAUCEPAN_MAX_TAGS)
+        : [];
+    const asInt = (v, min, max, fallback) => {
+        const n = Number(v);
+        return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+    };
+
+    const orderBy = asString(input.order_by, SAUCEPAN_MAX_ORDER_LEN);
+    const body = {
+        order_by: orderBy && SAUCEPAN_LOREBOOK_ORDERS.has(orderBy) ? orderBy : 'favorite_count',
+        asc: asBool(input.asc),
+        limit: asInt(input.limit, 1, 100, 36),
+        page: asInt(input.page, 1, 500, 1),
+        sus: asBool(input.sus),
+    };
+    const query = asString(input.query ?? input.text_search, SAUCEPAN_MAX_SEARCH_LEN);
+    if (query) body.query = query;
+    const tags = asTagArray(input.tags);
+    if (tags.length) body.tags = tags;
+    const excludedTags = asTagArray(input.excluded_tags);
+    if (excludedTags.length) body.excluded_tags = excludedTags;
+    return body;
 }
 
 let _zstdDecompressAsync = null;
@@ -1894,14 +1933,21 @@ function registerSaucepanRoutes(router) {
         const isPost = req.method === 'POST';
         let bodyStr = null;
         if (isPost) {
-            if (normalizedPath !== SAUCEPAN_POST_PATH) {
+            if (normalizedPath === SAUCEPAN_POST_PATH) {
+                const sanitized = sanitizeSaucepanSearchBody(req.body);
+                if (!sanitized) {
+                    return res.status(400).json({ error: 'Invalid search body' });
+                }
+                bodyStr = JSON.stringify(sanitized);
+            } else if (normalizedPath === SAUCEPAN_LOREBOOK_POST_PATH) {
+                const sanitized = sanitizeSaucepanLorebookSearchBody(req.body);
+                if (!sanitized) {
+                    return res.status(400).json({ error: 'Invalid lorebook search body' });
+                }
+                bodyStr = JSON.stringify(sanitized);
+            } else {
                 return res.status(400).json({ error: 'POST not allowed for this path' });
             }
-            const sanitized = sanitizeSaucepanSearchBody(req.body);
-            if (!sanitized) {
-                return res.status(400).json({ error: 'Invalid search body' });
-            }
-            bodyStr = JSON.stringify(sanitized);
         }
 
         const headers = {

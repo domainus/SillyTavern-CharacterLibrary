@@ -249,6 +249,9 @@ function createModal() {
                                 <button class="dropdown-item" id="lbAiBtn">
                                     <i class="fa-solid fa-wand-magic-sparkles"></i> Generate with AI
                                 </button>
+                                <button class="dropdown-item" id="lbBrowseOnlineBtn">
+                                    <i class="fa-solid fa-book-atlas"></i> Browse Online Lorebooks
+                                </button>
                             </div>
                         </div>
                         <button class="lb-import-btn" id="lbImportBtn" title="Import a lorebook file (.json)">
@@ -2503,6 +2506,10 @@ function attachEvents() {
     document.getElementById('lbAiBtn')?.addEventListener('click', () => {
         document.getElementById('lbNewMenu')?.classList.add('hidden');
         aiOpenGenerate('new');
+    });
+    document.getElementById('lbBrowseOnlineBtn')?.addEventListener('click', () => {
+        document.getElementById('lbNewMenu')?.classList.add('hidden');
+        window.openOnlineLorebooksModal?.('chub');
     });
     // close the split menu on any outside click
     document.addEventListener('click', (e) => {

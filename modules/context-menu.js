@@ -327,6 +327,18 @@ function buildSingleMenuItems(char, cardElement) {
     });
 
     items.push({
+        icon: 'fa-solid fa-clone',
+        label: 'Duplicate Card',
+        action: () => window.duplicateCharacterCard?.(char)
+    });
+
+    items.push({
+        icon: 'fa-solid fa-file-arrow-up',
+        label: 'Update from File...',
+        action: () => window.updateCharacterFromFile?.(char)
+    });
+
+    items.push({
         icon: 'fa-solid fa-download',
         label: 'Export Character',
         action: () => exportCharacter(char)

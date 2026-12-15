@@ -1,4 +1,5 @@
 import * as CoreAPI from './core-api.js';
+import { matchesWildcard } from './tag-utils.js';
 
 const debugLog = (...args) => {
     if (CoreAPI.getSetting?.('debugMode')) {
@@ -711,8 +712,8 @@ function renderLibraryTab() {
     const virtual = makeVirtualList(content, (tag) => buildRow(tag));
 
     const renderList = (filterText = '') => {
-        const lowerFilter = filterText.toLowerCase();
-        const matchedTags = !lowerFilter ? sortedTags : sortedTags.filter(t => t.toLowerCase().includes(lowerFilter));
+        const query = filterText.trim();
+        const matchedTags = !query ? sortedTags : sortedTags.filter(t => matchesWildcard(t, query));
         if (!virtual.set(matchedTags)) {
             content.innerHTML = emptyStateHtml('fa-magnifying-glass', 'No tags match', 'Try a different search.');
         }
@@ -765,13 +766,13 @@ function renderDupeGroups(groups, filterText = '') {
     content.onscroll = null;
     content.innerHTML = '';
 
-    const lowerFilter = filterText.trim().toLowerCase();
-    if (lowerFilter) {
-        groups = groups.filter(variants => variants.some(v => v.name.toLowerCase().includes(lowerFilter)));
+    const query = filterText.trim();
+    if (query) {
+        groups = groups.filter(variants => variants.some(v => matchesWildcard(v.name, query)));
     }
 
     if (groups.length === 0) {
-        if (lowerFilter) {
+        if (query) {
             content.innerHTML = emptyStateHtml('fa-magnifying-glass', 'No duplicate groups match', 'Try a different search.');
         } else {
             // All merged: drop back to the flat list instead of stranding an empty review
@@ -1231,7 +1232,7 @@ function injectModal() {
             <div class="cl-modal-body tgm-body">
                 <div class="tgm-pane" data-tab="library">
                     <div class="tgm-toolbar">
-                        <input type="search" id="tgmSearchInput" class="cl-input" placeholder="Search tags..." autocomplete="one-time-code" title="Filter the tag list (also filters the duplicate review)">
+                        <input type="search" id="tgmSearchInput" class="cl-input" placeholder="Search tags (* or ?)..." autocomplete="one-time-code" title="Filter the tag list (supports * and ? wildcards; also filters the duplicate review)">
                         <button id="tgmSortBtn" class="tgm-icon-btn tgm-tool-btn"><i class="fa-solid fa-arrow-down-a-z"></i></button>
                         <button id="tgmUndoBtn" class="tgm-icon-btn tgm-tool-btn hidden" title="Undo last bulk run"><i class="fa-solid fa-clock-rotate-left"></i></button>
                         <button id="tgmDupeChip" class="tgm-dupe-chip hidden"><i class="fa-solid fa-triangle-exclamation"></i> <span></span> dupes</button>

@@ -1,0 +1,50 @@
+/* SpicyChat browse view styles.
+ *
+ * Grid, cards, feature badges, tags dropdown, and preview modal reuse
+ * browse-shared.css; only SpicyChat-specific touches live here.
+ */
+
+/* Subtle lock indicator for cards whose definitions are hidden by the creator */
+.browse-feature-badge.spicy-hidden-def {
+    color: #f0a500;
+}
+
+/* Status line above grid (result count) */
+.spicy-status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    padding: 0 4px;
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+}
+
+.spicy-status-bar.hidden {
+    display: none;
+}
+
+/* Tag dropdown hint footer */
+.spicy-tags-hint {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--glass-border);
+    font-size: var(--font-xs);
+    color: var(--text-muted);
+    line-height: 1.4;
+}
+
+/* Creator text on cards (SpicyChat has no dedicated creator-profile endpoint) */
+#spicyGrid .browse-card-creator {
+    font-size: var(--font-md);
+    color: var(--text-secondary);
+    margin-bottom: 8px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Clickable tag chips in preview modal */
+#spicyCharTags .browse-tag.browse-tag-clickable {
+    cursor: pointer;
+}

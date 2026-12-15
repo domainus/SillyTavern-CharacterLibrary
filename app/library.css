@@ -1408,6 +1408,54 @@ body {
     border-color: var(--accent);
 }
 
+/* Clickable local tag chips (grid cards & detail sidebar) */
+.cl-tag-clickable {
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.card-tag.cl-tag-clickable:hover {
+    background: rgba(var(--accent-rgb), 0.45);
+    border-color: var(--accent);
+    transform: translateY(-1px);
+}
+
+.modal-tag.cl-tag-clickable:hover {
+    background: rgba(var(--accent-rgb), 0.3);
+    border-color: var(--accent);
+    transform: translateY(-1px);
+}
+
+.cl-tag-clickable.cl-tag-active-include {
+    background: rgba(var(--accent-rgb), 0.4);
+    border-color: var(--accent);
+}
+
+.cl-tag-clickable.cl-tag-active-exclude {
+    background: rgba(var(--cl-error-bright-rgb, 231, 76, 60), 0.25);
+    border-color: rgba(var(--cl-error-bright-rgb, 231, 76, 60), 0.7);
+    text-decoration: line-through;
+}
+
+/* Optional collapsible advanced rows inside Settings groups (e.g. gateway per-host overrides) */
+.settings-advanced {
+    margin-top: 8px;
+    border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+    padding-top: 8px;
+}
+
+.settings-advanced > summary {
+    cursor: pointer;
+    font-size: var(--font-sm, 12px);
+    color: var(--text-secondary);
+    user-select: none;
+    margin-bottom: 6px;
+}
+
+.settings-advanced > summary:hover {
+    color: var(--text-primary);
+}
+
 /* Editable Tags */
 .modal-tag.editable {
     display: inline-flex;
