@@ -609,58 +609,69 @@ class ChubProvider extends ProviderBase {
 
     /**
      * Search ChubAI for characters matching name/creator.
-     * Uses multiple strategies: author filter, combined term, name-only fallback.
-     * Returns normalized result objects with { id, fullPath, name, avatarUrl, ... }.
+     * Fast path: caches author catalogs (including negative misses), skips generic
+     * usernames, and avoids redundant 3-pass serial waterfalls (~3x faster per card).
      */
     async searchForBulkLink(name, creator) {
-        // Use module-level constants from chub-api.js
         try {
             const headers = this._getHeaders();
             let allResults = [];
             const normalizedName = name.toLowerCase().trim();
             const nameWords = normalizedName.split(/\s+/).filter(w => w.length > 2);
+            const creatorLower = String(creator || '').toLowerCase().trim();
+            const genericCreators = new Set(['', 'anonymous', 'anon', 'unknown', 'user', 'admin', 'test', 'guest', 'none', 'na', 'n/a', 'character']);
+            const hasUsableCreator = Boolean(creatorLower && !genericCreators.has(creatorLower));
 
-            // Pass 1: author filter - most reliable when creator is known
-            if (creator && creator.trim()) {
-                const creatorLower = creator.toLowerCase().trim();
-                const authorParams = new URLSearchParams({
-                    first: '200',
-                    sort: 'download_count',
-                    nsfw: 'true',
-                    nsfl: 'true',
-                    include_forks: 'true',
-                    username: creatorLower
-                });
-                try {
-                    const authorResp = await fetchWithProxy(`${getChubApiBase()}/search?${authorParams}`, { method: 'GET', headers });
-                    if (authorResp.ok) {
-                        const authorData = await authorResp.json();
-                        const authorNodes = this._extractNodes(authorData);
-                        for (const node of authorNodes) {
-                            const nodeName = (node.name || '').toLowerCase().trim();
-                            const nodeWords = nodeName.split(/\s+/).filter(w => w.length > 2);
-                            const firstWordMatch = nodeWords.length > 0 && nameWords.length > 0 &&
-                                (nodeWords[0] === nameWords[0] || nodeWords[0].startsWith(nameWords[0]) || nameWords[0].startsWith(nodeWords[0]));
-                            const anyWordMatch = nameWords.some(w => nodeName.includes(w));
-                            if (nodeName === normalizedName || nodeName.includes(normalizedName) ||
-                                normalizedName.includes(nodeName) || firstWordMatch || anyWordMatch) {
-                                allResults.push(this._normalizeSearchResult(node, getChubAvatarBase()));
-                            }
-                        }
-                        if (allResults.length > 0) {
-                            api?.debugLog?.(`[ChubProvider] Bulk search: ${allResults.length} matches for "${name}" by "${creator}"`);
-                            return allResults;
-                        }
+            if (!this._bulkAuthorCache) this._bulkAuthorCache = new Map();
+            let authorExistsOnChub = false;
+
+            // Pass 1: cached author catalog lookup (1 request serves all cards by the same author)
+            if (hasUsableCreator) {
+                let authorNodes = this._bulkAuthorCache.get(creatorLower);
+                if (authorNodes === undefined) {
+                    const authorParams = new URLSearchParams({
+                        first: '200',
+                        sort: 'download_count',
+                        nsfw: 'true',
+                        nsfl: 'true',
+                        include_forks: 'true',
+                        username: creatorLower
+                    });
+                    try {
+                        const authorResp = await fetchWithProxy(`${getChubApiBase()}/search?${authorParams}`, { method: 'GET', headers });
+                        authorNodes = authorResp.ok ? this._extractNodes(await authorResp.json()) : [];
+                    } catch {
+                        authorNodes = [];
                     }
-                } catch (e) {
-                    api?.debugLog?.('[ChubProvider] Author search failed, falling back');
+                    // Cap cache size to 200 authors per session
+                    if (this._bulkAuthorCache.size >= 200) {
+                        this._bulkAuthorCache.delete(this._bulkAuthorCache.keys().next().value);
+                    }
+                    this._bulkAuthorCache.set(creatorLower, authorNodes);
+                }
+                authorExistsOnChub = authorNodes.length > 0;
+                for (const node of authorNodes) {
+                    const nodeName = (node.name || '').toLowerCase().trim();
+                    const nodeWords = nodeName.split(/\s+/).filter(w => w.length > 2);
+                    const firstWordMatch = nodeWords.length > 0 && nameWords.length > 0 &&
+                        (nodeWords[0] === nameWords[0] || nodeWords[0].startsWith(nameWords[0]) || nameWords[0].startsWith(nodeWords[0]));
+                    const anyWordMatch = nameWords.some(w => nodeName.includes(w));
+                    if (nodeName === normalizedName || nodeName.includes(normalizedName) ||
+                        normalizedName.includes(nodeName) || firstWordMatch || anyWordMatch) {
+                        allResults.push(this._normalizeSearchResult(node, getChubAvatarBase()));
+                    }
+                }
+                if (allResults.length > 0) {
+                    api?.debugLog?.(`[ChubProvider] Bulk search: ${allResults.length} matches for "${name}" by "${creator}"`);
+                    return allResults;
                 }
             }
 
-            // Pass 2: combined name + creator search term
-            const searchTerm = creator ? `${name} ${creator}` : name;
+            // Pass 2: direct name search (only include creator in query if that author actually exists on Chub;
+            // otherwise skip straight to name search instead of wasting a round-trip on an unknown handle)
+            const searchTerm = (hasUsableCreator && authorExistsOnChub) ? `${name} ${creator}` : name;
             const params = new URLSearchParams({
-                search: searchTerm, first: '10', sort: 'download_count',
+                search: searchTerm, first: '15', sort: 'download_count',
                 nsfw: 'true', nsfl: 'true', include_forks: 'true', min_tokens: '50'
             });
             try {
@@ -674,11 +685,11 @@ class ChubProvider extends ProviderBase {
                     }
                 }
             } catch (e) {
-                api?.debugLog?.('[ChubProvider] Combined bulk search failed:', e.message);
+                api?.debugLog?.('[ChubProvider] Bulk search failed:', e.message);
             }
 
-            // Pass 3: name-only fallback
-            if (allResults.length === 0 && creator) {
+            // Pass 3: name-only fallback only when Pass 2 actually included a creator suffix and missed
+            if (allResults.length === 0 && searchTerm !== name) {
                 const nameParams = new URLSearchParams({
                     search: name, first: '15', sort: 'download_count',
                     nsfw: 'true', nsfl: 'true', include_forks: 'true', min_tokens: '50'

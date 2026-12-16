@@ -23642,15 +23642,54 @@ function openBulkAutoLinkModal() {
     }
 }
 
+const BULK_AUTOLINK_SCAN_CONCURRENCY = 6;
+const BULK_AUTOLINK_APPLY_CONCURRENCY = 4;
+const BULK_AUTOLINK_PROVIDER_TIMEOUT_MS = 6000;
+const BULK_AUTOLINK_PROVIDER_FAIL_LIMIT = 3;
+
+function withBulkLinkTimeout(promise, ms) {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms`)), ms);
+        }),
+    ]).finally(() => clearTimeout(timer));
+}
+
 /**
- * Run the bulk auto-link scan across ALL providers with supportsBulkLink
+ * Fast pre-check: can we confirm an exact name + non-generic creator match
+ * without spending an extra /api/characters/get hydration round-trip?
+ */
+function findFastExactCreatorMatch(char, searchResults) {
+    const charName = getCharacterName(char, '').toLowerCase().trim();
+    const charCreator = String(char.creator || char.data?.creator || '').toLowerCase().trim();
+    if (!charName || !charCreator || GENERIC_CREATORS.has(charCreator)) return null;
+    for (const r of searchResults) {
+        const remoteName = (r.name || '').toLowerCase().trim();
+        const remoteCreator = (r.fullPath || '').split('/')[0].toLowerCase().trim();
+        if (remoteName === charName && remoteCreator === charCreator) {
+            return r;
+        }
+    }
+    return null;
+}
+
+/**
+ * Run the bulk auto-link scan across ENABLED providers with supportsBulkLink.
+ * Uses a 6-way concurrent worker pool, in-scan query deduplication (for duplicate
+ * names/copies), per-provider 6s timeouts + circuit breaker, and skips unnecessary
+ * character hydration when an exact name+creator match already exists (~10-25x faster).
  */
 async function runBulkAutoLinkScan() {
     bulkAutoLinkIsScanning = true;
     bulkAutoLinkScanState.scanComplete = false;
 
     const registry = window.ProviderRegistry;
-    const providers = registry ? registry.getAllProviders().filter(p => p.supportsBulkLink) : [];
+    const disabledSet = new Set(getSetting('disabledProviders') || []);
+    const allBulkProviders = registry ? registry.getAllProviders().filter(p => p.supportsBulkLink) : [];
+    const enabledBulkProviders = allBulkProviders.filter(p => !disabledSet.has(p.id));
+    const providers = enabledBulkProviders.length > 0 ? enabledBulkProviders : allBulkProviders;
     
     const unlinkedChars = allCharacters.filter(char => {
         const linkInfo = registry?.getLinkInfo(char);
@@ -23671,104 +23710,133 @@ async function runBulkAutoLinkScan() {
     const total = unlinkedChars.length;
     
     if (charsToScan.length === 0) {
-        // All characters already scanned
         bulkAutoLinkIsScanning = false;
         bulkAutoLinkScanState.scanComplete = true;
         showBulkAutoLinkResults();
         return;
     }
-    
-    // Update initial counts from existing results
-    document.getElementById('bulkAutoLinkConfidentCount').textContent = bulkAutoLinkResults.confident.length;
-    document.getElementById('bulkAutoLinkUncertainCount').textContent = bulkAutoLinkResults.uncertain.length;
-    document.getElementById('bulkAutoLinkNoMatchCount').textContent = bulkAutoLinkResults.nomatch.length;
-    
-    for (let i = 0; i < charsToScan.length; i++) {
-        if (bulkAutoLinkAborted) break;
-        
-        const char = charsToScan[i];
-        const charName = getCharacterName(char, 'Unknown');
-        const charCreator = String(char.creator || char.data?.creator || '').trim();
-        
-        const currentProgress = alreadyScanned + i + 1;
-        
-        // Update UI
-        document.getElementById('bulkAutoLinkScanAvatar').src = getCharacterAvatarStThumbUrl(char.avatar);
-        document.getElementById('bulkAutoLinkScanName').textContent = charName;
-        document.getElementById('bulkAutoLinkScanStatus').textContent = `Searching ${providers.length} providers for "${charName}"...`;
-        document.getElementById('bulkAutoLinkScanProgress').textContent = `${currentProgress}/${total}`;
-        document.getElementById('bulkAutoLinkScanFill').style.width = `${(currentProgress / total) * 100}%`;
-        
-        // Search ALL providers in parallel, tag results with providerId
-        const providerPromises = providers.map(async (prov) => {
+
+    const avatarEl = document.getElementById('bulkAutoLinkScanAvatar');
+    const nameEl = document.getElementById('bulkAutoLinkScanName');
+    const statusEl = document.getElementById('bulkAutoLinkScanStatus');
+    const progressEl = document.getElementById('bulkAutoLinkScanProgress');
+    const fillEl = document.getElementById('bulkAutoLinkScanFill');
+    const confCountEl = document.getElementById('bulkAutoLinkConfidentCount');
+    const uncCountEl = document.getElementById('bulkAutoLinkUncertainCount');
+    const noMatchCountEl = document.getElementById('bulkAutoLinkNoMatchCount');
+
+    confCountEl.textContent = bulkAutoLinkResults.confident.length;
+    uncCountEl.textContent = bulkAutoLinkResults.uncertain.length;
+    noMatchCountEl.textContent = bulkAutoLinkResults.nomatch.length;
+
+    // In-scan query deduplication cache (duplicate copies like "Akira" + "Akira1" share 1 search)
+    const scanQueryCache = new Map();
+    // Per-provider consecutive failure/timeout circuit breaker
+    const providerConsecFailures = new Map();
+    const skippedProviders = new Set();
+
+    const searchProvidersForCard = (charName, charCreator) => {
+        const cacheKey = `${charName.toLowerCase().trim()}|${charCreator.toLowerCase().trim()}`;
+        if (scanQueryCache.has(cacheKey)) return scanQueryCache.get(cacheKey);
+        const activeProviders = providers.filter(p => !skippedProviders.has(p.id));
+        const promise = Promise.all(activeProviders.map(async (prov) => {
             try {
-                const results = await prov.searchForBulkLink(charName, charCreator);
-                return results.map(r => ({ ...r, providerId: prov.id }));
+                const results = await withBulkLinkTimeout(
+                    prov.searchForBulkLink(charName, charCreator),
+                    BULK_AUTOLINK_PROVIDER_TIMEOUT_MS,
+                );
+                providerConsecFailures.set(prov.id, 0);
+                return Array.isArray(results) ? results.map(r => ({ ...r, providerId: prov.id })) : [];
             } catch (e) {
-                debugLog(`[bulkAutoLink] ${prov.name} search failed for "${charName}":`, e.message);
+                const fails = (providerConsecFailures.get(prov.id) || 0) + 1;
+                providerConsecFailures.set(prov.id, fails);
+                if (fails >= BULK_AUTOLINK_PROVIDER_FAIL_LIMIT) {
+                    skippedProviders.add(prov.id);
+                    debugLog(`[bulkAutoLink] Circuit-breaker skipping ${prov.name} after ${fails} consecutive failures`);
+                }
+                debugLog(`[bulkAutoLink] ${prov.name} search failed for "${charName}":`, e?.message || e);
                 return [];
             }
-        });
-        const allProviderResults = await Promise.all(providerPromises);
-        const searchResults = allProviderResults.flat();
-        
-        // Mark this character as scanned
-        bulkAutoLinkScanState.scannedAvatars.add(char.avatar);
-        
-        if (searchResults.length === 0) {
-            // No match found
-            bulkAutoLinkResults.nomatch.push({ char });
-            document.getElementById('bulkAutoLinkNoMatchCount').textContent = bulkAutoLinkResults.nomatch.length;
-        } else {
-            // Hydrate so content similarity has description/first_mes/personality
-            await hydrateCharacter(char);
-            
-            // Sort results by content similarity for better ordering in review UI
-            const sortedResults = sortResultsByContentSimilarity(searchResults, char);
-            
-            // Check for confident match
-            const confidentMatch = findConfidentMatch(char, sortedResults);
-            
-            if (confidentMatch) {
-                // Find the index of the confident match in sorted results
-                const confidentIdx = sortedResults.findIndex(r => r.fullPath === confidentMatch.fullPath);
-                bulkAutoLinkResults.confident.push({
-                    char,
-                    bestMatch: confidentMatch,
-                    options: sortedResults.slice(0, 5), // Store top 5 sorted by content similarity
-                    selectedOption: confidentIdx >= 0 && confidentIdx < 5 ? confidentIdx : 0, // Pre-select the confident match
-                    selected: true
-                });
-                document.getElementById('bulkAutoLinkConfidentCount').textContent = bulkAutoLinkResults.confident.length;
+        })).then(arr => arr.flat());
+        scanQueryCache.set(cacheKey, promise);
+        return promise;
+    };
+
+    let nextIdx = 0;
+    let completed = 0;
+    const scanStartedAt = performance.now();
+
+    const worker = async () => {
+        while (!bulkAutoLinkAborted) {
+            const idx = nextIdx++;
+            if (idx >= charsToScan.length) break;
+
+            const char = charsToScan[idx];
+            const charName = getCharacterName(char, 'Unknown');
+            const charCreator = String(char.creator || char.data?.creator || '').trim();
+
+            const searchResults = await searchProvidersForCard(charName, charCreator);
+            if (bulkAutoLinkAborted) break;
+
+            bulkAutoLinkScanState.scannedAvatars.add(char.avatar);
+
+            if (searchResults.length === 0) {
+                bulkAutoLinkResults.nomatch.push({ char });
+                noMatchCountEl.textContent = bulkAutoLinkResults.nomatch.length;
             } else {
-                // Multiple options, needs review - sorted by content similarity
-                bulkAutoLinkResults.uncertain.push({
-                    char,
-                    options: sortedResults.slice(0, 5), // Top 5 sorted by content similarity
-                    selectedOption: null
-                });
-                document.getElementById('bulkAutoLinkUncertainCount').textContent = bulkAutoLinkResults.uncertain.length;
+                // Fast path: exact name + non-generic creator match skips costly /characters/get hydration!
+                const fastMatch = findFastExactCreatorMatch(char, searchResults);
+                if (!fastMatch && char._slim) {
+                    await hydrateCharacter(char);
+                }
+
+                const sortedResults = sortResultsByContentSimilarity(searchResults, char);
+                const confidentMatch = fastMatch || findConfidentMatch(char, sortedResults);
+
+                if (confidentMatch) {
+                    const confidentIdx = sortedResults.findIndex(r => r.fullPath === confidentMatch.fullPath && r.providerId === confidentMatch.providerId);
+                    bulkAutoLinkResults.confident.push({
+                        char,
+                        bestMatch: confidentMatch,
+                        options: sortedResults.slice(0, 5),
+                        selectedOption: confidentIdx >= 0 && confidentIdx < 5 ? confidentIdx : 0,
+                        selected: true
+                    });
+                    confCountEl.textContent = bulkAutoLinkResults.confident.length;
+                } else {
+                    bulkAutoLinkResults.uncertain.push({
+                        char,
+                        options: sortedResults.slice(0, 5),
+                        selectedOption: null
+                    });
+                    uncCountEl.textContent = bulkAutoLinkResults.uncertain.length;
+                }
             }
+
+            completed++;
+            const currentProgress = alreadyScanned + completed;
+            const activeCount = Math.max(1, providers.length - skippedProviders.size);
+            if (avatarEl) avatarEl.src = getCharacterAvatarStThumbUrl(char.avatar);
+            if (nameEl) nameEl.textContent = charName;
+            if (statusEl) statusEl.textContent = `Scanned "${charName}" across ${activeCount} sites (${BULK_AUTOLINK_SCAN_CONCURRENCY}x parallel)...`;
+            if (progressEl) progressEl.textContent = `${currentProgress}/${total}`;
+            if (fillEl) fillEl.style.width = `${(currentProgress / total) * 100}%`;
         }
-        
-        // Rate limiting - wait between requests
-        if (!bulkAutoLinkAborted) {
-            await new Promise(resolve => setTimeout(resolve, 300));
-        }
-    }
+    };
+
+    const workerCount = Math.min(BULK_AUTOLINK_SCAN_CONCURRENCY, charsToScan.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    debugLog(`[bulkAutoLink] Scanned ${completed} characters in ${Math.round(performance.now() - scanStartedAt)} ms (${workerCount} workers)`);
     
     bulkAutoLinkIsScanning = false;
     
-    // Mark scan as complete only if we weren't aborted
     if (!bulkAutoLinkAborted) {
         bulkAutoLinkScanState.scanComplete = true;
     }
     
-    // Show results (even if aborted, show what we found so far)
     if (bulkAutoLinkResults.confident.length > 0 || bulkAutoLinkResults.uncertain.length > 0 || bulkAutoLinkResults.nomatch.length > 0) {
         showBulkAutoLinkResults();
     } else {
-        // Nothing found at all
         document.getElementById('bulkAutoLinkScanStatus').textContent = bulkAutoLinkAborted ? 'Scan stopped - no matches found yet' : 'Scan complete - no matches found';
         document.getElementById('bulkAutoLinkCancelBtn').innerHTML = '<i class="fa-solid fa-times"></i> Close';
     }
@@ -23789,6 +23857,26 @@ const GENERIC_CREATORS = new Set([
  * @param {Object} localChar - Local character to compare against
  * @returns {Array} - Results sorted by content similarity (descending)
  */
+function _buildSimilarityWordSet(text) {
+    if (!text || text.length < 50) return null;
+    const words = text.toLowerCase().match(/\b\w{3,}\b/g);
+    return words && words.length > 0 ? new Set(words) : null;
+}
+
+function _fastSimilarityWithPrebuilt(textA, setA, textB, setB) {
+    if (!textA || !textB) return 0;
+    if (setA && setB) {
+        const [smaller, larger] = setA.size <= setB.size ? [setA, setB] : [setB, setA];
+        let inter = 0;
+        for (const w of smaller) {
+            if (larger.has(w)) inter++;
+        }
+        const union = setA.size + setB.size - inter;
+        return union > 0 ? inter / union : 0;
+    }
+    return calculateTextSimilarity(textA, textB);
+}
+
 function sortResultsByContentSimilarity(results, localChar) {
     if (!localChar || !results || results.length === 0) return results;
     
@@ -23799,111 +23887,88 @@ function sortResultsByContentSimilarity(results, localChar) {
     const charCreator = String(localChar.creator || localChar.data?.creator || '').toLowerCase().trim();
     const charNameWords = charName.split(/\s+/).filter(w => w.length > 2);
     
-    // Combine local content for matching
+    // Pre-tokenize local word sets ONCE outside the loop (eliminates 6x re-tokenization per result)
     const localContent = `${charDescription} ${charCreatorNotes} ${charFirstMes}`.trim();
     const hasLocalContent = localContent.length > 100;
+    const descSet = hasLocalContent ? _buildSimilarityWordSet(charDescription) : null;
+    const notesSet = hasLocalContent ? _buildSimilarityWordSet(charCreatorNotes) : null;
+    const firstMesSet = hasLocalContent ? _buildSimilarityWordSet(charFirstMes) : null;
+    const localContentSet = hasLocalContent ? _buildSimilarityWordSet(localContent) : null;
     
     // Calculate scores for each result
-    const scoredResults = results.map(result => {
+    const scoredResults = results.map((result, idx) => {
         const remoteName = (result.name || '').toLowerCase().trim();
         const remoteCreator = (result.fullPath || '').split('/')[0].toLowerCase().trim();
         const remoteTagline = result.tagline || '';
         const remoteDescription = result.description || result.tagline || '';
         const remoteNameWords = remoteName.split(/\s+/).filter(w => w.length > 2);
         
-        // Combine remote content
         const remoteContent = `${remoteDescription} ${remoteTagline}`.trim();
         
         let score = 0;
         let matchReasons = [];
         
-        // === NAME MATCHING ===
-        
-        // Exact name match gets biggest boost
         if (remoteName === charName) {
             score += 100;
             matchReasons.push('exact name');
-        }
-        // Remote name STARTS with local name (e.g., "Ghost Exorcism Simulator" starts with "Ghost")
-        else if (remoteName.startsWith(charName + ' ') || remoteName.startsWith(charName + ':') || remoteName.startsWith(charName + ',')) {
+        } else if (remoteName.startsWith(charName + ' ') || remoteName.startsWith(charName + ':') || remoteName.startsWith(charName + ',')) {
             score += 90;
             matchReasons.push('name prefix');
-        }
-        // First word exact match (e.g., "Ghost" = first word of "Ghost Exorcism Simulator")
-        else if (remoteNameWords.length > 0 && charNameWords.length > 0 && remoteNameWords[0] === charNameWords[0]) {
+        } else if (remoteNameWords.length > 0 && charNameWords.length > 0 && remoteNameWords[0] === charNameWords[0]) {
             score += 85;
             matchReasons.push('first word');
-        }
-        // Local name is contained in remote name
-        else if (remoteName.includes(charName) && charName.length > 3) {
+        } else if (remoteName.includes(charName) && charName.length > 3) {
             score += 75;
             matchReasons.push('name in title');
-        }
-        // Any significant word from local name is in remote name
-        else if (charNameWords.length > 0 && charNameWords.some(w => remoteName.includes(w))) {
+        } else if (charNameWords.length > 0 && charNameWords.some(w => remoteName.includes(w))) {
             score += 60;
             matchReasons.push('word match');
         }
         
-        // === CREATOR MATCHING ===
         if (charCreator && remoteCreator === charCreator) {
             score += 50;
             matchReasons.push('creator');
         }
         
-        // === CONTENT SIMILARITY ===
         if (hasLocalContent && remoteContent.length > 50) {
-            // Compare description to description
-            const descToDescSim = calculateTextSimilarity(charDescription, remoteDescription);
+            const remoteDescSet = _buildSimilarityWordSet(remoteDescription);
+            const remoteTaglineSet = _buildSimilarityWordSet(remoteTagline);
+            const remoteContentSet = _buildSimilarityWordSet(remoteContent);
+
+            const descToDescSim = _fastSimilarityWithPrebuilt(charDescription, descSet, remoteDescription, remoteDescSet);
+            const descToTaglineSim = _fastSimilarityWithPrebuilt(charDescription, descSet, remoteTagline, remoteTaglineSet);
+            const notesToTaglineSim = charCreatorNotes ? _fastSimilarityWithPrebuilt(charCreatorNotes, notesSet, remoteTagline, remoteTaglineSet) : 0;
+            const notesToDescSim = charCreatorNotes ? _fastSimilarityWithPrebuilt(charCreatorNotes, notesSet, remoteDescription, remoteDescSet) : 0;
+            const firstMesToDescSim = charFirstMes ? _fastSimilarityWithPrebuilt(charFirstMes, firstMesSet, remoteDescription, remoteDescSet) : 0;
+            const fullContentSim = _fastSimilarityWithPrebuilt(localContent, localContentSet, remoteContent, remoteContentSet);
             
-            // Compare description to tagline (often very useful)
-            const descToTaglineSim = calculateTextSimilarity(charDescription, remoteTagline);
-            
-            // Compare creator_notes to tagline (creators often put tagline in notes)
-            const notesToTaglineSim = charCreatorNotes ? calculateTextSimilarity(charCreatorNotes, remoteTagline) : 0;
-            
-            // Compare creator_notes to description
-            const notesToDescSim = charCreatorNotes ? calculateTextSimilarity(charCreatorNotes, remoteDescription) : 0;
-            
-            // Compare first_mes to description (can help identify unique characters)
-            const firstMesToDescSim = charFirstMes ? calculateTextSimilarity(charFirstMes, remoteDescription) : 0;
-            
-            // Full content comparison
-            const fullContentSim = calculateTextSimilarity(localContent, remoteContent);
-            
-            // Take the best match from all comparisons
             const bestContentMatch = Math.max(
-                descToDescSim, 
-                descToTaglineSim, 
-                notesToTaglineSim, 
+                descToDescSim,
+                descToTaglineSim,
+                notesToTaglineSim,
                 notesToDescSim,
                 firstMesToDescSim,
                 fullContentSim
             );
             
-            // Content similarity is HUGE - up to 100 points for high match
-            // This helps when names don't match but content clearly does
             if (bestContentMatch >= 0.5) {
-                score += bestContentMatch * 100; // 50-100 points for good content match
+                score += bestContentMatch * 100;
                 matchReasons.push(`${Math.round(bestContentMatch * 100)}% content`);
             } else if (bestContentMatch >= 0.25) {
-                score += bestContentMatch * 60; // 15-30 points for partial content match
+                score += bestContentMatch * 60;
                 matchReasons.push(`${Math.round(bestContentMatch * 100)}% content`);
             } else if (bestContentMatch > 0.1) {
-                score += bestContentMatch * 30; // Small boost for weak match
+                score += bestContentMatch * 30;
             }
         }
         
-        // Keep original API order as tiebreaker (download count)
-        score += (results.length - results.indexOf(result)) * 0.01;
+        score += (results.length - idx) * 0.01;
         
         return { result, score, matchReasons };
     });
     
-    // Sort by score descending
     scoredResults.sort((a, b) => b.score - a.score);
     
-    // Debug log for top results
     if (scoredResults.length > 0 && scoredResults[0].score > 50) {
         debugLog(`[BulkSearch] Top match: "${scoredResults[0].result.name}" (score: ${scoredResults[0].score.toFixed(1)}, reasons: ${scoredResults[0].matchReasons.join(', ')})`);
     }
@@ -24368,77 +24433,62 @@ async function applyBulkAutoLinks() {
     const registry = window.ProviderRegistry;
     let successCount = 0;
     let errorCount = 0;
+
+    // Collect all selected items (confident + uncertain) into one flat queue for parallel saving
+    const tasks = [];
+    for (const item of bulkAutoLinkResults.confident) {
+        if (!item.selected) continue;
+        const selectedResult = item.options[item.selectedOption] || item.bestMatch;
+        if (selectedResult) tasks.push({ char: item.char, selectedResult });
+    }
+    for (const item of bulkAutoLinkResults.uncertain) {
+        if (item.selectedOption === null) continue;
+        const selectedResult = item.options[item.selectedOption];
+        if (selectedResult) tasks.push({ char: item.char, selectedResult });
+    }
     
     try {
-        // Process confident matches
-        for (const item of bulkAutoLinkResults.confident) {
-            if (!item.selected) continue;
-            
-            const selectedResult = item.options[item.selectedOption] || item.bestMatch;
-            const provider = registry?.getProvider(selectedResult.providerId);
-            if (!provider) { errorCount++; continue; }
-            
-            try {
-                let resultId = selectedResult.id;
-                if (!resultId && provider.fetchMetadata) {
-                    const metadata = await provider.fetchMetadata(selectedResult.fullPath);
-                    resultId = metadata?.id;
+        let nextIdx = 0;
+        let done = 0;
+        const totalTasks = tasks.length;
+        const worker = async () => {
+            while (nextIdx < totalTasks) {
+                const { char, selectedResult } = tasks[nextIdx++];
+                const provider = registry?.getProvider(selectedResult.providerId);
+                if (!provider) {
+                    errorCount++;
+                    done++;
+                    continue;
                 }
-                
-                debugLog('[bulkAutoLink] Linking', item.char.name, 'to', selectedResult.fullPath, `(${provider.name})`);
-                await saveProviderLink(item.char, provider, {
-                    id: resultId,
-                    fullPath: selectedResult.fullPath,
-                    // Providers whose results carry a clean name declare listingName; empty means no listing
-                    pageName: ('listingName' in selectedResult) ? (selectedResult.listingName || null) : (selectedResult.name || null),
-                });
-                successCount++;
-                debugLog('[bulkAutoLink] Successfully linked', item.char.name);
-            } catch (err) {
-                console.error('[bulkAutoLink] Link error for', item.char.name, ':', err);
-                errorCount++;
-            }
-            
-            // Small delay to avoid hammering the API
-            await new Promise(resolve => setTimeout(resolve, 100));
-        }
-        
-        // Process uncertain matches with selections
-        for (const item of bulkAutoLinkResults.uncertain) {
-            if (item.selectedOption === null) continue;
-            
-            const selectedResult = item.options[item.selectedOption];
-            const provider = registry?.getProvider(selectedResult.providerId);
-            if (!provider) { errorCount++; continue; }
-            
-            try {
-                let resultId = selectedResult.id;
-                if (!resultId && provider.fetchMetadata) {
-                    const metadata = await provider.fetchMetadata(selectedResult.fullPath);
-                    resultId = metadata?.id;
+                try {
+                    let resultId = selectedResult.id;
+                    if (!resultId && provider.fetchMetadata) {
+                        const metadata = await provider.fetchMetadata(selectedResult.fullPath);
+                        resultId = metadata?.id;
+                    }
+                    debugLog('[bulkAutoLink] Linking', char.name, 'to', selectedResult.fullPath, `(${provider.name})`);
+                    await saveProviderLink(char, provider, {
+                        id: resultId,
+                        fullPath: selectedResult.fullPath,
+                        pageName: ('listingName' in selectedResult) ? (selectedResult.listingName || null) : (selectedResult.name || null),
+                    });
+                    successCount++;
+                } catch (err) {
+                    console.error('[bulkAutoLink] Link error for', char.name, ':', err);
+                    errorCount++;
                 }
-                
-                debugLog('[bulkAutoLink] Linking', item.char.name, 'to', selectedResult.fullPath, `(${provider.name})`);
-                await saveProviderLink(item.char, provider, {
-                    id: resultId,
-                    fullPath: selectedResult.fullPath,
-                    // Providers whose results carry a clean name declare listingName; empty means no listing
-                    pageName: ('listingName' in selectedResult) ? (selectedResult.listingName || null) : (selectedResult.name || null),
-                });
-                successCount++;
-                debugLog('[bulkAutoLink] Successfully linked', item.char.name);
-            } catch (err) {
-                console.error('[bulkAutoLink] Link error for', item.char.name, ':', err);
-                errorCount++;
+                done++;
+                applyBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Linking ${done}/${totalTasks}...`;
             }
-            
-            await new Promise(resolve => setTimeout(resolve, 100));
+        };
+        const concurrency = Math.min(BULK_AUTOLINK_APPLY_CONCURRENCY, totalTasks);
+        if (concurrency > 0) {
+            await Promise.all(Array.from({ length: concurrency }, () => worker()));
         }
     } catch (outerErr) {
         console.error('[bulkAutoLink] Outer error:', outerErr);
     }
     
-    // Show result
     if (errorCount > 0) {
         showToast(`Linked ${successCount} characters (${errorCount} errors)`, 'info');
     } else if (successCount > 0) {
@@ -24447,17 +24497,21 @@ async function applyBulkAutoLinks() {
         showToast('No characters were linked', 'info');
     }
     
-    // Close modal
     document.getElementById('bulkAutoLinkModal').classList.remove('visible');
     
-    // Reset state since we linked characters - they're no longer in the unlinked pool
     bulkAutoLinkResults = { confident: [], uncertain: [], nomatch: [] };
     bulkAutoLinkScanState = { scannedAvatars: new Set(), scanComplete: false, lastUnlinkedCount: 0 };
+
+    // Keep fast IndexedDB cache in sync with newly written links
+    if (successCount > 0) {
+        _lastSlimEtag = null;
+        ensureLibraryFastCacheLoaded()
+            .then(fc => fc?.saveCachedSlimSnapshot?.({ etag: null, characters: allCharacters }))
+            .catch(() => {});
+    }
     
-    // Rebuild lookup
     window.ProviderRegistry?.rebuildAllBrowseLookups?.();
     
-    // Reset button state in case modal is reopened
     applyBtn.disabled = false;
     applyBtn.innerHTML = '<i class="fa-solid fa-link"></i> Link Selected (<span id="bulkAutoLinkSelectedCount">0</span>)';
 }

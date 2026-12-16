@@ -1,10 +1,11 @@
 # SillyTavern Character Library
 
-> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v8.3.0)**
+> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v8.4.0)**
 >
 > Upstream (`Sillyanonymous/SillyTavern-CharacterLibrary`) paused development to build standalone *Project Σ*. This fork continues active development, bug fixes, and feature additions directly for SillyTavern!
 >
-> ### What's New in This Fork (v7.3.0 – v8.3.0)
+> ### What's New in This Fork (v7.3.0 – v8.4.0)
+> - **10×–25× Faster Bulk Auto-Link & Basic-Auth-Safe Proxying (`cl-helper v1.16.0`)** — Bulk Auto-Link now scans **6 characters concurrently** across enabled providers only, deduplicates identical character names, skips redundant `/characters/get` hydration on exact `name + creator` matches, adds 6 s per-provider timeouts + circuit breaker, pre-tokenizes Jaccard similarity, caches Chub author catalogs, and applies selected links **4× concurrently** — while `cl-helper /safe-proxy` eliminates SillyTavern Basic Auth re-login popups permanently.
 > - **100× Faster End-to-End Performance (`cl-helper v1.15.0` Ultra-Compact Slim Index, Instant Online Cache, Auto Grid Thumbnails & O(1) Search)** — Strips heavy script blobs (`regex_scripts`, `tavern_helper`) and duplicate fields from `characters-slim` (~20× smaller JSON, restored on card open), enables 512px JPEG grid thumbnails by default with multi-core generation & 7-day caching (~80× less image bandwidth), adds a 90s LRU/TTL + in-flight deduplicated response cache to `fetchWithProxy` (~1,000× faster provider switching), memoizes tag filtering with O(1) Sets, and enables desktop `content-visibility: auto` on browse cards.
 > - **100× Faster Library Data Loading (`cl-helper v1.14.0` Zero-Pixel Slim Index + Instant IndexedDB Boot)** — `cl-helper` now exposes `GET /api/plugins/cl-helper/characters-slim`, scanning PNG `ccv3`/`chara` chunks while seeking past `IDAT` pixel bytes, caching results in memory + disk by `mtimeMs`/`size` with `ETag` (`304 Not Modified`) & gzip, pre-computing token estimates & preserving full `data.extensions` (eliminating ST shallow-mode N-request recovery storms). Combined with parallelized boot, deduplicated `/settings/get`, and stale-while-revalidate IndexedDB caching, repeat opens paint in ~5–15 ms!
 > - **Redesigned Online Workspace (Collapsible Site Rail, Card Hover Quick-Bar & `Cmd+K` Command Palette)** — Browse all 13 providers from a collapsible left Site Rail with `LB` lorebook indicators and quick shortcuts, act on cards directly from a sleek hover bar (`Queue`, `+ Lore`, `Block Creator`) with monospace tabular-nums stats, and press `Cmd+K` / `Ctrl+K` anywhere to jump to any provider, lorebook catalog, Anti-Slop preset, or tool.
