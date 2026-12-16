@@ -3525,3 +3525,213 @@ html.cl-mobile .bg-import-widget {
     justify-content: center;
     gap: 8px;
 }
+
+/* ── Anti-Slop / Low-Quality Bot Filter ── */
+.cl-slop-hidden {
+    display: none !important;
+}
+
+.cl-slop-dimmed {
+    opacity: 0.36;
+    filter: grayscale(0.45);
+    transition: opacity 0.16s ease, filter 0.16s ease;
+}
+
+.cl-slop-dimmed:hover {
+    opacity: 0.85;
+    filter: none;
+}
+
+.cl-quality-badge {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    z-index: 4;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    backdrop-filter: blur(8px);
+    pointer-events: auto;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.cl-quality-badge.grade-high {
+    background: rgba(22, 163, 74, 0.88);
+    color: #f0fdf4;
+    border-color: rgba(134, 239, 172, 0.55);
+}
+
+.cl-quality-badge.grade-ok {
+    background: rgba(30, 41, 59, 0.85);
+    color: #e2e8f0;
+}
+
+.cl-quality-badge.grade-low {
+    background: rgba(217, 119, 6, 0.9);
+    color: #fffbeb;
+    border-color: rgba(253, 230, 138, 0.55);
+}
+
+.cl-quality-badge.grade-slop {
+    background: rgba(220, 38, 38, 0.9);
+    color: #fef2f2;
+    border-color: rgba(252, 165, 165, 0.55);
+}
+
+.antislop-count-pill {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(251, 191, 36, 0.22);
+    color: #fde68a;
+    font-size: 0.72rem;
+    font-weight: 600;
+}
+
+.antislop-popover {
+    position: fixed;
+    z-index: 13000;
+    width: min(320px, calc(100vw - 24px));
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: rgba(15, 20, 32, 0.97);
+    backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.6);
+    color: #f1f5f9;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.antislop-pop-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.86rem;
+    color: #fff;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.antislop-pop-header i {
+    color: #fbbf24;
+    margin-right: 4px;
+}
+
+.antislop-pop-close {
+    background: transparent;
+    border: none;
+    color: #94a3b8;
+    font-size: 1.2rem;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.antislop-pop-close:hover {
+    color: #fff;
+}
+
+.antislop-pop-section {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.antislop-pop-label {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.antislop-seg-group {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 9px;
+    background: rgba(0, 0, 0, 0.3);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.antislop-seg-btn {
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #cbd5e1;
+    font-size: 0.78rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.antislop-seg-btn:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.antislop-seg-btn.active {
+    background: rgba(var(--accent-rgb, 139, 92, 246), 0.28);
+    border-color: rgba(var(--accent-rgb, 139, 92, 246), 0.65);
+    color: #fff;
+}
+
+.antislop-pop-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 0.8rem;
+    color: #cbd5e1;
+}
+
+.antislop-pop-checks label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+}
+
+.antislop-pop-checks input {
+    accent-color: var(--accent, #8b5cf6);
+    margin: 0;
+}
+
+.antislop-pop-input {
+    width: 100%;
+    padding: 6px 9px;
+    border-radius: 8px;
+    font-size: 0.8rem;
+}
+
+.antislop-pop-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.antislop-pop-stats {
+    font-size: 0.75rem;
+    color: #94a3b8;
+}
+
+.antislop-reveal-btn {
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.14);
+    color: #fde68a;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.antislop-reveal-btn:hover {
+    background: rgba(251, 191, 36, 0.26);
+}

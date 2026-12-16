@@ -1,10 +1,11 @@
 # SillyTavern Character Library
 
-> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v7.7.0)**
+> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v7.8.0)**
 >
 > Upstream (`Sillyanonymous/SillyTavern-CharacterLibrary`) paused development to build standalone *Project Σ*. This fork continues active development, bug fixes, and feature additions directly for SillyTavern!
 >
-> ### What's New in This Fork (v7.3.0 – v7.7.0)
+> ### What's New in This Fork (v7.3.0 – v7.8.0)
+> - **Anti-Slop / Low-Quality Bot Filter** — Scores every online card (0–100) across all 11 providers and Multi-Site Search using token counts, placeholder/clickbait titles, lazy/AI-slop taglines, tag spam, community ratings, locked definitions, rich card bonuses (lorebook/alt greetings/gallery), and custom blocklists. Supports **Hide / Dim / Off** modes, **Relaxed / Balanced / Strict** presets, optional `Q:0–100` score badges, and **Peek Hidden** inspection.
 > - **11 Online Character Providers + Proactive Setup Prompts** — ChubAI, CharacterTavern (updated for SvelteKit `/search/cards/__data.json`), Wyvern, Pygmalion, BotBooru, JannyAI, JanitorAI, Saucepan, DataCat, plus **SpicyChat** (Typesense) and **CharaVault** (routed cleanly through `cl-helper` to bypass CORS/CORP/bot-UA restrictions). Providers requiring sign-in, userscript bridge, headless browser, or `cl-helper` (Saucepan, JanitorAI, DataCat, CharaVault) now prompt with direct one-click **Configure in Settings** links when unconfigured.
 > - **Unified Multi-Site Search ("Search All") & Unified Multi-Site Lorebook Search ("All Sites")** — Search characters across all enabled providers or search lorebooks across all 5 lorebook catalogs (**ChubAI, Wyvern, BotBooru, CharaVault, Saucepan**) simultaneously with deduplication, "Also on" badges, inline view mode, native preview modals, and background batch importing.
 > - **Persistent Background Download Queue with Auto-Retry** — Queue individual cards (hover button or modal **Background** / **+ Lore** buttons), multi-selected batches, Multi-Site Search picks, or lorebooks and keep searching/browsing while they download in the background. Automatically retries transient `429`/5xx/network failures with exponential backoff and persists pending/failed jobs across page reloads via `localStorage`.

@@ -9,6 +9,7 @@ import {
     discoverCompanionLorebooks,
     importCompanionLorebookAndLink,
 } from './online-lorebooks.js';
+import { applyAntiSlopToContainer } from './anti-slop-filter.js';
 import { CHUB_API_BASE, getChubHeaders, extractNodes } from './chub/chub-api.js';
 import { BOTBOORU_BASE, fetchBotbooruUser } from './botbooru/botbooru-api.js';
 import { fetchCharactersByOwner, getCharacterPageUrl } from './pygmalion/pygmalion-api.js';
@@ -1177,6 +1178,7 @@ export class BrowseView {
         if (this.supportsBatchSelect) {
             this._injectBgQuickDownloadButtons(container);
         }
+        applyAntiSlopToContainer(container);
         requestAnimationFrame(() => {
             this.eagerLoadVisibleImages(container);
             this.eagerPreloadImages(container);
@@ -2368,7 +2370,7 @@ export class BrowseView {
                 const style = typeof getComputedStyle === 'function' ? getComputedStyle(grid) : null;
                 if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
                 grid.classList.add('browse-select-mode');
-                for (const card of grid.querySelectorAll('.browse-card')) {
+                for (const card of grid.querySelectorAll('.browse-card:not(.cl-slop-hidden)')) {
                     this._setCardSelected(card, true);
                 }
             }

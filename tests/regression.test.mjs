@@ -941,3 +941,67 @@ test('Companion lorebooks support & proactive provider setup prompts', async () 
     assert.equal(dcPrompt?.settingsSectionId, 'settingsDatacatSection');
     assert.equal(getProviderSetupPrompt('datacat', { getSetting: () => '', helperAvailable: true }), null);
 });
+
+// ---------------------------------------------------------------------------
+// v7.8.0: Anti-Slop / Low-Quality Bot Filter
+// ---------------------------------------------------------------------------
+
+test('Anti-Slop assessCardQuality flags low-effort slop and rewards well-crafted cards', async () => {
+    const { assessCardQuality, parseCompactStat } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/anti-slop-filter.js')).href
+    );
+
+    assert.equal(parseCompactStat('1.5K'), 1500);
+    assert.equal(parseCompactStat('420 tokens'), 420);
+
+    // Clear slop: placeholder title + ultra-low tokens + lazy tagline
+    const slop = assessCardQuality({
+        name: 'test bot 1',
+        description: 'idk just chat',
+        tags: ['test'],
+        tokens: 80,
+    }, { strictness: 'balanced' });
+    assert.equal(slop.isSlop, true);
+    assert.ok(slop.score < 35);
+    assert.ok(slop.reasons.length >= 3);
+
+    // Classic AI-slop phrasing + low tokens
+    const aiSlop = assessCardQuality({
+        name: 'DARK MAFIA BOSS!!! 🔥🔥🔥🔥',
+        description: 'Made with ChatGPT. He smirks darkly and sends shivers down your spine.',
+        tags: ['male'],
+        tokens: 180,
+    }, { strictness: 'balanced' });
+    assert.equal(aiSlop.isSlop, true);
+
+    // Rich, well-written card should score high and never be flagged
+    const quality = assessCardQuality({
+        name: 'Lyra, Archivist of the Sunken Library',
+        description: 'An obsessive historian mapping forgotten underwater ruins who hires you as a diver to recover a pre-cataclysm codex.',
+        tags: ['fantasy', 'adventure', 'slowburn', 'oc'],
+        tokens: 1850,
+        rating: 4.8,
+        ratingCount: 42,
+        downloads: 1200,
+        hasLorebook: true,
+        hasAltGreetings: true,
+    }, { strictness: 'strict' });
+    assert.equal(quality.isSlop, false);
+    assert.equal(quality.grade, 'high');
+    assert.ok(quality.score >= 85);
+
+    // Cards already in library are always exempt
+    const owned = assessCardQuality({ name: 'test', tokens: 10, inLibrary: true }, { strictness: 'strict' });
+    assert.equal(owned.isSlop, false);
+    assert.equal(owned.exempt, true);
+
+    // Custom blocklist flags matching cards immediately
+    const blocked = assessCardQuality({
+        name: 'Nice Character',
+        description: 'A detailed mafia story spanning many decades of intrigue and diplomacy across coastal cities.',
+        tags: ['drama'],
+        tokens: 1200,
+    }, { strictness: 'relaxed', customBlocklist: 'mafia, shitpost' });
+    assert.equal(blocked.isSlop, true);
+    assert.ok(blocked.reasons.some(r => r.includes('mafia')));
+});

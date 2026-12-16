@@ -8,6 +8,12 @@ import { enqueueBackgroundImport } from './background-import-queue.js';
 import { enqueueCompanionLorebooksForCard } from './browse-view.js';
 import { supportsCompanionLorebooks } from './online-lorebooks.js';
 import {
+    assessCardQuality,
+    getAntiSlopConfig,
+    isAntiSlopRevealTemp,
+    toggleAntiSlopPopover,
+} from './anti-slop-filter.js';
+import {
     fetchWithProxy,
     readJsonClassified,
     formatNumber,
@@ -901,6 +907,10 @@ function ensureModal() {
                 <button type="button" class="glass-btn ms-toggle-btn ms-dedupe-btn" id="msDedupeBtn" title="Group matching character names across sites">
                     <i class="fa-solid fa-layer-group"></i> <span>Group Duplicates</span>
                 </button>
+
+                <button type="button" class="glass-btn ms-toggle-btn ms-antislop-btn" id="msAntiSlopBtn" title="Configure Anti-Slop low-quality bot filter">
+                    <i class="fa-solid fa-shield-virus"></i> <span>Anti-Slop</span>
+                </button>
             </div>
 
             <div class="ms-provider-bar" id="msProviderBar"></div>
@@ -972,6 +982,18 @@ function ensureModal() {
         state.dedupe = !state.dedupe;
         syncToolbarButtons();
         rebuildAndRenderGrid();
+    });
+
+    // Anti-Slop filter popover
+    document.getElementById('msAntiSlopBtn')?.addEventListener('click', (e) => {
+        toggleAntiSlopPopover(e.currentTarget);
+    });
+    window.addEventListener('cl-antislop-changed', () => {
+        const modalEl = document.getElementById('multiSiteSearchModal');
+        if (modalEl && !modalEl.classList.contains('hidden')) {
+            syncToolbarButtons();
+            renderGrid();
+        }
     });
 
     // Provider filter chip delegation
@@ -1199,10 +1221,33 @@ function renderGrid() {
         return;
     }
 
+    const cfg = getAntiSlopConfig();
+    const revealTemp = isAntiSlopRevealTemp();
+    let slopFlagged = 0;
+
     grid.innerHTML = state.mergedItems.map((item, idx) => {
         const key = itemSelectionKey(item);
         const selected = state.selectedKeys.has(key);
         const inLib = isItemInLibrary(item);
+        const q = cfg.mode !== 'off'
+            ? assessCardQuality({
+                name: item.name,
+                description: item.description,
+                creator: item.creator,
+                tags: item.tags,
+                tokens: item.tokens,
+                likes: item.likes,
+                downloads: item.downloads,
+                inLibrary: inLib,
+                missingAvatar: !item.avatarUrl,
+            }, cfg)
+            : null;
+        if (q?.isSlop) slopFlagged++;
+        const isHidden = Boolean(q?.isSlop && cfg.mode === 'hide' && !revealTemp);
+        const isDimmed = Boolean(q?.isSlop && (cfg.mode === 'dim' || revealTemp));
+        const qualityBadgeHtml = (q && (cfg.showBadges || isDimmed))
+            ? `<span class="cl-quality-badge grade-${q.grade}" title="${esc(q.reasons.length ? `Low quality (${q.score}/100): ${q.reasons.join(' · ')}` : `Quality score: ${q.score}/100`)}">${q.isSlop ? `<i class="fa-solid fa-filter"></i> ${q.score}` : `Q:${q.score}`}</span>`
+            : '';
         const stats = [];
         if (item.tokens > 0) stats.push(`<span class="ms-card-stat" title="Tokens"><i class="fa-solid fa-coins"></i> ${formatNumber(item.tokens)}</span>`);
         if (item.downloads > 0) stats.push(`<span class="ms-card-stat" title="Downloads / Chats"><i class="fa-solid fa-download"></i> ${formatNumber(item.downloads)}</span>`);
@@ -1223,7 +1268,7 @@ function renderGrid() {
             : '';
 
         return `
-            <div class="ms-card${selected ? ' ms-card-selected' : ''}" data-idx="${idx}" data-key="${esc(key)}">
+            <div class="ms-card${selected ? ' ms-card-selected' : ''}${isHidden ? ' cl-slop-hidden' : ''}${isDimmed ? ' cl-slop-dimmed' : ''}" data-idx="${idx}" data-key="${esc(key)}">
                 <div class="ms-card-image">
                     <div class="ms-card-select-wrap">
                         <button type="button" class="ms-card-select-btn" title="Select for batch import" aria-pressed="${selected}">
@@ -1236,6 +1281,7 @@ function renderGrid() {
                     ${item.nsfw ? '<span class="ms-nsfw-badge">NSFW</span>' : ''}
                     <span class="ms-provider-badge" title="${esc(item.providerName)}">${esc(item.providerName)}</span>
                     ${inLib ? '<span class="ms-inlib-badge" title="In Your Library"><i class="fa-solid fa-check"></i></span>' : ''}
+                    ${qualityBadgeHtml}
                     <button type="button" class="ms-card-bg-dl-btn browse-card-bg-dl-btn" title="Download in background (keep searching)">
                         <i class="fa-solid fa-cloud-arrow-down"></i>
                     </button>
@@ -1253,6 +1299,15 @@ function renderGrid() {
             </div>
         `;
     }).join('');
+
+    const msAntiSlopBtn = document.getElementById('msAntiSlopBtn');
+    if (msAntiSlopBtn) {
+        msAntiSlopBtn.classList.toggle('active', cfg.mode !== 'off');
+        const label = cfg.mode === 'off'
+            ? 'Anti-Slop: Off'
+            : (slopFlagged > 0 ? `Anti-Slop (${slopFlagged})` : 'Anti-Slop');
+        msAntiSlopBtn.innerHTML = `<i class="fa-solid fa-shield-virus"></i> <span>${label}</span>`;
+    }
 }
 
 function toggleCardSelection(idx, isShift) {

@@ -7,6 +7,11 @@ import {
     mountOnlineLorebooksInline,
     unmountOnlineLorebooksInline,
 } from './online-lorebooks.js';
+import {
+    toggleAntiSlopPopover,
+    closeAntiSlopPopover,
+    updateAntiSlopBarIndicator,
+} from './anti-slop-filter.js';
 
 let _inlineLorebooksActive = false;
 
@@ -277,6 +282,7 @@ export function deactivateCurrentProvider() {
         if (filterContent) filterContent.style.display = '';
     }
     hideProviderSetupBanner();
+    closeAntiSlopPopover();
     const provider = getActiveProvider();
     if (provider) {
         try { provider.deactivate(); } catch (e) { console.error('[ProviderRegistry] deactivate error:', e); }
@@ -419,6 +425,10 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
                    </button>`}
         </div>
         <div class="online-actions-group online-tools-group">
+            ${!inLorebooks ? `
+                <button type="button" class="online-tool-btn online-antislop-btn" id="onlineBarAntiSlopBtn" title="Assess and hide or dim low-quality / slop bots across all providers">
+                    <i class="fa-solid fa-shield-virus"></i> Anti-Slop
+                </button>` : ''}
             <span id="onlineSelectSlot" class="online-select-slot"${inLorebooks ? ' style="display:none;"' : ''}></span>
             <button type="button" class="online-tool-btn primary" id="onlineBarSearchAllBtn" title="Search characters across all enabled sites at once">
                 <i class="fa-solid fa-magnifying-glass-plus"></i> Search All Sites
@@ -432,9 +442,13 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
     document.getElementById('onlineBarLorebooksBtn')?.addEventListener('click', () => {
         setOnlineSectionMode('lorebooks', provider);
     });
+    document.getElementById('onlineBarAntiSlopBtn')?.addEventListener('click', (e) => {
+        toggleAntiSlopPopover(e.currentTarget);
+    });
     document.getElementById('onlineBarSearchAllBtn')?.addEventListener('click', () => {
         launchMultiSiteSearch();
     });
+    updateAntiSlopBarIndicator();
 }
 
 /**
