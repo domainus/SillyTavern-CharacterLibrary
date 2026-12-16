@@ -3797,7 +3797,7 @@ html.cl-mobile .bg-import-widget {
 
 .online-site-rail {
     position: sticky;
-    top: 10px;
+    top: 0;
     width: 184px;
     flex-shrink: 0;
     display: flex;
@@ -3807,9 +3807,15 @@ html.cl-mobile .bg-import-widget {
     border-radius: 14px;
     background: rgba(255, 255, 255, 0.035);
     border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
-    max-height: calc(100vh - 108px);
+    max-height: calc(100vh - 110px);
     overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
     transition: width 0.18s ease;
+}
+
+body.embedded-mode .online-site-rail {
+    max-height: calc(100vh - 36px);
 }
 
 .online-workspace.rail-collapsed .online-site-rail {
@@ -4073,11 +4079,30 @@ html.cl-mobile .browse-card-hover-bar {
     border-color: #86efac;
 }
 
-/* Move quality score badge to top-left below badges when hover bar is present */
+/* Fade bottom-left feature badges while the hover quick-action bar is visible */
+.browse-feature-badges {
+    transition: opacity 0.14s ease;
+}
+
+.browse-card:hover .browse-feature-badges,
+.browse-card:focus-within .browse-feature-badges,
+.browse-card:has(.browse-card-hover-bar .queued) .browse-feature-badges,
+.browse-card:has(.browse-card-hover-bar .done) .browse-feature-badges {
+    opacity: 0;
+    pointer-events: none;
+}
+
+/* Move quality score badge to top-left cleanly away from bottom hover bar */
 .browse-card .cl-quality-badge {
     bottom: auto;
     top: 8px;
     left: 8px;
+    transition: left 0.14s ease;
+}
+
+/* Shift quality badge right in Select Mode so it never overlaps the 24x24 checkbox at top:8px left:8px */
+.browse-select-mode .browse-card .cl-quality-badge {
+    left: 38px;
 }
 
 /* Crisp tabular-nums stat footer */

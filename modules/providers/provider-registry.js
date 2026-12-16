@@ -15,6 +15,15 @@ import {
 
 let _inlineLorebooksActive = false;
 
+async function launchFollowedCreatorsFeed() {
+    if (typeof window.openFollowedCreatorsFeedModal === 'function') {
+        window.openFollowedCreatorsFeedModal();
+        return;
+    }
+    const mod = await import('./followed-feed.js');
+    mod.openFollowedCreatorsFeedModal?.();
+}
+
 async function launchMultiSiteSearch() {
     const mod = await import('./multi-search.js');
     mod.openMultiSiteSearchModal();
@@ -508,7 +517,7 @@ export function renderOnlineSiteRail(currentId = activeProviderId) {
             } else if (act === 'all-lorebooks') {
                 setOnlineSectionMode('lorebooks', getActiveProvider(), 'all');
             } else if (act === 'followed-feed') {
-                window.openFollowedCreatorsFeedModal?.();
+                launchFollowedCreatorsFeed();
             }
         });
     }
@@ -570,7 +579,7 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
         toggleAntiSlopPopover(e.currentTarget);
     });
     document.getElementById('onlineBarFollowedBtn')?.addEventListener('click', () => {
-        window.openFollowedCreatorsFeedModal?.();
+        launchFollowedCreatorsFeed();
     });
     document.getElementById('onlineBarSearchAllBtn')?.addEventListener('click', () => {
         launchMultiSiteSearch();

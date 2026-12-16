@@ -70,7 +70,14 @@ function buildCommands() {
             category: 'Online',
             icon: 'fa-solid fa-magnifying-glass-plus',
             keywords: 'multi search unified cross site characters',
-            run: () => window.openMultiSiteSearchModal?.(),
+            run: async () => {
+                if (typeof window.openMultiSiteSearchModal === 'function') {
+                    window.openMultiSiteSearchModal();
+                    return;
+                }
+                const mod = await import('./providers/multi-search.js');
+                mod.openMultiSiteSearchModal?.();
+            },
         },
         {
             id: 'online-all-lorebooks',
@@ -89,7 +96,14 @@ function buildCommands() {
             category: 'Online',
             icon: 'fa-solid fa-heart-pulse',
             keywords: 'following creators releases timeline',
-            run: () => window.openFollowedCreatorsFeedModal?.(),
+            run: async () => {
+                if (typeof window.openFollowedCreatorsFeedModal === 'function') {
+                    window.openFollowedCreatorsFeedModal();
+                    return;
+                }
+                const mod = await import('./providers/followed-feed.js');
+                mod.openFollowedCreatorsFeedModal?.();
+            },
         },
     );
 
@@ -131,7 +145,14 @@ function buildCommands() {
             category: 'Tool',
             icon: 'fa-solid fa-arrows-rotate',
             keywords: 'sweep check updates diff refresh',
-            run: () => window.openUpdateDashboardModal?.(),
+            run: async () => {
+                if (typeof window.openUpdateDashboardModal === 'function') {
+                    window.openUpdateDashboardModal();
+                    return;
+                }
+                const mod = await import('./update-dashboard.js');
+                mod.openUpdateDashboardModal?.();
+            },
         },
         {
             id: 'tool-tag-normalizer',
@@ -139,7 +160,14 @@ function buildCommands() {
             category: 'Tool',
             icon: 'fa-solid fa-wand-sparkles',
             keywords: 'clean tags alias strip import',
-            run: () => window.openTagNormalizerModal?.(),
+            run: async () => {
+                if (typeof window.openTagNormalizerModal === 'function') {
+                    window.openTagNormalizerModal();
+                    return;
+                }
+                const mod = await import('./tag-normalizer.js');
+                mod.openTagNormalizerModal?.();
+            },
         },
         {
             id: 'tool-duplicate-cleaner',
@@ -309,11 +337,13 @@ function ensurePaletteModal() {
     `;
     document.body.appendChild(overlay);
 
-    let downOnBackdrop = false;
-    overlay.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === overlay); });
+    let downOnDialog = false;
+    const markDown = (e) => { downOnDialog = Boolean(e.target?.closest?.('.cl-cmd-dialog')); };
+    overlay.addEventListener('pointerdown', markDown);
+    overlay.addEventListener('mousedown', markDown);
     overlay.addEventListener('click', (e) => {
-        if (downOnBackdrop && e.target === overlay) closeCommandPalette();
-        downOnBackdrop = false;
+        if (!downOnDialog && e.target === overlay) closeCommandPalette();
+        downOnDialog = false;
     });
 
     const input = document.getElementById('clCmdInput');

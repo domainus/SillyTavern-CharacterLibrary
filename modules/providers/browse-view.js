@@ -2228,7 +2228,13 @@ export class BrowseView {
         const nameEl = card.querySelector('.botbooru-card-name-text, .browse-card-name');
         const name = (nameEl?.textContent || '').trim() || 'Unnamed';
         const creatorEl = card.querySelector('.browse-card-creator-link, .browse-card-creator');
-        const creator = (creatorEl?.dataset?.author || creatorEl?.dataset?.creatorName || creatorEl?.textContent || '').trim();
+        const creator = (
+            creatorEl?.dataset?.author
+            || creatorEl?.dataset?.creatorName
+            || creatorEl?.dataset?.writer
+            || creatorEl?.textContent
+            || ''
+        ).trim().replace(/^by\s+/i, '').replace(/^@+/, '').trim();
 
         let key = '';
         let identifier = '';
@@ -2477,7 +2483,13 @@ export class BrowseView {
                 || card.dataset?.hasLorebook === 'true'
             );
             const creatorEl = card.querySelector('.browse-card-creator-link, .browse-card-creator');
-            const hasCreator = Boolean((creatorEl?.dataset?.author || creatorEl?.dataset?.creatorName || creatorEl?.textContent || '').trim());
+            const hasCreator = Boolean((
+                creatorEl?.dataset?.author
+                || creatorEl?.dataset?.creatorName
+                || creatorEl?.dataset?.writer
+                || creatorEl?.textContent
+                || ''
+            ).trim().replace(/^by\s+/i, '').replace(/^@+/, '').trim());
 
             const bar = document.createElement('div');
             bar.className = 'browse-card-hover-bar';
@@ -2521,7 +2533,7 @@ export class BrowseView {
                 e.stopImmediatePropagation();
                 const card = blockBtn.closest('.browse-card');
                 const desc = this._extractCardBatchDescriptor(card);
-                const creator = (desc?.creator || '').trim().replace(/^@/, '');
+                const creator = (desc?.creator || '').trim().replace(/^by\s+/i, '').replace(/^@+/, '').trim();
                 if (creator) {
                     blockCreator(creator);
                     CoreAPI.showToast?.(`Blocked creator "${creator}" in Anti-Slop`, 'warning');

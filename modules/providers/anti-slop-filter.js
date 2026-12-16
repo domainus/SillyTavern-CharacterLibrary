@@ -761,7 +761,13 @@ export function extractCardSignalsFromDom(cardEl) {
     const nameEl = cardEl.querySelector('.botbooru-card-name-text, .browse-card-name');
     const name = (nameEl?.textContent || '').trim();
     const creatorEl = cardEl.querySelector('.browse-card-creator-link, .browse-card-creator');
-    const creator = (creatorEl?.dataset?.author || creatorEl?.dataset?.creatorName || creatorEl?.textContent || '').trim();
+    const creator = (
+        creatorEl?.dataset?.author
+        || creatorEl?.dataset?.creatorName
+        || creatorEl?.dataset?.writer
+        || creatorEl?.textContent
+        || ''
+    ).trim().replace(/^by\s+/i, '').replace(/^@+/, '').trim();
 
     // Tagline/description: many providers store tagline in card.title or a desc element
     const descEl = cardEl.querySelector('.browse-card-desc, .browse-card-tagline, .browse-card-description');
@@ -1010,7 +1016,7 @@ export function toggleAntiSlopPopover(anchorBtn) {
         if (statsEl) {
             statsEl.textContent = _lastStats.total > 0
                 ? `${_lastStats.flagged} of ${_lastStats.total} cards flagged`
-                : 'Active on all 11 online sites + Search All';
+                : 'Active on all 13 online sites + Search All';
         }
     };
 
