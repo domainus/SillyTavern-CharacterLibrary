@@ -14,7 +14,7 @@ import CoreAPI from './core-api.js';
 // CSS LOADER
 // ========================================
 
-const MODULE_CSS_VERSION = 91;
+const MODULE_CSS_VERSION = 92;
 
 function loadModuleCSS(path) {
     return new Promise((resolve) => {

@@ -6,7 +6,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, cpus } from 'node:os';
 import { createServer } from 'node:net';
 import { join, resolve, sep, dirname } from 'node:path';
 import { existsSync, mkdirSync, readdirSync, rmSync, readFileSync, lstatSync, realpathSync } from 'node:fs';
@@ -62,7 +62,7 @@ const THUMB_QUALITY = 82;
 const THUMB_MAX_SIZE = 1024;
 // only types the loaded Jimp decoders handle; anything else 400s instead of decode-500ing
 const THUMB_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i;
-const THUMB_CONCURRENCY = 2;
+const THUMB_CONCURRENCY = Math.max(4, Math.min(8, (cpus?.().length || 4)));
 const THUMB_MAX_FILE_BYTES = 50 * 1024 * 1024;   // 50 MB on-disk
 // PNG-only avatar route: the pixel cap is the real RAM gate, so a detailed tall avatar (legitimately >50 MB on disk) gets a higher byte pre-filter than the multi-format gallery route
 const AVATAR_THUMB_MAX_FILE_BYTES = 256 * 1024 * 1024;  // 256 MB on-disk
@@ -298,7 +298,7 @@ function registerThumbnailRoutes(router) {
             const cacheStat = await stat(cachePath);
             if (cacheStat.mtimeMs > origStat.mtimeMs) {
                 res.set('Content-Type', 'image/jpeg');
-                res.set('Cache-Control', 'public, max-age=86400');
+                res.set('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
                 return res.send(await readFile(cachePath));
             }
         } catch { /* cache miss */ }
@@ -314,7 +314,7 @@ function registerThumbnailRoutes(router) {
             writeFile(cachePath, buffer).catch(() => {});
 
             res.set('Content-Type', 'image/jpeg');
-            res.set('Cache-Control', 'public, max-age=86400');
+            res.set('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
             res.send(buffer);
         } catch (err) {
             console.error(`[cl-helper] Thumb error ${folder}/${file}:`, err.message);
@@ -402,7 +402,7 @@ function registerThumbnailRoutes(router) {
             const cacheStat = await stat(cachePath);
             if (cacheStat.mtimeMs > origStat.mtimeMs) {
                 res.set('Content-Type', 'image/jpeg');
-                res.set('Cache-Control', 'public, max-age=86400');
+                res.set('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
                 return res.send(await readFile(cachePath));
             }
         } catch { /* cache miss */ }
@@ -419,7 +419,7 @@ function registerThumbnailRoutes(router) {
             writeFile(cachePath, buffer).catch(() => {});
 
             res.set('Content-Type', 'image/jpeg');
-            res.set('Cache-Control', 'public, max-age=86400');
+            res.set('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
             res.send(buffer);
         } catch (err) {
             console.error(`[cl-helper] Avatar thumb error ${file}:`, err.message);
@@ -791,7 +791,7 @@ async function handleCharaVaultProxy(req, res) {
         const contentType = response.headers.get('content-type') || '';
         if (contentType) res.set('Content-Type', contentType);
         if (isBinaryPath && response.ok) {
-            res.set('Cache-Control', 'public, max-age=86400');
+            res.set('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
         }
         if (response.status === 204) return res.end();
         if (contentType.includes('application/json') || contentType.startsWith('text/')) {
@@ -4820,8 +4820,51 @@ const _inflateAsync = promisify(zlib.inflate);
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
 const SLIM_TOKEN_FIELDS = ['description', 'personality', 'scenario', 'first_mes', 'system_prompt'];
-const SLIM_INDEX_SCHEMA = 1;
+const SLIM_INDEX_SCHEMA = 2;
 const SLIM_MAX_META_CHUNK = 16 * 1024 * 1024; // 16 MB safety cap for text chunk
+const SLIM_CREATOR_NOTES_CAP = 600;
+const SLIM_HEAVY_EXT_KEYS = new Set([
+    'regex_scripts',
+    'tavern_helper',
+    'depth_prompt',
+    'scripts',
+    'world_info_book',
+    'character_book',
+    'gallery_cache',
+]);
+const SLIM_PRESERVED_EXT_KEYS = new Set([
+    'fav', 'world', 'talkativeness', 'cl', 'gallery_id', 'version_uid', 'cl_gallery',
+    'chub', 'wyvern', 'chartavern', 'pygmalion', 'botbooru', 'jannyai', 'janitorai',
+    'saucepan', 'datacat', 'spicychat', 'charavault', 'risurealm', 'aicharactercards',
+    'botbrowser', 'v3_conversion',
+]);
+
+/**
+ * Strip heavy script/prompt blobs (e.g. regex_scripts, tavern_helper) from slim
+ * card extensions while preserving all provider links, fav, world, and gallery IDs.
+ * Full extensions are always restored on demand by hydrateCharacter() when opening a card.
+ * @param {Object} ext
+ * @returns {Object}
+ */
+export function stripHeavyExtensionsForSlim(ext) {
+    if (!ext || typeof ext !== 'object') return {};
+    const out = {};
+    for (const [key, val] of Object.entries(ext)) {
+        if (SLIM_HEAVY_EXT_KEYS.has(key)) continue;
+        if (val === undefined || val === null) continue;
+        if (SLIM_PRESERVED_EXT_KEYS.has(key)) {
+            out[key] = val;
+            continue;
+        }
+        // Keep small unknown extension keys; drop huge opaque blobs (>12 KB) in slim mode
+        try {
+            if (JSON.stringify(val).length <= 12288) {
+                out[key] = val;
+            }
+        } catch { /* skip non-serializable */ }
+    }
+    return out;
+}
 
 function decodeCardTextPayload(rawStr) {
     if (!rawStr) return null;
@@ -4958,40 +5001,46 @@ function buildSlimCharacterEntry(avatar, card, fileStat, lastChatMs = 0) {
     const tags = Array.isArray(card?.tags)
         ? card.tags
         : (Array.isArray(d?.tags) ? d.tags : []);
-    const extensions = (d?.extensions && typeof d.extensions === 'object')
+    const rawExtensions = (d?.extensions && typeof d.extensions === 'object')
         ? d.extensions
         : {};
+    const extensions = stripHeavyExtensionsForSlim(rawExtensions);
     const dateAdded = Number(card?.date_added) || Math.floor(fileStat.birthtimeMs || fileStat.mtimeMs || 0);
     const dateLastChat = Number(lastChatMs) || Number(card?.date_last_chat) || 0;
+    const fullNotes = String(card?.creator_notes || d?.creator_notes || '');
+    const slimNotes = fullNotes.length > SLIM_CREATOR_NOTES_CAP
+        ? fullNotes.slice(0, SLIM_CREATOR_NOTES_CAP)
+        : fullNotes;
+    const name = String(d?.name || card?.name || baseName);
+    const creator = String(card?.creator || d?.creator || '');
+    const createDate = card?.create_date || d?.create_date || '';
+    const charVersion = String(card?.character_version || d?.character_version || '');
+    const spec = String(card?.spec || '');
+    const specVersion = String(card?.spec_version || '');
+    const nickname = d?.nickname ? String(d.nickname) : '';
+
+    // Avoid duplicating tags/creator_notes/name/creator inside `data` — library.js falls back
+    // to root fields automatically and hydrateCharacter() loads full data on card open.
+    const slimData = { extensions };
+    if (nickname) slimData.nickname = nickname;
 
     return {
         avatar,
-        name: String(d?.name || card?.name || baseName),
+        name,
         fav,
         date_added: dateAdded,
-        create_date: card?.create_date || d?.create_date || '',
+        create_date: createDate,
         date_last_chat: dateLastChat,
-        creator: String(card?.creator || d?.creator || ''),
+        creator,
         tags,
-        creator_notes: String(card?.creator_notes || d?.creator_notes || ''),
-        character_version: String(card?.character_version || d?.character_version || ''),
+        creator_notes: slimNotes,
+        character_version: charVersion,
         chat: String(card?.chat || ''),
-        spec: String(card?.spec || ''),
-        spec_version: String(card?.spec_version || ''),
+        spec,
+        spec_version: specVersion,
         _tokenEstimate: computeServerTokenEstimate(card),
         _slimReady: true,
-        data: {
-            name: d?.name || card?.name || baseName,
-            nickname: d?.nickname || '',
-            creator: d?.creator || card?.creator || '',
-            tags: Array.isArray(d?.tags) ? d.tags : tags,
-            extensions,
-            creator_notes: d?.creator_notes || card?.creator_notes || '',
-            character_version: d?.character_version || card?.character_version || '',
-            create_date: d?.create_date || card?.create_date || '',
-            spec: d?.spec || card?.spec || '',
-            spec_version: d?.spec_version || card?.spec_version || '',
-        },
+        data: slimData,
     };
 }
 

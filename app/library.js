@@ -160,15 +160,36 @@ async function loadStNativeTags() {
     return { tags: stNativeTags, tag_map: stNativeTagMap };
 }
 
+let _effectiveTagsGen = 1;
+
+function invalidateEffectiveTagsCache() {
+    _effectiveTagsGen++;
+}
+
 function getEffectiveTags(char) {
     if (!char) return [];
-    if (getSetting('syncReadStTags')) {
-        return _getMergedCharacterTags(char, stNativeTags, stNativeTagMap);
+    if (char._effTagsGen === _effectiveTagsGen && Array.isArray(char._effTags)) {
+        return char._effTags;
     }
-    return getTags(char);
+    const tags = getSetting('syncReadStTags')
+        ? _getMergedCharacterTags(char, stNativeTags, stNativeTagMap)
+        : getTags(char);
+    char._effTags = Array.isArray(tags) ? tags : [];
+    char._effTagsSet = new Set(char._effTags);
+    char._effTagsGen = _effectiveTagsGen;
+    return char._effTags;
+}
+
+function getEffectiveTagsSet(char) {
+    if (!char) return new Set();
+    if (char._effTagsGen !== _effectiveTagsGen || !(char._effTagsSet instanceof Set)) {
+        getEffectiveTags(char);
+    }
+    return char._effTagsSet;
 }
 
 function refreshTagIndexAndDisplay() {
+    invalidateEffectiveTagsCache();
     const allTags = new Map();
     for (const c of allCharacters) {
         if (!c) continue;
@@ -887,6 +908,7 @@ function reshuffleRandomSort() {
 }
 
 function prepareCharacterKeys(chars) {
+    invalidateEffectiveTagsCache();
     for (let i = 0; i < chars.length; i++) {
         const c = chars[i];
         if (!c) continue;
@@ -1071,8 +1093,8 @@ const DEFAULT_SETTINGS = {
     mobileBrowseQuickImport: true,
     mobileSwipeGestures: true,
     mobileHaptics: true,
-    useGridThumbnails: false,
-    gridThumbnailsDesktop: false,
+    useGridThumbnails: true,
+    gridThumbnailsDesktop: true,
     gridThumbnailsClHelper: true,
     gridThumbnailSize: 512,
     enableCharDetailNav: true,
@@ -10826,7 +10848,7 @@ function removeCharacterFromList(avatar) {
 const HEAVY_FIELDS = [
     'description', 'first_mes', 'personality', 'scenario',
     'mes_example', 'system_prompt', 'post_history_instructions',
-    'alternate_greetings', 'character_book'
+    'alternate_greetings', 'character_book', 'creator_notes'
 ];
 
 /**
@@ -11138,8 +11160,12 @@ function processAndRender(data) {
     // base (so a stale one is not reused) and skip the doomed full rebuild.
     if (isSTShallow) {
         window.ProviderRegistry?.invalidateBrowseLookupBase?.();
-    } else {
+    } else if ((getCurrentView() || 'characters') === 'online') {
         window.ProviderRegistry?.rebuildAllBrowseLookups?.();
+    } else {
+        // Defer online provider lookup rebuild until browser is idle so local grid paints immediately
+        const scheduleIdle = window.requestIdleCallback || ((cb) => setTimeout(cb, 80));
+        scheduleIdle(() => window.ProviderRegistry?.rebuildAllBrowseLookups?.());
     }
     
     // Apply current sort/filter settings and render the grid.
@@ -12169,8 +12195,7 @@ function createCharacterCard(char) {
     }
     
     const name = getCharacterName(char);
-    // createCharacterCard is desktop-only; thumbs require both master AND the explicit desktop opt-in.
-    const imgPath = (getSetting('useGridThumbnails') === true && getSetting('gridThumbnailsDesktop') === true)
+    const imgPath = gridUsesThumbnails()
         ? getCharacterAvatarThumbUrl(char.avatar)
         : getCharacterAvatarUrl(char.avatar);
     const tags = getEffectiveTags(char);
@@ -13317,6 +13342,11 @@ function navigateModal(direction) {
 // Mirror the preload path's thumb gate so the modal-hero prefetch agrees on cache-warmth.
 function gridUsesThumbnails() {
     if (getSetting('useGridThumbnails') !== true) return false;
+    // If cl-helper thumbs are preferred and cl-helper is confirmed absent, fall back to full PNGs
+    // rather than blurry 96x144 ST thumbs on desktop.
+    if (getSetting('gridThumbnailsClHelper') !== false && _clHelperProbed && !_clHelperAvailable && !isMobileMode()) {
+        return false;
+    }
     const isMobile = isMobileMode();
     return !!(isMobile || getSetting('gridThumbnailsDesktop') === true);
 }
@@ -18968,23 +18998,21 @@ function performSearch() {
             if (!matchesSearch && useTagline && (c._lowerTagline || '').includes(query)) matchesSearch = true;
         }
 
-        // 2. Tag Filter Logic - Tri-state: include, exclude, neutral
-        //    Include mode: 'any' = OR (has at least one), 'all' = AND (has every one)
-        //    Exclude mode: 'any' = reject if has any, 'all' = reject only if has all
+        // 2. Tag Filter Logic - Tri-state: include, exclude, neutral (O(1) Set lookups)
         if (activeTagFilters.size > 0) {
-             const charTags = getEffectiveTags(c);
+             const charTagSet = getEffectiveTagsSet(c);
 
              if (excludedTags.length > 0) {
                  const hasExcluded = tagExcludeMode === 'all'
-                     ? excludedTags.every(t => charTags.includes(t))
-                     : charTags.some(t => excludedTagSet.has(t));
+                     ? excludedTags.every(t => charTagSet.has(t))
+                     : excludedTags.some(t => charTagSet.has(t));
                  if (hasExcluded) return false;
              }
 
              if (includedTags.length > 0) {
                  const hasIncluded = tagIncludeMode === 'all'
-                     ? includedTags.every(t => charTags.includes(t))
-                     : charTags.some(t => includedTagSet.has(t));
+                     ? includedTags.every(t => charTagSet.has(t))
+                     : includedTags.some(t => charTagSet.has(t));
                  if (!hasIncluded) return false;
              }
         }

@@ -1045,7 +1045,7 @@ async function buildCharacterListAsync(chars, opts, signal, onProgress) {
             parts.push(`[creator: ${c.data.creator}]`);
         }
         if (opts.includeCreatorNotes && c.data?.creator_notes) {
-            const notes = cleanTextForLLM(c.data.creator_notes).slice(0, 400);
+            const notes = cleanTextForLLM(c.creator_notes || c.data?.creator_notes || '').slice(0, 400);
             if (notes) parts.push(`[creator notes: ${notes}]`);
         }
         if (opts.includeTagline) {

@@ -1302,3 +1302,71 @@ test('cl-helper extractPngCardJsonFast skips IDAT pixels & buildSlimCharacterInd
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });
+
+// ---------------------------------------------------------------------------
+// v8.3.0: Slim payload stripping + fetchWithProxy LRU/TTL cache & in-flight dedup
+// ---------------------------------------------------------------------------
+
+test('v8.3.0: stripHeavyExtensionsForSlim keeps provider links and strips regex_scripts/tavern_helper', async () => {
+    const { stripHeavyExtensionsForSlim } = await import(
+        pathToFileURL(path.join(ROOT, 'extras/cl-helper/index.js')).href
+    );
+    const cleaned = stripHeavyExtensionsForSlim({
+        fav: true,
+        chub: { full_path: 'author/card', id: 42 },
+        world: 'MyLorebook',
+        regex_scripts: Array.from({ length: 50 }, (_, i) => ({ id: i, script: 'X'.repeat(500) })),
+        tavern_helper: { huge: 'Y'.repeat(20000) },
+        depth_prompt: { prompt: 'secret' },
+        opaque_huge_plugin: 'Z'.repeat(30000),
+        small_custom_flag: { enabled: true },
+    });
+    assert.equal(cleaned.fav, true);
+    assert.equal(cleaned.chub.id, 42);
+    assert.equal(cleaned.world, 'MyLorebook');
+    assert.equal(cleaned.small_custom_flag.enabled, true);
+    assert.equal(cleaned.regex_scripts, undefined);
+    assert.equal(cleaned.tavern_helper, undefined);
+    assert.equal(cleaned.depth_prompt, undefined);
+    assert.equal(cleaned.opaque_huge_plugin, undefined);
+});
+
+test('v8.3.0: fetchWithProxy caches safe GETs, deduplicates concurrent requests, and bypasses auth/noCache', async () => {
+    const { fetchWithProxy, clearProxyResponseCache, getProxyCacheStats } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/provider-utils.js')).href
+    );
+    clearProxyResponseCache();
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+        calls++;
+        await new Promise(r => setTimeout(r, 15));
+        return new Response(JSON.stringify({ ok: true, n: calls }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+        });
+    };
+    try {
+        const url = 'https://example.test/api/catalog?page=1';
+        // 1. Concurrent identical GETs share 1 upstream call (in-flight dedup)
+        const [r1, r2] = await Promise.all([fetchWithProxy(url), fetchWithProxy(url)]);
+        assert.equal(calls, 1);
+        assert.deepEqual(await r1.json(), { ok: true, n: 1 });
+        assert.deepEqual(await r2.json(), { ok: true, n: 1 });
+
+        // 2. Subsequent GET hits LRU cache (0 upstream calls)
+        const r3 = await fetchWithProxy(url);
+        assert.equal(calls, 1);
+        assert.deepEqual(await r3.json(), { ok: true, n: 1 });
+        assert.ok(getProxyCacheStats().hits >= 1);
+
+        // 3. Authenticated GET or noCache: true always bypasses cache
+        await fetchWithProxy(url, { headers: { Authorization: 'Bearer tok' } });
+        assert.equal(calls, 2);
+        await fetchWithProxy(url, { noCache: true });
+        assert.equal(calls, 3);
+    } finally {
+        globalThis.fetch = origFetch;
+        clearProxyResponseCache();
+    }
+});

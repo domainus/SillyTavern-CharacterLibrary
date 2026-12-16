@@ -4105,6 +4105,12 @@ html.cl-mobile .browse-card-hover-bar {
     left: 38px;
 }
 
+/* Skip off-screen layout/paint for large online browse grids on desktop too */
+.browse-card {
+    content-visibility: auto;
+    contain-intrinsic-size: 220px 330px;
+}
+
 /* Crisp tabular-nums stat footer */
 .browse-card-footer {
     font-variant-numeric: tabular-nums;

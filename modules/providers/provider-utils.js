@@ -216,14 +216,89 @@ export function proxyEncode(url) {
     return encodeURIComponent(url).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 }
 
-/**
- * Fetch with automatic CORS proxy fallback.
- * Remembers origins that need proxying to avoid redundant direct attempts.
- * @param {string} url
- * @param {Object} [opts] - fetch options
- * @returns {Promise<Response>}
- */
-export async function fetchWithProxy(url, opts = {}) {
+// ========================================
+// FAST LRU + TTL RESPONSE CACHE & IN-FLIGHT DEDUP FOR READ-ONLY GETS
+// Makes switching between providers in the Site Rail and revisiting search
+// pages instant (<1 ms) instead of re-fetching remote APIs every time.
+// ========================================
+
+const PROXY_CACHE_MAX_ENTRIES = 120;
+const PROXY_CACHE_DEFAULT_TTL_MS = 90_000;
+const PROXY_CACHE_MAX_BODY_BYTES = 512 * 1024;
+const _proxyResponseCache = new Map(); // url -> { body: ArrayBuffer, status: number, headers: Array<[string,string]>, expiresAt: number }
+const _inFlightProxyGets = new Map();  // url -> Promise<{ body: ArrayBuffer, status: number, headers: Array<[string,string]> }>
+let _proxyCacheHits = 0;
+let _proxyCacheMisses = 0;
+
+function isCacheableGetRequest(url, opts) {
+    if (!opts || typeof opts !== 'object') opts = {};
+    if (opts.noCache === true || opts.cache === 'no-store' || opts.cache === 'reload') return false;
+    const method = String(opts.method || 'GET').toUpperCase();
+    if (method !== 'GET') return false;
+    if (opts.body != null) return false;
+    // Never cache authenticated requests carrying Authorization or Cookie headers
+    if (opts.headers) {
+        const entries = opts.headers instanceof Headers
+            ? Array.from(opts.headers.entries())
+            : Object.entries(opts.headers);
+        for (const [k] of entries) {
+            const lk = String(k).toLowerCase();
+            if (lk === 'authorization' || lk === 'cookie' || lk === 'x-api-key') return false;
+        }
+    }
+    return typeof url === 'string' && url.startsWith('http');
+}
+
+function getCachedProxyEntry(url) {
+    const entry = _proxyResponseCache.get(url);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+        _proxyResponseCache.delete(url);
+        return null;
+    }
+    // LRU touch: move to end
+    _proxyResponseCache.delete(url);
+    _proxyResponseCache.set(url, entry);
+    return entry;
+}
+
+function setCachedProxyEntry(url, entry) {
+    if (!entry?.body || entry.body.byteLength > PROXY_CACHE_MAX_BODY_BYTES) return;
+    if (_proxyResponseCache.has(url)) _proxyResponseCache.delete(url);
+    _proxyResponseCache.set(url, entry);
+    while (_proxyResponseCache.size > PROXY_CACHE_MAX_ENTRIES) {
+        const oldestKey = _proxyResponseCache.keys().next().value;
+        _proxyResponseCache.delete(oldestKey);
+    }
+}
+
+export function clearProxyResponseCache(urlPrefix = '') {
+    if (!urlPrefix) {
+        _proxyResponseCache.clear();
+        return;
+    }
+    for (const k of Array.from(_proxyResponseCache.keys())) {
+        if (k.startsWith(urlPrefix)) _proxyResponseCache.delete(k);
+    }
+}
+
+export function getProxyCacheStats() {
+    return {
+        size: _proxyResponseCache.size,
+        hits: _proxyCacheHits,
+        misses: _proxyCacheMisses,
+        inFlight: _inFlightProxyGets.size,
+    };
+}
+
+function buildResponseFromCached(entry) {
+    return new Response(entry.body.slice(0), {
+        status: entry.status,
+        headers: entry.headers,
+    });
+}
+
+async function _fetchWithProxyUncached(url, opts = {}) {
     const origin = new URL(url).origin;
     if (!_proxyOrigins.has(origin)) {
         let directResponse;
@@ -268,6 +343,66 @@ export async function fetchWithProxy(url, opts = {}) {
         throw httpFailureError(r.status, t);
     }
     return r;
+}
+
+/**
+ * Fetch with automatic CORS proxy fallback, 90s LRU response cache for safe GETs,
+ * and concurrent in-flight request deduplication.
+ * @param {string} url
+ * @param {Object} [opts] - fetch options (+ optional noCache: boolean, cacheTtlMs: number)
+ * @returns {Promise<Response>}
+ */
+export async function fetchWithProxy(url, opts = {}) {
+    if (!isCacheableGetRequest(url, opts)) {
+        return _fetchWithProxyUncached(url, opts);
+    }
+
+    const cached = getCachedProxyEntry(url);
+    if (cached) {
+        _proxyCacheHits++;
+        return buildResponseFromCached(cached);
+    }
+
+    _proxyCacheMisses++;
+    // Deduplicate concurrent identical GETs (only when caller didn't supply a custom AbortSignal)
+    const canDedup = !opts.signal;
+    if (canDedup && _inFlightProxyGets.has(url)) {
+        const shared = await _inFlightProxyGets.get(url);
+        return buildResponseFromCached(shared);
+    }
+
+    const ttlMs = typeof opts.cacheTtlMs === 'number' ? opts.cacheTtlMs : PROXY_CACHE_DEFAULT_TTL_MS;
+    const { noCache: _nc, cacheTtlMs: _ttl, ...fetchOpts } = opts;
+
+    const run = (async () => {
+        const resp = await _fetchWithProxyUncached(url, fetchOpts);
+        const ct = String(resp.headers?.get?.('content-type') || '').toLowerCase();
+        // Only buffer & cache JSON/text catalog responses (never large binary PNG/ZIP downloads)
+        const isSmallTextOrJson = ct.includes('json') || ct.includes('text') || ct.includes('javascript') || !ct;
+        if (!isSmallTextOrJson) return { rawResp: resp };
+        const body = await resp.arrayBuffer();
+        const headers = [];
+        resp.headers?.forEach?.((v, k) => headers.push([k, v]));
+        const entry = {
+            body,
+            status: resp.status,
+            headers,
+            expiresAt: Date.now() + Math.max(1000, ttlMs),
+        };
+        setCachedProxyEntry(url, entry);
+        return entry;
+    })();
+
+    if (canDedup) _inFlightProxyGets.set(url, run);
+    try {
+        const result = await run;
+        if (result.rawResp) return result.rawResp;
+        return buildResponseFromCached(result);
+    } finally {
+        if (canDedup && _inFlightProxyGets.get(url) === run) {
+            _inFlightProxyGets.delete(url);
+        }
+    }
 }
 
 // ========================================
