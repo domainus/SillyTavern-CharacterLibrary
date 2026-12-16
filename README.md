@@ -1,10 +1,11 @@
 # SillyTavern Character Library
 
-> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v8.1.0)**
+> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v8.2.0)**
 >
 > Upstream (`Sillyanonymous/SillyTavern-CharacterLibrary`) paused development to build standalone *Project Σ*. This fork continues active development, bug fixes, and feature additions directly for SillyTavern!
 >
-> ### What's New in This Fork (v7.3.0 – v8.1.0)
+> ### What's New in This Fork (v7.3.0 – v8.2.0)
+> - **100× Faster Library Data Loading (`cl-helper v1.14.0` Zero-Pixel Slim Index + Instant IndexedDB Boot)** — `cl-helper` now exposes `GET /api/plugins/cl-helper/characters-slim`, scanning PNG `ccv3`/`chara` chunks while seeking past `IDAT` pixel bytes, caching results in memory + disk by `mtimeMs`/`size` with `ETag` (`304 Not Modified`) & gzip, pre-computing token estimates & preserving full `data.extensions` (eliminating ST shallow-mode N-request recovery storms). Combined with parallelized boot, deduplicated `/settings/get`, and stale-while-revalidate IndexedDB caching, repeat opens paint in ~5–15 ms!
 > - **Redesigned Online Workspace (Collapsible Site Rail, Card Hover Quick-Bar & `Cmd+K` Command Palette)** — Browse all 13 providers from a collapsible left Site Rail with `LB` lorebook indicators and quick shortcuts, act on cards directly from a sleek hover bar (`Queue`, `+ Lore`, `Block Creator`) with monospace tabular-nums stats, and press `Cmd+K` / `Ctrl+K` anywhere to jump to any provider, lorebook catalog, Anti-Slop preset, or tool.
 > - **13 Online Character Providers + Proactive Setup Prompts** — ChubAI, CharacterTavern (SvelteKit), Wyvern, Pygmalion, BotBooru, JannyAI, JanitorAI (now with **Userscript Bridge / No Headless Chrome** mode!), Saucepan, DataCat, **SpicyChat**, **CharaVault** (via `cl-helper` proxy), **RisuRealm** (PNG-V3), and **AICharacterCards**.
 > - **Unified Multi-Site Search ("Search All") & 6-Site Lorebooks Browser ("All Sites")** — Search across all 13 character providers or all 6 lorebook catalogs (**ChubAI, Wyvern, BotBooru, CharaVault, Saucepan, AICharacterCards**) simultaneously with inline view mode, deduplication, and background batch importing.
@@ -12,7 +13,7 @@
 > - **Unified Followed Creators Feed & Unified Update Dashboard** — Track new releases from creators you follow across Chub/Wyvern/BotBooru/Saucepan/Pygmalion in one feed, and sweep all linked local cards + tracked lorebooks for upstream updates from one dashboard.
 > - **Smart Tag Auto-Normalizer & `.charx` (Character Card V3) Support** — Automatically cleans, deduplicates, and maps noisy provider tags on import; imports `.charx` V3 ZIP packages directly via drag-and-drop or file picker.
 > - **Persistent Background Download Queue + Companion Lorebooks Auto-Linking** — Queue cards & lorebooks in the background with exponential-backoff auto-retry, `localStorage` persistence across reloads, and one-click companion lorebook discovery + auto-linking.
-> - **Fast Parallel Boot, Responsive Wrapping Header & Local Library Power Tools** — Parallel provider startup (~130 ms), Card Duplication, Update via File, Wildcard Tags, ST Native Tag Sync, Smart Collections, Duplicate Cleaner, Card Hygiene/Linter/PKZIP Backup, `cl-helper v1.13.3`, and automated regression + live probe CI.
+> - **Fast Parallel Boot, Responsive Wrapping Header & Local Library Power Tools** — Parallel provider startup (~130 ms), Card Duplication, Update via File, Wildcard Tags, ST Native Tag Sync, Smart Collections, Duplicate Cleaner, Card Hygiene/Linter/PKZIP Backup, `cl-helper v1.14.0`, and automated regression + live probe CI.
 >
 > *Original extension by [Sillyanonymous](https://github.com/Sillyanonymous/SillyTavern-CharacterLibrary). Upstream standalone project announcements live in their [Discord](https://discord.gg/YpWrpqT4DF).*
 

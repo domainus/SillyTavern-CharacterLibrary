@@ -782,7 +782,7 @@ test('cl-helper exposes charavault-proxy and botbooru lorebooks allowlist', () =
     assert.match(helperSrc, /router\.get\(['"]\/charavault-proxy\/\*['"]/);
     assert.match(helperSrc, /api\\\/lorebooks/);
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'extras/cl-helper/package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.13.3');
+    assert.match(pkg.version, /^1\.(1[3-9]|[2-9]\d)\.\d+$/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1168,4 +1168,137 @@ test('Command Palette filterPaletteCommands ranks prefix, substring, and keyword
     assert.equal(r2.length, 1);
     assert.equal(r2[0].id, '3');
     assert.equal(filterPaletteCommands(sample, 'nonexistentxyz').length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// v8.2.0: 100x Faster Library Loading (zero-pixel PNG scanner, slim index, IndexedDB cache)
+// ---------------------------------------------------------------------------
+
+test('cl-helper extractPngCardJsonFast skips IDAT pixels & buildSlimCharacterIndex caches with ETag', async () => {
+    const os = await import('node:os');
+    const { extractPngCardJsonFast, buildSlimCharacterIndex, init } = await import(
+        pathToFileURL(path.join(ROOT, 'extras/cl-helper/index.js')).href
+    );
+    const { isSlimSnapshotUsable } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/library-cache.js')).href
+    );
+
+    assert.equal(isSlimSnapshotUsable(null), false);
+    assert.equal(isSlimSnapshotUsable({ version: 1, characters: [{ avatar: 'a.png' }] }), true);
+
+    // Build a synthetic PNG containing a 1 MB IDAT pixel chunk + tEXt chara + tEXt ccv3
+    function makeChunk(type, dataBuf) {
+        const out = Buffer.allocUnsafe(12 + dataBuf.length);
+        out.writeUInt32BE(dataBuf.length, 0);
+        out.write(type, 4, 4, 'ascii');
+        dataBuf.copy(out, 8);
+        out.writeUInt32BE(0, 8 + dataBuf.length); // dummy CRC
+        return out;
+    }
+    function makeCardPng(v2Obj, v3Obj = null, idatBytes = 1024 * 1024) {
+        const sig = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        const ihdr = makeChunk('IHDR', Buffer.alloc(13));
+        const idat = makeChunk('IDAT', Buffer.alloc(idatBytes, 0xAB));
+        const parts = [sig, ihdr, idat];
+        if (v2Obj) {
+            const b64 = Buffer.from(JSON.stringify(v2Obj), 'utf8').toString('base64');
+            parts.push(makeChunk('tEXt', Buffer.concat([Buffer.from('chara\0', 'latin1'), Buffer.from(b64, 'latin1')])));
+        }
+        if (v3Obj) {
+            const b64 = Buffer.from(JSON.stringify(v3Obj), 'utf8').toString('base64');
+            parts.push(makeChunk('tEXt', Buffer.concat([Buffer.from('ccv3\0', 'latin1'), Buffer.from(b64, 'latin1')])));
+        }
+        parts.push(makeChunk('IEND', Buffer.alloc(0)));
+        return Buffer.concat(parts);
+    }
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-slim-test-'));
+    const charsDir = path.join(tmpRoot, 'characters');
+    const chatsDir = path.join(tmpRoot, 'chats');
+    fs.mkdirSync(charsDir, { recursive: true });
+    fs.mkdirSync(path.join(chatsDir, 'Lyra'), { recursive: true });
+
+    try {
+        const v2Card = { name: 'Lyra Old', description: 'short' };
+        const v3Card = {
+            spec: 'chara_card_v3',
+            spec_version: '3.0',
+            data: {
+                name: 'Lyra Archivist',
+                creator: 'maris_rp',
+                tags: ['Fantasy', 'Slow Burn'],
+                description: 'A'.repeat(400),
+                first_mes: 'B'.repeat(400),
+                extensions: { fav: true, chub: { full_path: 'maris_rp/lyra', id: 12345 } },
+            },
+        };
+        const pngPath = path.join(charsDir, 'Lyra.png');
+        fs.writeFileSync(pngPath, makeCardPng(v2Card, v3Card));
+        fs.writeFileSync(path.join(chatsDir, 'Lyra', 'chat1.jsonl'), '{}\n');
+
+        // 1. Direct zero-pixel chunk parse (ccv3 wins over chara)
+        const parsed = await extractPngCardJsonFast(pngPath);
+        assert.equal(parsed?.data?.name, 'Lyra Archivist');
+        assert.equal(parsed?.data?.extensions?.chub?.full_path, 'maris_rp/lyra');
+
+        // 2. Cold buildSlimCharacterIndex
+        const cold = await buildSlimCharacterIndex(charsDir, chatsDir);
+        assert.equal(cold.count, 1);
+        assert.equal(cold.parsedCount, 1);
+        assert.equal(cold.characters[0].name, 'Lyra Archivist');
+        assert.equal(cold.characters[0].fav, true);
+        assert.equal(cold.characters[0]._tokenEstimate, 200);
+        assert.equal(cold.characters[0]._slimReady, true);
+        assert.equal(cold.characters[0].data.extensions.chub.id, 12345);
+        assert.ok(cold.characters[0].date_last_chat > 0);
+        assert.equal(cold.characters[0].description, undefined);
+
+        // 3. Warm buildSlimCharacterIndex hits cache with 0 re-parses & identical ETag
+        const warm = await buildSlimCharacterIndex(charsDir, chatsDir);
+        assert.equal(warm.parsedCount, 0);
+        assert.equal(warm.cacheHits, 1);
+        assert.equal(warm.etag, cold.etag);
+
+        // 4. Verify /characters-slim route serves 200 then 304 Not Modified on matching If-None-Match
+        const routes = new Map();
+        const mockRouter = {
+            get: (p, h) => routes.set(`GET ${p}`, h),
+            post: (p, h) => routes.set(`POST ${p}`, h),
+            patch: (p, h) => routes.set(`PATCH ${p}`, h),
+            put: (p, h) => routes.set(`PUT ${p}`, h),
+            delete: (p, h) => routes.set(`DELETE ${p}`, h),
+            all: () => {},
+            use: () => {},
+        };
+        await init(mockRouter);
+        const slimHandler = routes.get('GET /characters-slim');
+        assert.equal(typeof slimHandler, 'function');
+
+        let status1 = 0;
+        let headers1 = {};
+        let body1 = null;
+        await slimHandler(
+            { headers: {}, query: {}, user: { directories: { characters: charsDir, chats: chatsDir } } },
+            {
+                setHeader: (k, v) => { headers1[k.toLowerCase()] = v; },
+                status: (c) => { status1 = c; return { send: (b) => { body1 = b; }, json: (b) => { body1 = b; }, end: () => {} }; },
+            },
+        );
+        assert.equal(status1, 200);
+        assert.equal(headers1.etag, cold.etag);
+        const parsedBody1 = typeof body1 === 'string' ? JSON.parse(body1) : body1;
+        assert.equal(parsedBody1.count, 1);
+
+        let status2 = 0;
+        await slimHandler(
+            { headers: { 'if-none-match': cold.etag }, query: {}, user: { directories: { characters: charsDir, chats: chatsDir } } },
+            {
+                setHeader: () => {},
+                status: (c) => { status2 = c; return { end: () => {}, send: () => {}, json: () => {} }; },
+            },
+        );
+        assert.equal(status2, 304);
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
 });

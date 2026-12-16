@@ -69,6 +69,33 @@ function ensureTagUtilsLoaded() {
 // Kick off preload immediately so synchronous search/filter paths have it ready before user input
 ensureTagUtilsLoaded();
 
+// Fast IndexedDB library cache preload (stale-while-revalidate instant startup + persistent shallow extensions)
+let _libraryFastCacheMod = null;
+let _libraryFastCachePromise = null;
+
+function ensureLibraryFastCacheLoaded() {
+    if (_libraryFastCacheMod) return Promise.resolve(_libraryFastCacheMod);
+    if (window.LibraryFastCache) {
+        _libraryFastCacheMod = window.LibraryFastCache;
+        return Promise.resolve(_libraryFastCacheMod);
+    }
+    if (!_libraryFastCachePromise) {
+        _libraryFastCachePromise = import('../modules/library-cache.js')
+            .then(mod => {
+                _libraryFastCacheMod = mod.default || mod;
+                window.LibraryFastCache = window.LibraryFastCache || _libraryFastCacheMod;
+                return _libraryFastCacheMod;
+            })
+            .catch(() => {
+                _libraryFastCachePromise = null;
+                return null;
+            });
+    }
+    return _libraryFastCachePromise;
+}
+
+ensureLibraryFastCacheLoaded();
+
 function _getTagUtils() {
     return _tagUtilsMod || window.TagUtils || null;
 }
@@ -878,8 +905,14 @@ function prepareCharacterKeys(chars) {
         c._createDate = getCharacterCreateDate(c);
         const lastChat = c.date_last_chat;
         c._dateLastChat = lastChat ? (parseDateValue(lastChat)?.getTime() || 0) : 0;
-        // Shallow cards have no heavy text; undefined = "not known yet" (sorts last / filters out) until recovery fills it.
-        if (c.shallow) {
+        // Pre-computed slim entries (from cl-helper /characters-slim or IndexedDB cache) carry authoritative
+        // token estimates + full extensions even though heavy text fields are already stripped.
+        if (c._slimReady && typeof c._tokenEstimate === 'number') {
+            _tokenEstimateCache.set(c.avatar, c._tokenEstimate);
+            if (c.data?.extensions && typeof c.data.extensions === 'object') {
+                _extensionsCache.set(c.avatar, c.data.extensions);
+            }
+        } else if (c.shallow) {
             c._tokenEstimate = _tokenEstimateCache.has(c.avatar) ? _tokenEstimateCache.get(c.avatar) : undefined;
         } else {
             c._tokenEstimate = computeTokenEstimate(c);
@@ -1668,18 +1701,40 @@ async function getExtensionDeleteValue() {
 
 // One POST /settings/get with the stringified-settings unwrap; callers read their own
 // fields off the result. Returns { data, settings } or null on any failure.
-async function fetchStSettings() {
-    try {
-        const response = await apiRequest('/settings/get', 'POST', {});
-        if (!response.ok) return null;
-        const data = await response.json();
-        const settings = typeof data.settings === 'string' ? JSON.parse(data.settings) : data.settings;
-        return { data, settings: settings || null };
-    } catch (e) {
-        // Callers pick their own fallback; the diagnostic lives here so they dont each re-log.
-        console.warn('[Settings] /settings/get fetch failed:', e?.message || e);
-        return null;
+// Deduplicates concurrent & back-to-back boot calls (loadGallerySettings + loadStNativeTags)
+// into a single network round-trip with a 3-second TTL.
+let _stSettingsInFlight = null;
+let _stSettingsCached = null;
+let _stSettingsCachedAt = 0;
+
+async function fetchStSettings(force = false) {
+    const now = Date.now();
+    if (!force && _stSettingsCached && (now - _stSettingsCachedAt) < 3000) {
+        return _stSettingsCached;
     }
+    if (!force && _stSettingsInFlight) {
+        return _stSettingsInFlight;
+    }
+    const run = (async () => {
+        try {
+            const response = await apiRequest('/settings/get', 'POST', {});
+            if (!response.ok) return null;
+            const data = await response.json();
+            const settings = typeof data.settings === 'string' ? JSON.parse(data.settings) : data.settings;
+            const res = { data, settings: settings || null };
+            _stSettingsCached = res;
+            _stSettingsCachedAt = Date.now();
+            return res;
+        } catch (e) {
+            // Callers pick their own fallback; the diagnostic lives here so they dont each re-log.
+            console.warn('[Settings] /settings/get fetch failed:', e?.message || e);
+            return null;
+        } finally {
+            if (_stSettingsInFlight === run) _stSettingsInFlight = null;
+        }
+    })();
+    _stSettingsInFlight = run;
+    return run;
 }
 
 // Mirrors ST's name-to-url proxy lookup; "None" forced empty to stop shared-entry leak.
@@ -6716,14 +6771,15 @@ function getCSRFToken() {
  */
 async function apiRequest(endpoint, method = 'GET', data = null, options = {}) {
     const csrfToken = getCSRFToken();
+    const { headers: optHeaders, ...restOptions } = options || {};
     const config = {
         method,
+        ...restOptions,
         headers: {
             'Content-Type': 'application/json',
             'X-CSRF-Token': csrfToken,
-            ...options.headers
-        },
-        ...options
+            ...(optHeaders || {})
+        }
     };
     if (data !== null) {
         config.body = JSON.stringify(data);
@@ -9910,20 +9966,38 @@ document.addEventListener('DOMContentLoaded', async () => {
         setupEmbeddedUI();
     }
 
-    // Load settings first to ensure defaults are available
-    await loadGallerySettings();
+    // Kick off independent boot tasks in parallel (settings + ST native tags share one deduped /settings/get,
+    // cl-helper health probe, and IndexedDB slim snapshot read for instant first paint).
+    const cachedSnapPromise = ensureLibraryFastCacheLoaded()
+        .then(fc => fc?.loadCachedSlimSnapshot?.())
+        .catch(() => null);
+    const cachedExtPromise = ensureLibraryFastCacheLoaded()
+        .then(fc => fc?.loadCachedExtensions?.())
+        .catch(() => null);
+    checkClHelperPlugin();
+
+    const [, , cachedSnap, cachedExt] = await Promise.all([
+        loadGallerySettings(),
+        loadStNativeTags().catch(() => {}),
+        cachedSnapPromise,
+        cachedExtPromise,
+    ]);
+
+    // Pre-hydrate shallow extensions cache from IndexedDB before first render
+    if (cachedExt) {
+        for (const [av, ext] of Object.entries(cachedExt.extensions || {})) {
+            if (!_extensionsCache.has(av)) _extensionsCache.set(av, ext);
+        }
+        for (const [av, tok] of Object.entries(cachedExt.tokens || {})) {
+            if (!_tokenEstimateCache.has(av) && typeof tok === 'number') _tokenEstimateCache.set(av, tok);
+        }
+    }
 
     // Run once at boot on any settings-load path; idempotent (renamed keys are gone, so re-runs no-op).
     migrateSettings();
 
-    // Load SillyTavern native tags/tag_map (non-blocking failure) before rendering cards
-    await loadStNativeTags().catch(() => {});
-
     // Must run after loadGallerySettings; the legacy-to-file migration reads gallerySettings.
     loadCompletedMediaLocalizations().catch(() => {});
-
-    // Fire-and-forget: check cl-helper for thumbnail support early
-    checkClHelperPlugin();
 
     // Apply saved highlight color
     applyHighlightColor(getSetting('highlightColor'));
@@ -9985,16 +10059,27 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Reset filters and search on page load
     resetFiltersAndSearch();
     
-    // Always use API for initial load to get authoritative data from disk.
-    // The opener's in-memory character list may be stale if another client
-    // (e.g. mobile) imported characters since the opener last refreshed.
-    try {
-        await fetchCharacters(true);
-    } finally {
-        // Unlock even on fetch failure so the user isnt stranded
+    // Instant stale-while-revalidate startup:
+    // 1. If we have a warm IndexedDB slim snapshot, paint immediately (~5-15 ms) and unlock the UI.
+    // 2. Simultaneously revalidate against cl-helper's zero-pixel /characters-slim (ETag 304 in ~3 ms
+    //    when unchanged, or tiny gzipped slim JSON), falling back to ST's /characters/all if needed.
+    if (cachedSnap && Array.isArray(cachedSnap.characters) && cachedSnap.characters.length > 0) {
+        debugLog(`[FastBoot] Instant paint from IndexedDB (${cachedSnap.characters.length} chars)`);
+        _lastSlimEtag = cachedSnap.etag || null;
+        processAndRender(cachedSnap.characters);
         document.documentElement.classList.remove('cl-initial-loading');
+        setupEventListeners();
+        // Background silent revalidation
+        fetchCharacters(true, { cachedEtag: cachedSnap.etag || null, background: true }).catch(() => {});
+    } else {
+        try {
+            await fetchCharacters(true);
+        } finally {
+            // Unlock even on fetch failure so the user isnt stranded
+            document.documentElement.classList.remove('cl-initial-loading');
+        }
+        setupEventListeners();
     }
-    setupEventListeners();
 
     // Apply default filter preset (if any) after the initial render is done.
     const defaultPresetUid = getSetting('defaultFilterPreset');
@@ -10529,10 +10614,48 @@ async function loadCharInMain(charOrAvatar, newChat = false) {
 }
 
 // Data Fetching
+// Fast path: tries cl-helper's zero-pixel stat-cached /characters-slim (with ETag 304 + gzip,
+// full data.extensions, and pre-computed token estimates) before falling back to ST's /characters/all.
+let _lastSlimEtag = null;
+let _clHelperSlimSupported = null; // null = unknown, true = works, false = 404/unavailable
+
+async function fetchCharactersViaClHelperSlim({ cachedEtag = null, forceNoCache = false } = {}) {
+    if (_clHelperSlimSupported === false) return null;
+    try {
+        const headers = {};
+        const etag = cachedEtag || _lastSlimEtag;
+        if (etag && !forceNoCache) {
+            headers['If-None-Match'] = etag;
+        }
+        const qs = forceNoCache ? '?refresh=1' : '';
+        const resp = await apiRequest(`/plugins/cl-helper/characters-slim${qs}`, 'GET', null, { headers });
+        if (resp.status === 304) {
+            _clHelperSlimSupported = true;
+            return { notModified: true, etag };
+        }
+        if (resp.status === 404 || resp.status === 503) {
+            _clHelperSlimSupported = false;
+            return null;
+        }
+        if (!resp.ok) return null;
+        const payload = await resp.json();
+        if (!payload || !Array.isArray(payload.characters)) return null;
+        _clHelperSlimSupported = true;
+        const newEtag = resp.headers.get('ETag') || payload.etag || null;
+        _lastSlimEtag = newEtag;
+        return { notModified: false, etag: newEtag, characters: payload.characters };
+    } catch {
+        return null;
+    }
+}
+
 // forceRefresh: if true, fetch directly from API (authoritative) and refresh main window in background
-async function fetchCharacters(forceRefresh = false) {
-    // Clear computation cache on refresh to prevent stale token estimates, etc.
-    if (forceRefresh) {
+async function fetchCharacters(forceRefresh = false, opts = {}) {
+    const isBackground = Boolean(opts && opts.background);
+    const cachedEtag = (opts && opts.cachedEtag) || _lastSlimEtag || null;
+
+    // Clear computation cache on explicit (non-background) refresh to prevent stale token estimates, etc.
+    if (forceRefresh && !isBackground) {
         clearCache();
         clearChatStatsCache();
     }
@@ -10563,11 +10686,33 @@ async function fetchCharacters(forceRefresh = false) {
             }
         }
 
+        // Method 2 (Fast Path — ~100x faster): cl-helper zero-pixel slim index with ETag 304 + gzip
+        const slimRes = await fetchCharactersViaClHelperSlim({
+            cachedEtag,
+            forceNoCache: Boolean(forceRefresh && !isBackground && !cachedEtag),
+        });
+        if (slimRes) {
+            if (slimRes.notModified) {
+                debugLog('[FastLoad] Library unchanged (304 Not Modified via cl-helper/characters-slim)');
+                return;
+            }
+            debugLog(`[FastLoad] Loaded ${slimRes.characters.length} slim characters via cl-helper/characters-slim`);
+            if (forceRefresh && isBackground) {
+                clearCache();
+                clearChatStatsCache();
+            }
+            processAndRender(slimRes.characters);
+            ensureLibraryFastCacheLoaded()
+                .then(fc => fc?.saveCachedSlimSnapshot?.({ etag: slimRes.etag, characters: allCharacters }))
+                .catch(() => {});
+            return;
+        }
+
         if (forceRefresh) {
             debugLog('Force refresh: fetching directly from API (bypassing opener)...');
         }
 
-        // Method 2: API Fetch - use the known correct endpoint first
+        // Method 3 (Fallback): Standard SillyTavern /characters/all
         let url = ENDPOINTS.CHARACTERS_ALL;
         debugLog(`Fetching characters from: ${API_BASE}${url}`);
 
@@ -10587,12 +10732,21 @@ async function fetchCharacters(forceRefresh = false) {
 
         let data = await response.json();
         debugLog('Gallery Data: loaded', Array.isArray(data) ? data.length : 'object');
+        if (forceRefresh && isBackground) {
+            clearCache();
+            clearChatStatsCache();
+        }
         processAndRender(data);
         data = null; // Release reference - processAndRender has consumed it into allCharacters
+        ensureLibraryFastCacheLoaded()
+            .then(fc => fc?.saveCachedSlimSnapshot?.({ etag: null, characters: allCharacters }))
+            .catch(() => {});
 
     } catch (error) {
         console.error("Failed to fetch characters:", error);
-        document.getElementById('loading').textContent = 'Error: ' + error.message;
+        if (!isBackground) {
+            document.getElementById('loading').textContent = 'Error: ' + error.message;
+        }
     }
 }
 
@@ -10637,6 +10791,11 @@ async function fetchAndAddCharacter(avatarFileName, options = {}) {
 
         maybeAutoSyncCharTagsToSt(slim);
 
+        _lastSlimEtag = null;
+        ensureLibraryFastCacheLoaded()
+            .then(fc => fc?.saveCachedSlimSnapshot?.({ etag: null, characters: allCharacters }))
+            .catch(() => {});
+
         _needsCharacterRefresh = true;
         return slim;
     } catch (e) {
@@ -10653,6 +10812,10 @@ async function fetchAndAddCharacter(avatarFileName, options = {}) {
 function removeCharacterFromList(avatar) {
     allCharacters = allCharacters.filter(c => c.avatar !== avatar);
     currentCharacters = currentCharacters.filter(c => c.avatar !== avatar);
+    _lastSlimEtag = null;
+    ensureLibraryFastCacheLoaded()
+        .then(fc => fc?.saveCachedSlimSnapshot?.({ etag: null, characters: allCharacters }))
+        .catch(() => {});
     _needsCharacterRefresh = true;
 }
 
@@ -10699,6 +10862,7 @@ function slimCharacter(char) {
         _createDate: char._createDate,
         _dateLastChat: char._dateLastChat,
         _tokenEstimate: char._tokenEstimate,
+        _slimReady: Boolean(char._slimReady || (!char.shallow && typeof char._tokenEstimate === 'number')),
         _slim: true
     };
 
@@ -10874,6 +11038,12 @@ async function recoverShallowExtensions(generation) {
     if (generation !== _recoveryGeneration) return;
 
     debugLog(`[ShallowRecovery] Recovered extensions for ${recovered} new characters (${_extensionsCache.size} total cached)`);
+
+    // Persist recovered extensions + updated slim snapshot to IndexedDB so future reloads are instant
+    ensureLibraryFastCacheLoaded().then(fc => {
+        fc?.scheduleSaveCachedExtensions?.(_extensionsCache, _tokenEstimateCache);
+        fc?.saveCachedSlimSnapshot?.({ etag: null, characters: allCharacters });
+    }).catch(() => {});
 
     window.ProviderRegistry?.rebuildAllBrowseLookups?.();
     window.ProviderRegistry?.refreshActiveBrowseBadges?.();

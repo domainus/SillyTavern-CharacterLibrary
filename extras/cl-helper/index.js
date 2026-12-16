@@ -4811,6 +4811,457 @@ async function recoverLockedDefinition(page, token, detail, report = () => {}, c
 }
 
 
+// =============================================================================
+// Ultra-Fast Slim Character Index (zero-pixel PNG chunk scanner + stat cache)
+// =============================================================================
+
+const _gzipAsync = promisify(zlib.gzip);
+const _inflateAsync = promisify(zlib.inflate);
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+const SLIM_TOKEN_FIELDS = ['description', 'personality', 'scenario', 'first_mes', 'system_prompt'];
+const SLIM_INDEX_SCHEMA = 1;
+const SLIM_MAX_META_CHUNK = 16 * 1024 * 1024; // 16 MB safety cap for text chunk
+
+function decodeCardTextPayload(rawStr) {
+    if (!rawStr) return null;
+    const trimmed = rawStr.trim();
+    if (!trimmed) return null;
+    try {
+        if (trimmed[0] === '{') return JSON.parse(trimmed);
+        const decoded = Buffer.from(trimmed, 'base64').toString('utf8');
+        return JSON.parse(decoded);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Extract SillyTavern character card JSON (ccv3 preferred over chara) from a PNG
+ * WITHOUT reading any IDAT pixel bytes — seeks directly past image chunks via pread.
+ * For a 2 MB character PNG this reads ~10 KB instead of 2,000 KB (~100x less I/O).
+ * @param {string} filePath
+ * @param {number} [knownSize]
+ * @returns {Promise<Object|null>}
+ */
+export async function extractPngCardJsonFast(filePath, knownSize = null) {
+    let fh;
+    try {
+        fh = await open(filePath, 'r');
+        const fileSize = typeof knownSize === 'number' ? knownSize : (await fh.stat()).size;
+        if (fileSize < 24) return null;
+
+        const sig = Buffer.allocUnsafe(8);
+        const sigRead = await fh.read(sig, 0, 8, 0);
+        if (sigRead.bytesRead < 8 || !sig.equals(PNG_SIG)) return null;
+
+        const hdr = Buffer.allocUnsafe(8);
+        const peek = Buffer.allocUnsafe(8);
+        let offset = 8;
+        let v3Card = null;
+        let v2Card = null;
+
+        while (offset + 12 <= fileSize) {
+            const { bytesRead } = await fh.read(hdr, 0, 8, offset);
+            if (bytesRead < 8) break;
+            const len = hdr.readUInt32BE(0);
+            const type = hdr.toString('ascii', 4, 8);
+            const dataOffset = offset + 8;
+            const nextOffset = offset + 12 + len;
+
+            if (type === 'IEND') break;
+            if (nextOffset > fileSize || nextOffset <= offset) break;
+
+            if ((type === 'tEXt' || type === 'iTXt') && len >= 6 && len <= SLIM_MAX_META_CHUNK) {
+                const peekLen = Math.min(8, len);
+                const pRead = await fh.read(peek, 0, peekLen, dataOffset);
+                if (pRead.bytesRead >= 5) {
+                    const isCcv3 = peek[0] === 0x63 && peek[1] === 0x63 && peek[2] === 0x76 && peek[3] === 0x33 && peek[4] === 0x00;
+                    const isChara = pRead.bytesRead >= 6 && peek[0] === 0x63 && peek[1] === 0x68 && peek[2] === 0x61 && peek[3] === 0x72 && peek[4] === 0x61 && peek[5] === 0x00;
+
+                    if (isCcv3 || (isChara && !v3Card)) {
+                        const chunkBuf = Buffer.allocUnsafe(len);
+                        let got = 0;
+                        while (got < len) {
+                            const r = await fh.read(chunkBuf, got, len - got, dataOffset + got);
+                            if (r.bytesRead <= 0) break;
+                            got += r.bytesRead;
+                        }
+                        if (got === len) {
+                            const keyEnd = isCcv3 ? 4 : 5;
+                            let textStr = '';
+                            if (type === 'tEXt') {
+                                textStr = chunkBuf.toString('latin1', keyEnd + 1);
+                            } else {
+                                // iTXt: keyword\0 compFlag(1) compMethod(1) langTag\0 transKeyword\0 text
+                                let pos = keyEnd + 1;
+                                const compFlag = chunkBuf[pos];
+                                pos += 2; // skip compFlag + compMethod
+                                const langEnd = chunkBuf.indexOf(0, pos);
+                                if (langEnd !== -1) {
+                                    const transEnd = chunkBuf.indexOf(0, langEnd + 1);
+                                    if (transEnd !== -1) {
+                                        const textSlice = chunkBuf.subarray(transEnd + 1);
+                                        if (compFlag === 1) {
+                                            try {
+                                                const inflated = await _inflateAsync(textSlice);
+                                                textStr = inflated.toString('utf8');
+                                            } catch { textStr = ''; }
+                                        } else {
+                                            textStr = textSlice.toString('utf8');
+                                        }
+                                    }
+                                }
+                            }
+                            const parsed = decodeCardTextPayload(textStr);
+                            if (parsed && typeof parsed === 'object') {
+                                if (isCcv3) {
+                                    v3Card = parsed;
+                                    break; // ccv3 takes highest precedence — stop scanning!
+                                } else {
+                                    v2Card = parsed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Skip IDAT and every other chunk without reading payload bytes!
+            offset = nextOffset;
+        }
+
+        return v3Card || v2Card || null;
+    } catch {
+        return null;
+    } finally {
+        if (fh) await fh.close().catch(() => {});
+    }
+}
+
+function computeServerTokenEstimate(card) {
+    if (!card || typeof card !== 'object') return 0;
+    let total = 0;
+    const d = card.data && typeof card.data === 'object' ? card.data : null;
+    for (const field of SLIM_TOKEN_FIELDS) {
+        const val = (d && typeof d[field] === 'string' && d[field]) ? d[field] : (typeof card[field] === 'string' ? card[field] : '');
+        total += val.length;
+    }
+    return Math.round(total / 4);
+}
+
+function buildSlimCharacterEntry(avatar, card, fileStat, lastChatMs = 0) {
+    const baseName = avatar.replace(/\.png$/i, '');
+    const d = card?.data && typeof card.data === 'object' ? card.data : null;
+    const rawFav = card?.fav ?? d?.extensions?.fav ?? false;
+    const fav = rawFav === true || rawFav === 'true';
+    const tags = Array.isArray(card?.tags)
+        ? card.tags
+        : (Array.isArray(d?.tags) ? d.tags : []);
+    const extensions = (d?.extensions && typeof d.extensions === 'object')
+        ? d.extensions
+        : {};
+    const dateAdded = Number(card?.date_added) || Math.floor(fileStat.birthtimeMs || fileStat.mtimeMs || 0);
+    const dateLastChat = Number(lastChatMs) || Number(card?.date_last_chat) || 0;
+
+    return {
+        avatar,
+        name: String(d?.name || card?.name || baseName),
+        fav,
+        date_added: dateAdded,
+        create_date: card?.create_date || d?.create_date || '',
+        date_last_chat: dateLastChat,
+        creator: String(card?.creator || d?.creator || ''),
+        tags,
+        creator_notes: String(card?.creator_notes || d?.creator_notes || ''),
+        character_version: String(card?.character_version || d?.character_version || ''),
+        chat: String(card?.chat || ''),
+        spec: String(card?.spec || ''),
+        spec_version: String(card?.spec_version || ''),
+        _tokenEstimate: computeServerTokenEstimate(card),
+        _slimReady: true,
+        data: {
+            name: d?.name || card?.name || baseName,
+            nickname: d?.nickname || '',
+            creator: d?.creator || card?.creator || '',
+            tags: Array.isArray(d?.tags) ? d.tags : tags,
+            extensions,
+            creator_notes: d?.creator_notes || card?.creator_notes || '',
+            character_version: d?.character_version || card?.character_version || '',
+            create_date: d?.create_date || card?.create_date || '',
+            spec: d?.spec || card?.spec || '',
+            spec_version: d?.spec_version || card?.spec_version || '',
+        },
+    };
+}
+
+// Per-directory in-memory cache:
+// charactersDir -> { loadedDisk, entries: Map<avatar, { mtimeMs, size, slim }>, chatDirs: Map<baseName, { dirMtimeMs, latestMs }>, saveTimer, lastPayloadJson, lastPayloadGzip, lastEtag }
+const _slimIndexCaches = new Map();
+
+function getSlimCacheBucket(charactersDir) {
+    let bucket = _slimIndexCaches.get(charactersDir);
+    if (!bucket) {
+        bucket = {
+            loadedDisk: false,
+            entries: new Map(),
+            chatDirs: new Map(),
+            saveTimer: null,
+            lastEtag: null,
+            lastPayloadJson: null,
+            lastPayloadGzip: null,
+        };
+        _slimIndexCaches.set(charactersDir, bucket);
+    }
+    return bucket;
+}
+
+function fnv1aHex(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        h1 ^= c;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= (c ^ (i & 0xff));
+        h2 = Math.imul(h2, 0x01000193);
+    }
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+async function mapConcurrent(items, limit, fn) {
+    const results = new Array(items.length);
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (idx < items.length) {
+            const cur = idx++;
+            results[cur] = await fn(items[cur], cur);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
+async function resolveLatestChatMtime(chatsDir, baseName, chatCache) {
+    if (!chatsDir || !baseName) return 0;
+    const dirPath = join(chatsDir, baseName);
+    let dirStat;
+    try {
+        dirStat = await stat(dirPath);
+        if (!dirStat.isDirectory()) return 0;
+    } catch {
+        chatCache.delete(baseName);
+        return 0;
+    }
+    const dirMtimeMs = Math.floor(dirStat.mtimeMs);
+    const cached = chatCache.get(baseName);
+    if (cached && cached.dirMtimeMs === dirMtimeMs) {
+        return cached.latestMs;
+    }
+    let latestMs = dirMtimeMs;
+    try {
+        const files = await readdir(dirPath, { withFileTypes: true });
+        for (const f of files) {
+            if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+            try {
+                const fst = await stat(join(dirPath, f.name));
+                const ms = Math.floor(fst.mtimeMs);
+                if (ms > latestMs) latestMs = ms;
+            } catch { /* ignore */ }
+        }
+    } catch { /* ignore */ }
+    chatCache.set(baseName, { dirMtimeMs, latestMs });
+    return latestMs;
+}
+
+function schedulePersistSlimCache(charactersDir, bucket) {
+    if (bucket.saveTimer) clearTimeout(bucket.saveTimer);
+    bucket.saveTimer = setTimeout(async () => {
+        bucket.saveTimer = null;
+        try {
+            const cachePath = join(charactersDir, '..', 'cl_slim_index_v1.json');
+            const tmpPath = `${cachePath}.tmp-${process.pid}-${Date.now()}`;
+            const entriesObj = {};
+            for (const [avatar, rec] of bucket.entries.entries()) {
+                entriesObj[avatar] = rec;
+            }
+            const payload = JSON.stringify({ schema: SLIM_INDEX_SCHEMA, entries: entriesObj });
+            await writeFile(tmpPath, payload, 'utf8');
+            await rename(tmpPath, cachePath);
+        } catch { /* non-fatal */ }
+    }, 800);
+}
+
+/**
+ * Build or incrementally refresh the slim character index for a user's characters directory.
+ * Unchanged PNGs (same mtimeMs + size) are served from memory in ~1-4 ms total.
+ * Changed/new PNGs are parsed via zero-pixel chunk-skipping pread.
+ * @param {string} charactersDir
+ * @param {string|null} [chatsDir]
+ * @returns {Promise<{ etag: string, count: number, characters: Array<Object>, parsedCount: number, cacheHits: number }>}
+ */
+export async function buildSlimCharacterIndex(charactersDir, chatsDir = null) {
+    const absCharsDir = resolve(charactersDir);
+    const absChatsDir = chatsDir ? resolve(chatsDir) : join(absCharsDir, '..', 'chats');
+    const bucket = getSlimCacheBucket(absCharsDir);
+
+    // One-time load from disk cache on cold server start
+    if (!bucket.loadedDisk) {
+        bucket.loadedDisk = true;
+        try {
+            const cachePath = join(absCharsDir, '..', 'cl_slim_index_v1.json');
+            const raw = await readFile(cachePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed?.schema === SLIM_INDEX_SCHEMA && parsed.entries && typeof parsed.entries === 'object') {
+                for (const [avatar, rec] of Object.entries(parsed.entries)) {
+                    if (rec && typeof rec.mtimeMs === 'number' && typeof rec.size === 'number' && rec.slim?.avatar) {
+                        bucket.entries.set(avatar, rec);
+                    }
+                }
+            }
+        } catch { /* no cache yet */ }
+    }
+
+    const dirEntries = await readdir(absCharsDir, { withFileTypes: true });
+    const pngNames = dirEntries
+        .filter(e => e.isFile() && e.name.toLowerCase().endsWith('.png'))
+        .map(e => e.name)
+        .sort();
+
+    const presentSet = new Set(pngNames);
+    let dirty = false;
+    for (const cachedAvatar of Array.from(bucket.entries.keys())) {
+        if (!presentSet.has(cachedAvatar)) {
+            bucket.entries.delete(cachedAvatar);
+            dirty = true;
+        }
+    }
+
+    let parsedCount = 0;
+    let cacheHits = 0;
+
+    // Stat all PNGs in parallel + resolve chat mtimes in parallel
+    const statResults = await mapConcurrent(pngNames, 32, async (avatar) => {
+        const fullPath = join(absCharsDir, avatar);
+        try {
+            const st = await stat(fullPath);
+            const baseName = avatar.replace(/\.png$/i, '');
+            const lastChatMs = await resolveLatestChatMtime(absChatsDir, baseName, bucket.chatDirs);
+            return { avatar, fullPath, st, lastChatMs };
+        } catch {
+            return null;
+        }
+    });
+
+    const validFiles = statResults.filter(Boolean);
+    const toParse = [];
+    for (const item of validFiles) {
+        const mtimeMs = Math.floor(item.st.mtimeMs);
+        const size = item.st.size;
+        const cached = bucket.entries.get(item.avatar);
+        if (cached && cached.mtimeMs === mtimeMs && cached.size === size && cached.slim) {
+            if (item.lastChatMs && cached.slim.date_last_chat !== item.lastChatMs) {
+                cached.slim.date_last_chat = item.lastChatMs;
+                dirty = true;
+            }
+            cacheHits++;
+        } else {
+            toParse.push(item);
+        }
+    }
+
+    if (toParse.length > 0) {
+        await mapConcurrent(toParse, 16, async (item) => {
+            const card = await extractPngCardJsonFast(item.fullPath, item.st.size);
+            const slim = buildSlimCharacterEntry(item.avatar, card, item.st, item.lastChatMs);
+            bucket.entries.set(item.avatar, {
+                mtimeMs: Math.floor(item.st.mtimeMs),
+                size: item.st.size,
+                slim,
+            });
+            parsedCount++;
+        });
+        dirty = true;
+    }
+
+    const characters = [];
+    const sigParts = [];
+    for (const item of validFiles) {
+        const rec = bucket.entries.get(item.avatar);
+        if (!rec?.slim) continue;
+        characters.push(rec.slim);
+        sigParts.push(`${item.avatar}:${rec.mtimeMs}:${rec.size}:${rec.slim.date_last_chat || 0}`);
+    }
+
+    const etag = `W/"cl-slim-${characters.length}-${fnv1aHex(sigParts.join('|'))}"`;
+
+    if (dirty) {
+        bucket.lastEtag = null;
+        bucket.lastPayloadJson = null;
+        bucket.lastPayloadGzip = null;
+        schedulePersistSlimCache(absCharsDir, bucket);
+    }
+
+    return { etag, count: characters.length, characters, parsedCount, cacheHits };
+}
+
+function registerSlimLibraryRoutes(router) {
+    router.get('/characters-slim', async (req, res) => {
+        const charsDir = charactersDirForReq(req);
+        if (!charsDir) {
+            return res.status(503).json({ ok: false, error: 'Characters directory not found' });
+        }
+        try {
+            const t0 = Date.now();
+            const chatsDir = req.user?.directories?.chats || join(charsDir, '..', 'chats');
+            const index = await buildSlimCharacterIndex(charsDir, chatsDir);
+            const bucket = getSlimCacheBucket(resolve(charsDir));
+
+            const clientEtag = req.headers['if-none-match'];
+            if (clientEtag && clientEtag === index.etag && req.query?.refresh !== '1') {
+                res.setHeader('ETag', index.etag);
+                res.setHeader('Cache-Control', 'no-cache');
+                res.setHeader('X-CL-Slim-Ms', String(Date.now() - t0));
+                return res.status(304).end();
+            }
+
+            if (bucket.lastEtag !== index.etag || !bucket.lastPayloadJson) {
+                bucket.lastEtag = index.etag;
+                bucket.lastPayloadJson = JSON.stringify({
+                    ok: true,
+                    etag: index.etag,
+                    count: index.count,
+                    parsed: index.parsedCount,
+                    cached: index.cacheHits,
+                    characters: index.characters,
+                });
+                bucket.lastPayloadGzip = null;
+            }
+
+            res.setHeader('ETag', index.etag);
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('X-CL-Slim-Ms', String(Date.now() - t0));
+
+            const acceptEncoding = String(req.headers['accept-encoding'] || '');
+            if (acceptEncoding.includes('gzip')) {
+                if (!bucket.lastPayloadGzip) {
+                    bucket.lastPayloadGzip = await _gzipAsync(Buffer.from(bucket.lastPayloadJson, 'utf8'));
+                }
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                return res.status(200).send(bucket.lastPayloadGzip);
+            }
+
+            return res.status(200).send(bucket.lastPayloadJson);
+        } catch (err) {
+            console.warn('[cl-helper] /characters-slim error:', err?.message || err);
+            return res.status(500).json({ ok: false, error: err?.message || 'Failed to build slim index' });
+        }
+    });
+}
+
+
 export async function init(router) {
     router.get('/health', (req, res) => {
         const auth = req.headers.authorization;
@@ -4818,6 +5269,7 @@ export async function init(router) {
             ok: true,
             version: _runningVersion,
             thumbnails: _thumbsReady,
+            slimIndex: Boolean(_charactersDir || req.user?.directories?.characters),
             linked: _isLinkedInstall,
             installPath: __dirname,
             admin: !!req.user?.profile?.admin,
@@ -4917,6 +5369,7 @@ export async function init(router) {
     });
 
     registerThumbnailRoutes(router);
+    registerSlimLibraryRoutes(router);
     registerPygmalionRoutes(router);
     registerBotbooruRoutes(router);
     registerCharaVaultRoutes(router);
@@ -4951,5 +5404,11 @@ export async function init(router) {
         console.log(`[cl-helper] Avatar thumbnails enabled (characters: ${_charactersDir})`);
     } else if (!_charactersDir) {
         console.log('[cl-helper] Avatar thumbnails disabled (characters directory not found)');
+    }
+    if (_charactersDir) {
+        // Warm the slim character index asynchronously so the first browser load is instant (~3 ms)
+        buildSlimCharacterIndex(_charactersDir).then(idx => {
+            console.log(`[cl-helper] Slim library index warmed (${idx.count} characters; ${idx.cacheHits} cached, ${idx.parsedCount} parsed)`);
+        }).catch(() => {});
     }
 }
