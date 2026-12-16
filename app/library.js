@@ -828,6 +828,24 @@ function makeCharSortComparator() {
             if (ua || ub) return (ua && ub) ? 0 : (ua ? 1 : -1);
             return sortType === 'tokens_high' ? tb - ta : ta - tb;
         }
+        if (sortType === 'recent_chat' || sortType === 'most_messages' || sortType === 'most_chats' || sortType === 'never_chatted') {
+            const sa = chatStatsMap.get(a.avatar);
+            const sb = chatStatsMap.get(b.avatar);
+            const ta = sa?.lastChatAt || a._dateLastChat || 0;
+            const tb = sb?.lastChatAt || b._dateLastChat || 0;
+            const ca = sa?.chatCount ?? (ta > 0 ? 1 : 0);
+            const cb = sb?.chatCount ?? (tb > 0 ? 1 : 0);
+            const ma = sa?.messageCount ?? 0;
+            const mb = sb?.messageCount ?? 0;
+            if (sortType === 'recent_chat') return (tb - ta) || a.name.localeCompare(b.name);
+            if (sortType === 'most_messages') return (mb - ma) || (tb - ta) || a.name.localeCompare(b.name);
+            if (sortType === 'most_chats') return (cb - ca) || (mb - ma) || a.name.localeCompare(b.name);
+            if (sortType === 'never_chatted') {
+                const aNever = ca === 0 ? 0 : 1;
+                const bNever = cb === 0 ? 0 : 1;
+                return (aNever - bNever) || (ta - tb) || a.name.localeCompare(b.name);
+            }
+        }
         if (sortType === 'random') return getRandomSortKey(a) - getRandomSortKey(b);
         return 0;
     };
@@ -951,6 +969,9 @@ const DEFAULT_SETTINGS = {
     defaultSort: 'name_asc',
     defaultFilterPreset: '',
     groupFavoritesFirst: false,
+    smartCollections: [],
+    activeSmartCollection: 'builtin:all',
+    showChatStatsOnCards: false,
     searchInName: true,
     searchInListingName: true,
     searchInTags: true,
@@ -1066,6 +1087,509 @@ function debugError(...args) {
 
 // In-memory settings cache
 let gallerySettings = { ...DEFAULT_SETTINGS };
+
+// ========================================
+// SMART COLLECTIONS, CHAT STATS & POWER TOOLS
+// ========================================
+
+const CHAT_SORT_MODES = new Set(['recent_chat', 'most_messages', 'most_chats', 'never_chatted']);
+const CHAT_STATS_RULES = new Set(['never_chatted', 'recently_chatted']);
+
+const chatStatsMap = new Map();
+window.chatStatsMap = chatStatsMap;
+
+let _chatStatsFetchedAvatars = new Set();
+let _chatStatsLoadingPromise = null;
+let _chatStatsGeneration = 0;
+
+let _smartCollectionsMod = null;
+let _smartCollectionsModPromise = null;
+let activeSmartCollectionId = 'builtin:all';
+
+let _cardHygieneModPromise = null;
+let _duplicateCleanerModPromise = null;
+
+function isChatSortMode(mode) {
+    return CHAT_SORT_MODES.has(mode);
+}
+
+function collectionNeedsChatStats(col) {
+    if (!col) return false;
+    if (CHAT_STATS_RULES.has(col.rule)) return true;
+    if (isChatSortMode(col.sort)) return true;
+    if (col.id === 'builtin:never_chatted' || col.id === 'builtin:recently_chatted') return true;
+    return false;
+}
+
+function clearChatStatsCache() {
+    _chatStatsGeneration++;
+    chatStatsMap.clear();
+    _chatStatsFetchedAvatars.clear();
+    _chatStatsLoadingPromise = null;
+}
+
+async function loadSmartCollectionsModule() {
+    if (_smartCollectionsMod) return _smartCollectionsMod;
+    if (!_smartCollectionsModPromise) {
+        _smartCollectionsModPromise = import('../modules/smart-collections.js')
+            .then(mod => {
+                _smartCollectionsMod = mod;
+                return mod;
+            })
+            .catch(err => {
+                console.warn('[SmartCollections] Failed to load module:', err);
+                _smartCollectionsModPromise = null;
+                return null;
+            });
+    }
+    return _smartCollectionsModPromise;
+}
+
+function getAllSmartCollections() {
+    const builtIn = Array.isArray(_smartCollectionsMod?.BUILT_IN_COLLECTIONS)
+        ? _smartCollectionsMod.BUILT_IN_COLLECTIONS
+        : [];
+    const custom = Array.isArray(getSetting('smartCollections'))
+        ? getSetting('smartCollections')
+        : [];
+    return [...builtIn, ...custom];
+}
+
+function getActiveSmartCollection() {
+    const all = getAllSmartCollections();
+    return all.find(c => c && c.id === activeSmartCollectionId) || null;
+}
+
+function getSmartCollectionEvalContext() {
+    return {
+        chatStatsMap,
+        nowMs: Date.now(),
+        getTags: (c) => getEffectiveTags(c),
+        getTokens: (c) => c._tokenEstimate,
+        isFavorite: (c) => isCharacterFavorite(c),
+    };
+}
+
+function getChatStatsBadgeText(char) {
+    if (getSetting('showChatStatsOnCards') !== true || !char?.avatar) return '';
+    const stats = chatStatsMap.get(char.avatar);
+    if (!stats) return '';
+    if (typeof _smartCollectionsMod?.formatChatStatsBadge === 'function') {
+        return _smartCollectionsMod.formatChatStatsBadge(stats) || '';
+    }
+    const count = Number(stats.chatCount) || 0;
+    if (count === 0) return '0 chats';
+    return `${count} ${count === 1 ? 'chat' : 'chats'}`;
+}
+
+function refreshVisibleCardChatStats() {
+    const showStats = getSetting('showChatStatsOnCards') === true;
+    for (const [, card] of activeCards) {
+        const avatar = card.dataset.avatar;
+        const overlay = card.querySelector('.card-overlay');
+        if (!overlay) continue;
+        let badge = overlay.querySelector('.char-card-chat-stats');
+        if (!showStats) {
+            if (badge) badge.remove();
+            continue;
+        }
+        const char = currentCharByAvatar.get(avatar);
+        const text = char ? getChatStatsBadgeText(char) : '';
+        if (!text) {
+            if (badge) badge.remove();
+            continue;
+        }
+        if (!badge) {
+            badge = document.createElement('div');
+            badge.className = 'char-card-chat-stats';
+            const tagsDiv = overlay.querySelector('.card-tags');
+            if (tagsDiv) overlay.insertBefore(badge, tagsDiv);
+            else overlay.appendChild(badge);
+        }
+        badge.textContent = text;
+        badge.title = text;
+    }
+}
+
+async function ensureChatStatsLoaded(characters) {
+    const list = Array.isArray(characters) ? characters : allCharacters;
+    if (!Array.isArray(list) || list.length === 0) return chatStatsMap;
+
+    const pending = list.filter(c => c?.avatar && !_chatStatsFetchedAvatars.has(c.avatar));
+    if (pending.length === 0) return chatStatsMap;
+
+    if (_chatStatsLoadingPromise) return _chatStatsLoadingPromise;
+
+    const gen = _chatStatsGeneration;
+    const CONCURRENCY = 6;
+
+    _chatStatsLoadingPromise = (async () => {
+        let idx = 0;
+        let updatedAny = false;
+
+        async function worker() {
+            while (idx < pending.length) {
+                if (gen !== _chatStatsGeneration) return;
+                const char = pending[idx++];
+                if (!char?.avatar || _chatStatsFetchedAvatars.has(char.avatar)) continue;
+                try {
+                    const resp = await apiRequest(ENDPOINTS.CHARACTERS_CHATS, 'POST', {
+                        avatar_url: char.avatar,
+                    });
+                    if (gen !== _chatStatsGeneration) return;
+                    let chats = [];
+                    if (resp.ok) {
+                        const data = await resp.json();
+                        if (Array.isArray(data)) chats = data;
+                    }
+                    let messageCount = 0;
+                    let lastChatAt = char._dateLastChat || 0;
+                    for (const ch of chats) {
+                        const cnt = Number(ch?.chat_items ?? ch?.mes_count ?? ch?.message_count ?? 0);
+                        if (Number.isFinite(cnt) && cnt > 0) messageCount += cnt;
+                        if (ch?.last_mes) {
+                            const parsed = parseDateValue(ch.last_mes);
+                            const ts = parsed ? parsed.getTime() : Date.parse(ch.last_mes);
+                            if (Number.isFinite(ts) && ts > lastChatAt) lastChatAt = ts;
+                        }
+                    }
+                    chatStatsMap.set(char.avatar, {
+                        chatCount: chats.length,
+                        messageCount,
+                        lastChatAt,
+                    });
+                    _chatStatsFetchedAvatars.add(char.avatar);
+                    updatedAny = true;
+                } catch (err) {
+                    debugWarn('[ChatStats] Failed to fetch chats for', char.avatar, err);
+                    // Record fallback from char metadata so we don't retry endlessly in a loop
+                    const fallbackTs = char._dateLastChat || 0;
+                    chatStatsMap.set(char.avatar, {
+                        chatCount: fallbackTs > 0 ? 1 : 0,
+                        messageCount: 0,
+                        lastChatAt: fallbackTs,
+                    });
+                    _chatStatsFetchedAvatars.add(char.avatar);
+                }
+            }
+        }
+
+        const workers = [];
+        for (let i = 0; i < Math.min(CONCURRENCY, pending.length); i++) {
+            workers.push(worker());
+        }
+        await Promise.all(workers);
+
+        if (gen !== _chatStatsGeneration) return chatStatsMap;
+
+        if (updatedAny) {
+            const sortVal = document.getElementById('sortSelect')?.value || 'name_asc';
+            const activeCol = getActiveSmartCollection();
+            if ((getCurrentView() || 'characters') === 'characters') {
+                if (isChatSortMode(sortVal) || collectionNeedsChatStats(activeCol)) {
+                    performSearch();
+                } else if (getSetting('showChatStatsOnCards') === true) {
+                    refreshVisibleCardChatStats();
+                }
+                renderSmartCollectionsBar();
+            }
+        }
+        return chatStatsMap;
+    })().finally(() => {
+        if (gen === _chatStatsGeneration) {
+            _chatStatsLoadingPromise = null;
+        }
+    });
+
+    return _chatStatsLoadingPromise;
+}
+
+function getCurrentSmartCollectionState() {
+    const includeTags = [];
+    const excludeTags = [];
+    activeTagFilters.forEach((state, tag) => {
+        if (state === 'include') includeTags.push(tag);
+        else if (state === 'exclude') excludeTags.push(tag);
+    });
+    return {
+        query: document.getElementById('searchInput')?.value || '',
+        includeTags,
+        excludeTags,
+        favoritesOnly: !!showFavoritesOnly,
+        sort: document.getElementById('sortSelect')?.value || 'name_asc',
+    };
+}
+
+function selectSmartCollection(id) {
+    const collections = getAllSmartCollections();
+    const target = collections.find(c => c && c.id === id);
+    const nextId = target ? target.id : 'builtin:all';
+    activeSmartCollectionId = nextId;
+    setSetting('activeSmartCollection', nextId);
+
+    if (target?.sort) {
+        const sortSelect = document.getElementById('sortSelect');
+        if (sortSelect && Array.from(sortSelect.options).some(o => o.value === target.sort)) {
+            sortSelect.value = target.sort;
+            sortSelect._customSelect?.refresh?.();
+        }
+    }
+
+    if (collectionNeedsChatStats(target)) {
+        ensureChatStatsLoaded(allCharacters);
+    }
+
+    renderSmartCollectionsBar();
+    performSearch();
+}
+
+function deleteCustomSmartCollection(id) {
+    const existing = Array.isArray(getSetting('smartCollections')) ? getSetting('smartCollections') : [];
+    const updated = existing.filter(c => c && c.id !== id);
+    setSetting('smartCollections', updated);
+    if (activeSmartCollectionId === id) {
+        activeSmartCollectionId = 'builtin:all';
+        setSetting('activeSmartCollection', 'builtin:all');
+    }
+    renderSmartCollectionsBar();
+    performSearch();
+    showToast('Smart collection removed', 'info');
+}
+
+async function openSaveSmartCollectionDialog() {
+    const mod = await loadSmartCollectionsModule();
+    if (!mod || typeof mod.openSaveCollectionModal !== 'function') {
+        showToast('Smart Collections module is unavailable', 'error');
+        return;
+    }
+    const state = getCurrentSmartCollectionState();
+    mod.openSaveCollectionModal(state, (savedCol) => {
+        if (!savedCol) return;
+        const col = {
+            ...savedCol,
+            id: savedCol.id || `custom:${Date.now()}`,
+            builtin: false,
+        };
+        const existing = Array.isArray(getSetting('smartCollections')) ? getSetting('smartCollections') : [];
+        const idx = existing.findIndex(c => c && c.id === col.id);
+        const updated = idx >= 0
+            ? existing.map((c, i) => (i === idx ? col : c))
+            : [...existing, col];
+        setSetting('smartCollections', updated);
+        activeSmartCollectionId = col.id;
+        setSetting('activeSmartCollection', col.id);
+        renderSmartCollectionsBar();
+        performSearch();
+        showToast(`Saved collection "${col.name}"`, 'success');
+    });
+}
+
+function renderSmartCollectionsBar() {
+    const bar = document.getElementById('smartCollectionsBar');
+    if (!bar) return;
+
+    const isCharsView = (getCurrentView() || 'characters') === 'characters';
+    bar.classList.toggle('hidden', !isCharsView);
+    if (!isCharsView) return;
+
+    const collections = getAllSmartCollections();
+    if (collections.length === 0) {
+        bar.innerHTML = '';
+        return;
+    }
+
+    if (!collections.some(c => c && c.id === activeSmartCollectionId)) {
+        activeSmartCollectionId = 'builtin:all';
+    }
+
+    const evalFn = _smartCollectionsMod?.evaluateCollection;
+    const ctx = getSmartCollectionEvalContext();
+    const hasChatStats = _chatStatsFetchedAvatars.size > 0;
+
+    const frag = document.createDocumentFragment();
+    for (const col of collections) {
+        if (!col || !col.id) continue;
+        const isActive = col.id === activeSmartCollectionId;
+        const isBuiltin = Boolean(col.builtin) || String(col.id).startsWith('builtin:');
+
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `smart-collection-chip${isActive ? ' active' : ''}`;
+        chip.dataset.collectionId = col.id;
+        chip.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+
+        if (col.icon) {
+            const iconEl = document.createElement('i');
+            iconEl.className = col.icon;
+            chip.appendChild(iconEl);
+        }
+
+        const labelSpan = document.createElement('span');
+        labelSpan.textContent = col.name || col.label || 'Collection';
+        chip.appendChild(labelSpan);
+
+        // Show count pill when we can compute it accurately without triggering network fetches
+        if (allCharacters.length > 0 && typeof evalFn === 'function' && (!collectionNeedsChatStats(col) || hasChatStats)) {
+            const count = col.id === 'builtin:all'
+                ? allCharacters.length
+                : evalFn(allCharacters, col, ctx).length;
+            const countSpan = document.createElement('span');
+            countSpan.className = 'smart-collection-count';
+            countSpan.textContent = String(count);
+            chip.appendChild(countSpan);
+        }
+
+        if (!isBuiltin) {
+            const delBtn = document.createElement('span');
+            delBtn.className = 'smart-collection-delete';
+            delBtn.setAttribute('role', 'button');
+            delBtn.setAttribute('aria-label', `Delete ${col.name || 'collection'}`);
+            delBtn.title = 'Delete collection';
+            delBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+            delBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                deleteCustomSmartCollection(col.id);
+            });
+            chip.appendChild(delBtn);
+        }
+
+        chip.addEventListener('click', () => selectSmartCollection(col.id));
+        frag.appendChild(chip);
+    }
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.id = 'saveSmartCollectionBtn';
+    saveBtn.className = 'smart-collection-save-btn';
+    saveBtn.title = 'Save current search, tags, and filters as a Smart Collection';
+    saveBtn.innerHTML = '<i class="fa-solid fa-plus"></i><span>Save</span>';
+    saveBtn.addEventListener('click', () => openSaveSmartCollectionDialog());
+    frag.appendChild(saveBtn);
+
+    bar.replaceChildren(frag);
+}
+
+function getCardHygieneDeps() {
+    return {
+        getAllCharacters: () => allCharacters,
+        apiRequest,
+        getCSRFToken,
+        showToast,
+        escapeHtml,
+        getGalleryFolderName,
+        getPlaylistsForChar: (avatar) => window.playlistsGetForChar?.(avatar) || [],
+        getPlaylists: () => window.playlistsGetAll?.() || [],
+        refreshCharacter: async (avatar) => {
+            const targetAvatar = avatar || activeChar?.avatar;
+            if (!targetAvatar) return;
+            const target = allCharacters.find(c => c.avatar === targetAvatar);
+            if (target) {
+                target._slim = true;
+                await hydrateCharacter(target);
+                prepareCharacterKeys([target]);
+            }
+            if (activeChar && activeChar.avatar === targetAvatar) {
+                const modalImg = document.getElementById('modalImage');
+                if (modalImg) modalImg.src = `${getCharacterAvatarUrl(activeChar.avatar)}?t=${Date.now()}`;
+                refreshModalDisplay();
+            }
+            performSearch();
+        },
+    };
+}
+
+function getDuplicateCleanerDeps() {
+    return {
+        getAllCharacters: () => allCharacters,
+        hydrateCharacter,
+        writeCardFields: (charOrAvatar, fields, opts) => {
+            const target = typeof charOrAvatar === 'string'
+                ? allCharacters.find(c => c.avatar === charOrAvatar)
+                : charOrAvatar;
+            return target ? writeCardFields(target, fields, opts) : Promise.resolve({ ok: false, error: 'Character not found' });
+        },
+        deleteCharacter: (avatarOrChar, maybeChar) => {
+            const target = (maybeChar && typeof maybeChar === 'object' && maybeChar.avatar)
+                ? maybeChar
+                : (typeof avatarOrChar === 'string'
+                    ? allCharacters.find(c => c.avatar === avatarOrChar)
+                    : avatarOrChar);
+            return target ? deleteCharacter(target, false) : Promise.resolve(false);
+        },
+        reloadCharacters: () => fetchCharacters(true),
+        refreshLibrary: () => fetchCharacters(true),
+        getTags: (c) => getEffectiveTags(c),
+        getAvatarUrl: (c) => getCharacterAvatarUrl(typeof c === 'string' ? c : c?.avatar),
+        getChatStatsMap: () => chatStatsMap,
+        showToast,
+        escapeHtml,
+        chatStatsMap,
+    };
+}
+
+function renderModalHygienePanel(char, gen) {
+    const box = document.getElementById('modalHygieneBox');
+    if (!box || !char) return;
+    box.innerHTML = '';
+    if (!_cardHygieneModPromise) {
+        _cardHygieneModPromise = import('../modules/card-hygiene.js').catch(err => {
+            console.warn('[CardHygiene] Failed to load module:', err);
+            _cardHygieneModPromise = null;
+            return null;
+        });
+    }
+    _cardHygieneModPromise.then(mod => {
+        if (!mod || typeof mod.renderCardHygienePanel !== 'function') return;
+        if (gen !== undefined && gen !== _modalOpenGen) return;
+        if (!activeChar || activeChar.avatar !== char.avatar) return;
+        mod.renderCardHygienePanel(box, char, getCardHygieneDeps());
+    });
+}
+
+async function openDuplicateCleanerTool() {
+    document.getElementById('moreOptionsMenu')?.classList.add('hidden');
+    try {
+        if (!_duplicateCleanerModPromise) {
+            _duplicateCleanerModPromise = import('../modules/duplicate-cleaner.js').catch(err => {
+                _duplicateCleanerModPromise = null;
+                throw err;
+            });
+        }
+        const mod = await _duplicateCleanerModPromise;
+        if (typeof mod?.openDuplicateCleanerModal === 'function') {
+            await mod.openDuplicateCleanerModal(getDuplicateCleanerDeps());
+        } else {
+            showToast('Duplicate Cleaner module is unavailable', 'error');
+        }
+    } catch (err) {
+        console.error('[DuplicateCleaner] Failed to open:', err);
+        showToast('Failed to open Duplicate Cleaner', 'error');
+    }
+}
+
+async function openBackupExportTool() {
+    document.getElementById('moreOptionsMenu')?.classList.add('hidden');
+    try {
+        if (!_cardHygieneModPromise) {
+            _cardHygieneModPromise = import('../modules/card-hygiene.js').catch(err => {
+                _cardHygieneModPromise = null;
+                throw err;
+            });
+        }
+        const mod = await _cardHygieneModPromise;
+        if (typeof mod?.openBackupExportModal === 'function') {
+            const list = Array.isArray(currentCharacters) && currentCharacters.length > 0
+                ? currentCharacters
+                : allCharacters;
+            await mod.openBackupExportModal(list, getCardHygieneDeps());
+        } else {
+            showToast('Backup Export module is unavailable', 'error');
+        }
+    } catch (err) {
+        console.error('[BackupExport] Failed to open:', err);
+        showToast('Failed to open Backup Export', 'error');
+    }
+}
 
 function getHostWindow() {
     try {
@@ -2409,6 +2933,7 @@ function setupSettingsModal() {
     const animateKeepNameCheckbox = document.getElementById('settingsAnimateKeepName');
     const animateKeepNameRow = document.getElementById('animateKeepNameRow');
     const hidePlaylistBadgesCheckbox = document.getElementById('settingsHidePlaylistBadges');
+    const showChatStatsCheckbox = document.getElementById('settingsShowChatStats');
     const enableCharDetailNavCheckbox = document.getElementById('settingsEnableCharDetailNav');
     const highlightColorInput = document.getElementById('settingsHighlightColor');
     const themeCustomizerCheckbox = document.getElementById('settingsThemeCustomizer');
@@ -3539,6 +4064,9 @@ function setupSettingsModal() {
         if (hidePlaylistBadgesCheckbox) {
             hidePlaylistBadgesCheckbox.checked = getSetting('hidePlaylistBadges') || false;
         }
+        if (showChatStatsCheckbox) {
+            showChatStatsCheckbox.checked = getSetting('showChatStatsOnCards') || false;
+        }
         if (enableCharDetailNavCheckbox) {
             enableCharDetailNavCheckbox.checked = getSetting('enableCharDetailNav') !== false;
         }
@@ -4079,6 +4607,7 @@ function setupSettingsModal() {
             animateTagPills: animateTagPillsCheckbox ? animateTagPillsCheckbox.checked : false,
             animateKeepName: animateKeepNameCheckbox ? animateKeepNameCheckbox.checked : false,
             hidePlaylistBadges: hidePlaylistBadgesCheckbox ? hidePlaylistBadgesCheckbox.checked : false,
+            showChatStatsOnCards: showChatStatsCheckbox ? showChatStatsCheckbox.checked : false,
             enableCharDetailNav: enableCharDetailNavCheckbox ? enableCharDetailNavCheckbox.checked : true,
             uniqueGalleryFolders: uniqueGalleryFoldersCheckbox ? uniqueGalleryFoldersCheckbox.checked : false,
             chubUseV4Api: chubUseV4ApiCheckbox ? chubUseV4ApiCheckbox.checked : false,
@@ -4302,6 +4831,9 @@ function setupSettingsModal() {
         if (useGridThumbnailsCheckbox) {
             useGridThumbnailsCheckbox.checked = DEFAULT_SETTINGS.useGridThumbnails;
         }
+        if (showChatStatsCheckbox) {
+            showChatStatsCheckbox.checked = DEFAULT_SETTINGS.showChatStatsOnCards;
+        }
         if (gridThumbDesktopCheckbox) {
             gridThumbDesktopCheckbox.checked = DEFAULT_SETTINGS.gridThumbnailsDesktop;
         }
@@ -4389,6 +4921,8 @@ function setupSettingsModal() {
         const searchTagline = document.getElementById('searchTagline');
         if (searchTagline) searchTagline.checked = DEFAULT_SETTINGS.searchInTagline;
         if (sortSelect) sortSelect.value = DEFAULT_SETTINGS.defaultSort;
+        activeSmartCollectionId = DEFAULT_SETTINGS.activeSmartCollection;
+        renderSmartCollectionsBar();
         
         showToast('Settings restored to defaults', 'success');
     };
@@ -6329,6 +6863,7 @@ function switchView(view) {
     const mainSearch = document.querySelector('.search-area');
 
     hide('characterGrid');
+    hide('smartCollectionsBar');
     hide('chatsView');
     hide('onlineView');
 
@@ -6361,7 +6896,9 @@ function switchView(view) {
             mainSearch.style.visibility = 'visible';
             mainSearch.style.pointerEvents = '';
         }
+        show('smartCollectionsBar');
         show('characterGrid');
+        renderSmartCollectionsBar();
 
         // Re-apply current filters and sort when returning to characters view.
         // Defer so the grid has reflowed after removing 'hidden' class.
@@ -9391,6 +9928,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Apply hide playlist badges setting
     applyHidePlaylistBadges(getSetting('hidePlaylistBadges'));
 
+    // Restore active smart collection preference
+    activeSmartCollectionId = getSetting('activeSmartCollection') || 'builtin:all';
+
     // Apply any saved token overrides before first render
     loadCustomTokens();
     applyCustomCSS();
@@ -9950,6 +10490,7 @@ async function fetchCharacters(forceRefresh = false) {
     // Clear computation cache on refresh to prevent stale token estimates, etc.
     if (forceRefresh) {
         clearCache();
+        clearChatStatsCache();
     }
     
     try {
@@ -10405,6 +10946,14 @@ function processAndRender(data) {
     // Load signal for modules that defer work until characters exist (fires
     // even in the shallow case; extensions recovery has its own event)
     document.dispatchEvent(new CustomEvent('cl-characters-loaded'));
+
+    // Load Smart Collections module & render the horizontal strip above the grid
+    loadSmartCollectionsModule().then(() => {
+        renderSmartCollectionsBar();
+        if (activeSmartCollectionId && activeSmartCollectionId !== 'builtin:all' && (getCurrentView() || 'characters') === 'characters') {
+            performSearch();
+        }
+    });
 
     // ST lazy loading: skip gallery sync here - gallery_ids are stripped.
     // recoverShallowExtensions() re-runs sync+audit after patching extensions.
@@ -11363,7 +11912,12 @@ function buildCharacterCardHTML(char, virtualIndex) {
     }
     parts.push('<div class="char-card-checkbox" aria-hidden="true"><i class="fa-solid fa-check"></i></div>');
     parts.push('<img class="card-image" src="', escapeHtml(imgPath), '" alt="" decoding="async">');
-    parts.push('<div class="card-overlay"><div class="card-name">', escapeHtml(name), '</div><div class="card-tags">');
+    parts.push('<div class="card-overlay"><div class="card-name">', escapeHtml(name), '</div>');
+    const chatStatsText = getChatStatsBadgeText(char);
+    if (chatStatsText) {
+        parts.push('<div class="char-card-chat-stats" title="', escapeHtml(chatStatsText), '">', escapeHtml(chatStatsText), '</div>');
+    }
+    parts.push('<div class="card-tags">');
     for (const tag of tags) parts.push('<span class="card-tag cl-tag-clickable" data-tag="', escapeHtml(tag), '" title="Click to filter • Shift+click to exclude">', escapeHtml(tag), '</span>');
     parts.push('</div></div></div>');
 
@@ -11481,6 +12035,15 @@ function createCharacterCard(char) {
     nameDiv.className = 'card-name';
     nameDiv.textContent = name; // textContent auto-escapes
     overlay.appendChild(nameDiv);
+
+    const chatStatsText = getChatStatsBadgeText(char);
+    if (chatStatsText) {
+        const statsDiv = document.createElement('div');
+        statsDiv.className = 'char-card-chat-stats';
+        statsDiv.textContent = chatStatsText;
+        statsDiv.title = chatStatsText;
+        overlay.appendChild(statsDiv);
+    }
     
     const tagsDiv = document.createElement('div');
     tagsDiv.className = 'card-tags';
@@ -12798,6 +13361,8 @@ async function openModal(char, { navList } = {}) {
         if (skDp) skDp.style.display = 'none';
         const skLb = document.getElementById('modalLorebookBox');
         if (skLb) skLb.style.display = 'none';
+        const skHygiene = document.getElementById('modalHygieneBox');
+        if (skHygiene) skHygiene.innerHTML = '';
     }
 
     // Linked Lorebook (external world file via extensions.world) - async, shown below embedded.
@@ -15067,6 +15632,9 @@ function paintModalHeavyContent(char, creatorNotes, gen) {
             lorebookBox.style.display = 'none';
         }
     }
+
+    // Card Hygiene panel (token breakdown, linter, avatar PNG optimizer)
+    renderModalHygienePanel(char, gen);
 }
 
 /**
@@ -18209,8 +18777,39 @@ function performSearch() {
 
         return matchesSearch;
     });
-    
-    const sorted = [...filtered].sort(makeCharSortComparator());
+
+    // Smart Collection filter (applied when active collection != 'builtin:all')
+    const activeCol = activeSmartCollectionId && activeSmartCollectionId !== 'builtin:all'
+        ? getActiveSmartCollection()
+        : null;
+    const sortType = document.getElementById('sortSelect')?.value || 'name_asc';
+
+    // Load per-character chat stats on demand ONLY when a chat feature is actually active
+    if (getSetting('showChatStatsOnCards') === true || collectionNeedsChatStats(activeCol) || isChatSortMode(sortType)) {
+        ensureChatStatsLoaded(allCharacters);
+    }
+
+    let collectionFiltered = filtered;
+    if (activeCol && typeof _smartCollectionsMod?.evaluateCollection === 'function') {
+        const evaluated = _smartCollectionsMod.evaluateCollection(filtered, activeCol, getSmartCollectionEvalContext());
+        if (Array.isArray(evaluated)) collectionFiltered = evaluated;
+    }
+
+    let sorted;
+    if (isChatSortMode(sortType) && typeof _smartCollectionsMod?.sortCharactersByChatActivity === 'function') {
+        sorted = _smartCollectionsMod.sortCharactersByChatActivity(collectionFiltered, chatStatsMap, sortType);
+        if (getSetting('groupFavoritesFirst')) {
+            const favs = [];
+            const rest = [];
+            for (const c of sorted) {
+                if (isCharacterFavorite(c)) favs.push(c);
+                else rest.push(c);
+            }
+            sorted = [...favs, ...rest];
+        }
+    } else {
+        sorted = [...collectionFiltered].sort(makeCharSortComparator());
+    }
     
     // Keep currentCharacters in sync with sorted/filtered result
     // This ensures the sort change handler (and any other consumer) works with 
@@ -23549,6 +24148,8 @@ async function applyBulkAutoLinks() {
 // Event handlers for Bulk Auto-Link
 window.openBulkAutoLinkModal = openBulkAutoLinkModal;
 document.getElementById('bulkAutoLinkBtn')?.addEventListener('click', openBulkAutoLinkModal);
+document.getElementById('menuDuplicateCleanerBtn')?.addEventListener('click', openDuplicateCleanerTool);
+document.getElementById('menuBackupExportBtn')?.addEventListener('click', openBackupExportTool);
 document.getElementById('recommenderBtn')?.addEventListener('click', () => window.openRecommender?.());
 document.getElementById('creatorBtn')?.addEventListener('click', () => window.openCharacterCreator?.());
 document.getElementById('lorebooksBtn')?.addEventListener('click', () => window.openLorebookManager?.());

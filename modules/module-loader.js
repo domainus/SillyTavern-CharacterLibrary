@@ -14,7 +14,7 @@ import CoreAPI from './core-api.js';
 // CSS LOADER
 // ========================================
 
-const MODULE_CSS_VERSION = 83;
+const MODULE_CSS_VERSION = 84;
 
 function loadModuleCSS(path) {
     return new Promise((resolve) => {
@@ -360,10 +360,12 @@ async function initModuleSystem() {
     }
 
     loadModuleCSS('./card-file-ops.css');
+    loadModuleCSS('./local-power-tools.css');
 
     // Providers - must be Tier 1 because ProviderRegistry is queried
     // during character grid rendering (link indicators, taglines, etc.)
     loadModuleCSS('./providers/browse-shared.css');
+    loadModuleCSS('./providers/multi-search.css');
     loadModuleCSS('./providers/online-lorebooks.css');
     loadModuleCSS('./providers/charavault/charavault-browse.css');
     loadModuleCSS('./providers/spicychat/spicychat-browse.css');

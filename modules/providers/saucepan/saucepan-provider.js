@@ -18,6 +18,7 @@ import {
     searchSaucepan,
     resolveSaucepanImageUrl,
     fetchSaucepanCompanion,
+    fetchSaucepanCompanionLorebooks,
     submitSaucepanExtraction,
     buildV2FromSaucepan,
     hitFromCompanion,
@@ -207,8 +208,20 @@ class SaucepanProvider extends ProviderBase {
             const result = buildV2FromSaucepan(hit, extractResult);
             if (result) {
                 result._listingName = this.getListingName(hit);
-                // extraction never fetches a lorebook, so character_book is unread, not empty
-                result._lorebookUnavailable = true;
+                const hasLorebooks = (hit.lorebook_count || 0) > 0
+                    || (companion?.lorebook_count || 0) > 0
+                    || (Array.isArray(companion?.lorebooks) && companion.lorebooks.length > 0);
+                if (hasLorebooks) {
+                    const lbResult = await fetchSaucepanCompanionLorebooks(linkInfo.id).catch(() => null);
+                    if (lbResult?.characterBook?.entries?.length > 0) {
+                        result.data.character_book = lbResult.characterBook;
+                        delete result._lorebookUnavailable;
+                    } else {
+                        result._lorebookUnavailable = true;
+                    }
+                } else {
+                    result._lorebookUnavailable = true;
+                }
                 // A failed companion leg means greetings, profile notes and tagline are all
                 // unread, not empty; an empty remote must never propose blanking local values.
                 if (extractResult.greetingsUnavailable) {
@@ -411,6 +424,22 @@ class SaucepanProvider extends ProviderBase {
             if (!characterCard?.data) throw new Error('Failed to build character card (empty definition)');
 
             const characterName = characterCard.data.name || hit.name || 'Unnamed';
+
+            // Fetch attached Saucepan lorebooks and attach accessible chapters as V2 character_book.
+            const fullComp = companion || hit?._fullCompanion || null;
+            const lorebookCount = Number(
+                hit?.lorebook_count
+                || fullComp?.lorebook_count
+                || (Array.isArray(fullComp?.lorebooks) ? fullComp.lorebooks.length : 0)
+                || 0,
+            );
+            if (lorebookCount > 0) {
+                const lbResult = await fetchSaucepanCompanionLorebooks(charId).catch(() => null);
+                if (lbResult?.characterBook?.entries?.length > 0) {
+                    characterCard.data.character_book = lbResult.characterBook;
+                    delete characterCard._lorebookUnavailable;
+                }
+            }
 
             // Ensure the saucepan extension is set.
             if (!characterCard.data.extensions) characterCard.data.extensions = {};

@@ -12671,3 +12671,160 @@ body.embedded-mode .logo-area {
     gap: var(--space-xs, 4px);
 }
 
+/* ======================================== */
+/* Smart Collections Strip & Chat Stats     */
+/* ======================================== */
+
+.smart-collections-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 2px 12px 2px;
+    margin-bottom: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    flex-shrink: 0;
+}
+
+.smart-collections-bar::-webkit-scrollbar {
+    display: none;
+}
+
+.smart-collections-bar.hidden,
+.smart-collections-bar:empty {
+    display: none !important;
+}
+
+.smart-collection-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg);
+    color: var(--text-secondary);
+    font-size: var(--font-sm);
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+}
+
+.smart-collection-chip:hover {
+    background: rgba(255, 255, 255, 0.1);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: var(--text-primary);
+}
+
+.smart-collection-chip.active {
+    background: rgba(var(--accent-rgb), 0.22);
+    border-color: rgba(var(--accent-rgb), 0.6);
+    color: var(--accent-text);
+    box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.22);
+}
+
+.smart-collection-chip i {
+    font-size: 0.78rem;
+    opacity: 0.85;
+}
+
+.smart-collection-chip.active i {
+    opacity: 1;
+}
+
+.smart-collection-count {
+    font-size: var(--font-2xs);
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+}
+
+.smart-collection-chip.active .smart-collection-count {
+    background: rgba(255, 255, 255, 0.2);
+    color: var(--accent-text);
+}
+
+.smart-collection-delete {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    margin-left: 2px;
+    margin-right: -4px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: inherit;
+    opacity: 0.65;
+    font-size: 0.72rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0;
+    transition: opacity 0.15s ease, background 0.15s ease;
+}
+
+.smart-collection-delete:hover {
+    opacity: 1;
+    background: rgba(255, 80, 80, 0.35);
+    color: #fff;
+}
+
+.smart-collection-save-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px dashed rgba(var(--accent-rgb), 0.5);
+    background: rgba(var(--accent-rgb), 0.08);
+    color: var(--accent-hover);
+    font-size: var(--font-sm);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.smart-collection-save-btn:hover {
+    background: rgba(var(--accent-rgb), 0.18);
+    border-color: var(--accent);
+    color: var(--accent-text);
+}
+
+.char-card-chat-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 3px;
+    margin-bottom: 2px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.85);
+    font-size: var(--font-2xs);
+    line-height: 1.25;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    backdrop-filter: blur(4px);
+}
+
+.char-card-chat-stats:empty {
+    display: none;
+}
+
+.card-hygiene-box:empty {
+    display: none;
+}
+
+

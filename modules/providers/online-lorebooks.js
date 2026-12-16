@@ -171,6 +171,7 @@ export function normalizeLorebookToSillyTavern(rawBook, meta = {}) {
                     provider: meta.sourceProvider,
                     id: meta.sourceId ?? null,
                     url: meta.sourceUrl ?? null,
+                    name,
                     creator: meta.creator ?? null,
                     importedAt: new Date().toISOString(),
                 },
@@ -179,6 +180,184 @@ export function normalizeLorebookToSillyTavern(rawBook, meta = {}) {
         entries,
         _entryCount: rawList.length,
     };
+}
+
+// ========================================
+// LOREBOOK DIFF & UPDATE CHECKING (pure + testable)
+// ========================================
+
+function extractEntriesArray(world) {
+    if (!world) return [];
+    if (Array.isArray(world)) return world.filter(e => e && typeof e === 'object');
+    if (Array.isArray(world.entries)) return world.entries.filter(e => e && typeof e === 'object');
+    if (world.entries && typeof world.entries === 'object') {
+        return Object.values(world.entries).filter(e => e && typeof e === 'object');
+    }
+    return [];
+}
+
+function normalizeEntryComment(entry) {
+    return String(entry?.comment ?? entry?.name ?? entry?.title ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
+}
+
+function normalizedKeyList(rawKeys) {
+    return toKeyArray(rawKeys)
+        .map(k => k.toLowerCase())
+        .filter(Boolean);
+}
+
+function primaryKeySignature(entry) {
+    const keys = Array.from(new Set(normalizedKeyList(
+        entry?.key ?? entry?.keys ?? entry?.triggers ?? entry?.trigger_words ?? entry?.keywords
+    ))).sort();
+    return keys.join('|');
+}
+
+function secondaryKeySignature(entry) {
+    const keys = Array.from(new Set(normalizedKeyList(
+        entry?.keysecondary ?? entry?.secondary_keys ?? entry?.secondaryKeys
+    ))).sort();
+    return keys.join('|');
+}
+
+function entryDisabled(entry) {
+    if (typeof entry?.disable === 'boolean') return entry.disable;
+    if (typeof entry?.enabled === 'boolean') return !entry.enabled;
+    return false;
+}
+
+function entryOrder(entry) {
+    const n = Number(entry?.order ?? entry?.insertion_order);
+    return Number.isFinite(n) ? n : 100;
+}
+
+function entryProbability(entry) {
+    const n = Number(entry?.probability ?? entry?.extensions?.probability);
+    return Number.isFinite(n) ? n : 100;
+}
+
+function computeChangedFields(local, remote) {
+    const changed = [];
+    const lComment = String(local?.comment ?? local?.name ?? local?.title ?? '').trim();
+    const rComment = String(remote?.comment ?? remote?.name ?? remote?.title ?? '').trim();
+    if (lComment !== rComment) changed.push('comment');
+
+    const lContent = String(local?.content ?? local?.body ?? local?.text ?? '').replace(/\r\n/g, '\n');
+    const rContent = String(remote?.content ?? remote?.body ?? remote?.text ?? '').replace(/\r\n/g, '\n');
+    if (lContent !== rContent) changed.push('content');
+
+    if (primaryKeySignature(local) !== primaryKeySignature(remote)) changed.push('key');
+    if (secondaryKeySignature(local) !== secondaryKeySignature(remote)) changed.push('keysecondary');
+    if (Boolean(local?.constant) !== Boolean(remote?.constant)) changed.push('constant');
+    if (entryDisabled(local) !== entryDisabled(remote)) changed.push('disable');
+    if (entryOrder(local) !== entryOrder(remote)) changed.push('order');
+    if (normalizePosition(local?.position ?? local?.extensions?.position) !== normalizePosition(remote?.position ?? remote?.extensions?.position)) {
+        changed.push('position');
+    }
+    if (Boolean(local?.selective) !== Boolean(remote?.selective)) changed.push('selective');
+    if (entryProbability(local) !== entryProbability(remote)) changed.push('probability');
+    return changed;
+}
+
+/**
+ * Compare a local SillyTavern World Info object against a remote lorebook.
+ * Matches entries by normalized `comment` (title) or sorted primary `key` signature.
+ * @param {Object} localWorld
+ * @param {Object} remoteWorld
+ * @returns {{ added: Object[], modified: Array<{ local: Object, remote: Object, changedFields: string[] }>, removed: Object[], unchangedCount: number, hasChanges: boolean }}
+ */
+export function diffLorebookEntries(localWorld, remoteWorld) {
+    const localList = extractEntriesArray(localWorld);
+    const remoteList = extractEntriesArray(remoteWorld);
+
+    const byComment = new Map();
+    const byKeySig = new Map();
+
+    localList.forEach((entry, idx) => {
+        const c = normalizeEntryComment(entry);
+        if (c) {
+            if (!byComment.has(c)) byComment.set(c, []);
+            byComment.get(c).push(idx);
+        }
+        const ks = primaryKeySignature(entry);
+        if (ks) {
+            if (!byKeySig.has(ks)) byKeySig.set(ks, []);
+            byKeySig.get(ks).push(idx);
+        }
+    });
+
+    const matchedLocal = new Set();
+    const added = [];
+    const modified = [];
+    let unchangedCount = 0;
+
+    const takeUnmatched = (indices) => {
+        if (!indices) return -1;
+        for (const idx of indices) {
+            if (!matchedLocal.has(idx)) {
+                matchedLocal.add(idx);
+                return idx;
+            }
+        }
+        return -1;
+    };
+
+    for (const remote of remoteList) {
+        const c = normalizeEntryComment(remote);
+        let localIdx = c ? takeUnmatched(byComment.get(c)) : -1;
+        if (localIdx === -1) {
+            const ks = primaryKeySignature(remote);
+            localIdx = ks ? takeUnmatched(byKeySig.get(ks)) : -1;
+        }
+
+        if (localIdx === -1) {
+            added.push(remote);
+        } else {
+            const local = localList[localIdx];
+            const changedFields = computeChangedFields(local, remote);
+            if (changedFields.length > 0) {
+                modified.push({ local, remote, changedFields });
+            } else {
+                unchangedCount++;
+            }
+        }
+    }
+
+    const removed = [];
+    localList.forEach((entry, idx) => {
+        if (!matchedLocal.has(idx)) removed.push(entry);
+    });
+
+    const hasChanges = added.length > 0 || modified.length > 0 || removed.length > 0;
+    return { added, modified, removed, unchangedCount, hasChanges };
+}
+
+/**
+ * Fetch the latest remote version of a locally tracked lorebook and compute its entry diff.
+ * @param {string} worldName
+ * @param {Object} localData
+ * @returns {Promise<{ worldName: string, source: Object, diff: Object, remoteBook: Object }>}
+ */
+export async function checkLorebookUpdate(worldName, localData) {
+    const source = localData?.extensions?.character_library_source;
+    if (!source || !source.provider || source.id == null || source.id === '') {
+        throw new Error(`Lorebook "${worldName}" has no online source metadata`);
+    }
+    const adapter = LOREBOOK_ADAPTERS[source.provider];
+    if (!adapter || typeof adapter.fetchDetail !== 'function') {
+        throw new Error(`Unsupported online lorebook provider: ${source.provider}`);
+    }
+    const remoteBook = await adapter.fetchDetail({
+        id: source.id,
+        name: source.name || localData?.name || worldName,
+        url: source.url || '',
+        creator: source.creator || '',
+    });
+    const diff = diffLorebookEntries(localData, remoteBook);
+    return { worldName, source, diff, remoteBook };
 }
 
 // ========================================
@@ -442,12 +621,16 @@ export const LOREBOOK_ADAPTERS = {
             if (query) body.query = query;
             let resp;
             try {
-                resp = await fetch(`${CL_HELPER_PLUGIN_BASE}/saucepan-proxy/api/v1/search/lorebooks`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-                    body: JSON.stringify(body),
-                });
-                if (resp.status === 404 || resp.status === 403) {
+                if (typeof CoreAPI.apiRequest === 'function') {
+                    resp = await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/saucepan-proxy/api/v1/search/lorebooks`, 'POST', body);
+                } else {
+                    resp = await fetch(`/api${CL_HELPER_PLUGIN_BASE}/saucepan-proxy/api/v1/search/lorebooks`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                        body: JSON.stringify(body),
+                    });
+                }
+                if (!resp || resp.status === 404 || resp.status === 403) {
                     throw new Error('cl-helper route unavailable');
                 }
             } catch {
@@ -464,7 +647,7 @@ export const LOREBOOK_ADAPTERS = {
                 name: lb.name || 'Untitled Lorebook',
                 creator: lb.owner_handle ? `@${lb.owner_handle}` : '',
                 description: lb.short_description || '',
-                avatarUrl: lb.image_id ? `${CL_HELPER_PLUGIN_BASE}/saucepan-proxy/cdn/images/${lb.image_id}` : '',
+                avatarUrl: lb.image_id ? `/api${CL_HELPER_PLUGIN_BASE}/saucepan-proxy/cdn/${lb.image_id}/card` : '',
                 tags: Array.isArray(lb.tags) ? lb.tags.map(t => typeof t === 'string' ? t : (t.name || t.slug || '')).filter(Boolean) : [],
                 entryCount: lb.chapter_count ?? null,
                 tokenCount: lb.total_word_count ? Math.round(lb.total_word_count * 1.33) : null,
@@ -480,9 +663,11 @@ export const LOREBOOK_ADAPTERS = {
         async fetchDetail(item) {
             const fetchSp = async (path) => {
                 try {
-                    const r = await fetch(`${CL_HELPER_PLUGIN_BASE}/saucepan-proxy${path}`, { headers: { Accept: 'application/json' } });
-                    if (r.ok) return await readJsonClassified(r);
-                    if (r.status === 404) return null;
+                    const r = typeof CoreAPI.apiRequest === 'function'
+                        ? await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/saucepan-proxy${path}`, 'GET')
+                        : await fetch(`/api${CL_HELPER_PLUGIN_BASE}/saucepan-proxy${path}`, { headers: { Accept: 'application/json' } });
+                    if (r?.ok) return await readJsonClassified(r);
+                    if (r?.status === 404) return null;
                 } catch { /* fallback below */ }
                 const r2 = await fetchWithProxy(`https://saucepan.ai${path}`, { headers: { Accept: 'application/json' } });
                 return await readJsonClassified(r2);
@@ -542,7 +727,14 @@ const state = {
     selectedItem: null,
     selectedBook: null,
     entryFilter: '',
+    selectMode: false,
+    selectedKeys: new Set(),
+    batchImporting: false,
 };
+
+function getItemKey(item, idx = 0) {
+    return `${state.providerId}:${item?.id != null ? String(item.id) : `idx-${idx}`}`;
+}
 
 function esc(str) {
     return CoreAPI.escapeHtml ? CoreAPI.escapeHtml(String(str ?? '')) : String(str ?? '')
@@ -649,12 +841,33 @@ function ensureModal() {
                     </button>
                 </div>
                 <select id="olbSortSelect" class="cl-select olb-sort-select"></select>
+                <button type="button" class="glass-btn olb-select-btn" id="olbSelectModeBtn" title="Select multiple lorebooks for batch import">
+                    <i class="fa-solid fa-list-check"></i> <span>Select</span>
+                </button>
                 <button type="button" class="glass-btn olb-nsfw-btn" id="olbNsfwBtn" title="Toggle NSFW lorebooks">
                     <i class="fa-solid fa-shield"></i> <span>SFW</span>
                 </button>
                 <button type="button" class="glass-btn icon-only" id="olbRefreshBtn" title="Refresh">
                     <i class="fa-solid fa-rotate-right"></i>
                 </button>
+            </div>
+
+            <div class="olb-batch-bar hidden" id="olbBatchBar">
+                <div class="olb-batch-left">
+                    <span class="olb-batch-count" id="olbBatchCount">0 selected</span>
+                    <button type="button" class="glass-btn olb-batch-sm-btn" id="olbBatchSelectAllBtn">
+                        <i class="fa-solid fa-check-double"></i> Select All
+                    </button>
+                    <button type="button" class="glass-btn olb-batch-sm-btn" id="olbBatchClearBtn">
+                        <i class="fa-solid fa-xmark"></i> Clear
+                    </button>
+                </div>
+                <div class="olb-batch-progress hidden" id="olbBatchProgress"></div>
+                <div class="olb-batch-right">
+                    <button type="button" class="glass-btn primary" id="olbBatchImportBtn" disabled>
+                        <i class="fa-solid fa-download"></i> Import Selected (0)
+                    </button>
+                </div>
             </div>
 
             <div class="olb-body" id="olbBody">
@@ -681,6 +894,9 @@ function ensureModal() {
                         </a>
                         <button type="button" class="glass-btn" id="olbDownloadJsonBtn">
                             <i class="fa-solid fa-file-arrow-down"></i> Download JSON
+                        </button>
+                        <button type="button" class="glass-btn" id="olbImportLinkBtn" title="Import to SillyTavern and link to local character(s)">
+                            <i class="fa-solid fa-link"></i> Import &amp; Link...
                         </button>
                         <button type="button" class="glass-btn primary" id="olbImportStBtn">
                             <i class="fa-solid fa-download"></i> Import to SillyTavern
@@ -731,6 +947,28 @@ function ensureModal() {
         loadPage(1, false);
     });
 
+    // Multi-select mode toggle & batch actions
+    document.getElementById('olbSelectModeBtn')?.addEventListener('click', () => {
+        if (state.batchImporting) return;
+        state.selectMode = !state.selectMode;
+        if (!state.selectMode) state.selectedKeys.clear();
+        syncSelectModeUI();
+        renderGrid();
+    });
+    document.getElementById('olbBatchSelectAllBtn')?.addEventListener('click', () => {
+        if (state.batchImporting) return;
+        state.items.forEach((item, idx) => state.selectedKeys.add(getItemKey(item, idx)));
+        syncSelectModeUI();
+        renderGrid();
+    });
+    document.getElementById('olbBatchClearBtn')?.addEventListener('click', () => {
+        if (state.batchImporting) return;
+        state.selectedKeys.clear();
+        syncSelectModeUI();
+        renderGrid();
+    });
+    document.getElementById('olbBatchImportBtn')?.addEventListener('click', handleBatchImport);
+
     // NSFW toggle
     document.getElementById('olbNsfwBtn')?.addEventListener('click', () => {
         state.nsfw = !state.nsfw;
@@ -748,6 +986,15 @@ function ensureModal() {
 
     // Grid click delegation
     document.getElementById('olbGrid')?.addEventListener('click', async (e) => {
+        const checkWrap = e.target.closest('.olb-card-check');
+        if (checkWrap) {
+            e.stopPropagation();
+            if (state.batchImporting) return;
+            const idx = Number(checkWrap.dataset.idx);
+            const item = state.items[idx];
+            if (item) toggleCardSelection(item, idx);
+            return;
+        }
         const tagEl = e.target.closest('.olb-tag-chip');
         if (tagEl) {
             e.stopPropagation();
@@ -771,7 +1018,12 @@ function ensureModal() {
         if (card) {
             const idx = Number(card.dataset.idx);
             const item = state.items[idx];
-            if (item) openDetailView(item);
+            if (!item) return;
+            if (state.selectMode) {
+                if (!state.batchImporting) toggleCardSelection(item, idx);
+            } else {
+                openDetailView(item);
+            }
         }
     });
 
@@ -785,6 +1037,12 @@ function ensureModal() {
         const nameInput = document.getElementById('olbImportNameInput');
         triggerJsonDownload(nameInput?.value || state.selectedBook.name, state.selectedBook);
         CoreAPI.showToast?.('Lorebook JSON downloaded', 'success');
+    });
+    document.getElementById('olbImportLinkBtn')?.addEventListener('click', () => {
+        if (!state.selectedBook) return;
+        const nameInput = document.getElementById('olbImportNameInput');
+        const targetName = (nameInput?.value || state.selectedBook.name || '').trim() || state.selectedBook.name;
+        openLinkCharModal(targetName, state.selectedBook);
     });
     document.getElementById('olbImportStBtn')?.addEventListener('click', async () => {
         if (!state.selectedBook) return;
@@ -830,13 +1088,124 @@ function syncNsfwBtn() {
         : '<i class="fa-solid fa-shield"></i> <span>SFW</span>';
 }
 
-function switchProvider(providerId) {
+function syncSelectModeUI() {
+    const btn = document.getElementById('olbSelectModeBtn');
+    const bar = document.getElementById('olbBatchBar');
+    const countEl = document.getElementById('olbBatchCount');
+    const importBtn = document.getElementById('olbBatchImportBtn');
+    const grid = document.getElementById('olbGrid');
+    const inDetail = !document.getElementById('olbDetail')?.classList.contains('hidden');
+
+    if (btn) {
+        btn.classList.toggle('active', state.selectMode);
+        btn.innerHTML = state.selectMode
+            ? '<i class="fa-solid fa-xmark"></i> <span>Done</span>'
+            : '<i class="fa-solid fa-list-check"></i> <span>Select</span>';
+    }
+    if (grid) grid.classList.toggle('select-mode', state.selectMode);
+    if (bar) bar.classList.toggle('hidden', !state.selectMode || inDetail);
+
+    const n = state.selectedKeys.size;
+    if (countEl) countEl.textContent = `${n} selected`;
+    if (importBtn && !state.batchImporting) {
+        importBtn.disabled = n === 0;
+        importBtn.innerHTML = `<i class="fa-solid fa-download"></i> Import Selected (${n})`;
+    }
+}
+
+function toggleCardSelection(item, idx) {
+    const key = getItemKey(item, idx);
+    if (state.selectedKeys.has(key)) state.selectedKeys.delete(key);
+    else state.selectedKeys.add(key);
+
+    const card = document.querySelector(`#olbGrid .olb-card[data-idx="${idx}"]`);
+    if (card) {
+        const sel = state.selectedKeys.has(key);
+        card.classList.toggle('selected', sel);
+        const cb = card.querySelector('.olb-card-checkbox');
+        if (cb) cb.checked = sel;
+    }
+    syncSelectModeUI();
+}
+
+async function handleBatchImport() {
+    if (state.batchImporting) return;
+    const adapter = LOREBOOK_ADAPTERS[state.providerId];
+    if (!adapter) return;
+
+    const chosen = [];
+    state.items.forEach((item, idx) => {
+        const key = getItemKey(item, idx);
+        if (state.selectedKeys.has(key)) chosen.push({ item, key });
+    });
+    if (!chosen.length) return;
+
+    state.batchImporting = true;
+    const importBtn = document.getElementById('olbBatchImportBtn');
+    const progressEl = document.getElementById('olbBatchProgress');
+    const selectAllBtn = document.getElementById('olbBatchSelectAllBtn');
+    const clearBtn = document.getElementById('olbBatchClearBtn');
+    if (importBtn) importBtn.disabled = true;
+    if (selectAllBtn) selectAllBtn.disabled = true;
+    if (clearBtn) clearBtn.disabled = true;
+    if (progressEl) progressEl.classList.remove('hidden');
+
+    let imported = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    try {
+        for (let i = 0; i < chosen.length; i++) {
+            const { item, key } = chosen[i];
+            const stepLabel = `Importing ${i + 1}/${chosen.length}: ${item.name}`;
+            if (progressEl) {
+                progressEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>${esc(stepLabel)}</span>`;
+            }
+            if (importBtn) {
+                importBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Importing (${i + 1}/${chosen.length})...`;
+            }
+            try {
+                const book = await adapter.fetchDetail(item);
+                if (!book._entryCount && book._lockedNotice) {
+                    skipped++;
+                    continue;
+                }
+                await importToSillyTavern(book.name, book);
+                imported++;
+                state.selectedKeys.delete(key);
+            } catch (err) {
+                console.warn('[OnlineLorebooks] Batch import failed for', item.name, err);
+                failed++;
+            }
+        }
+
+        const parts = [];
+        if (imported) parts.push(`Imported ${imported} lorebook${imported === 1 ? '' : 's'}`);
+        if (skipped) parts.push(`${skipped} locked/empty skipped`);
+        if (failed) parts.push(`${failed} failed`);
+        const msg = parts.join(' · ') || 'No lorebooks imported';
+        CoreAPI.showToast?.(msg, imported > 0 ? (failed || skipped ? 'warning' : 'success') : 'error', 5000);
+    } finally {
+        state.batchImporting = false;
+        if (progressEl) {
+            progressEl.classList.add('hidden');
+            progressEl.innerHTML = '';
+        }
+        if (selectAllBtn) selectAllBtn.disabled = false;
+        if (clearBtn) clearBtn.disabled = false;
+        syncSelectModeUI();
+        renderGrid();
+    }
+}
+
+function switchProvider(providerId, { skipLoad = false } = {}) {
     const adapter = LOREBOOK_ADAPTERS[providerId] || LOREBOOK_ADAPTERS.chub;
     state.providerId = adapter.id;
     state.sort = adapter.sorts[0].value;
     state.nsfw = getDefaultNsfw(adapter.id);
     state.page = 1;
     state.items = [];
+    state.selectedKeys.clear();
 
     for (const pill of document.querySelectorAll('#olbProviderPills .olb-provider-pill')) {
         pill.classList.toggle('active', pill.dataset.provider === adapter.id);
@@ -849,8 +1218,9 @@ function switchProvider(providerId) {
     }
 
     syncNsfwBtn();
+    syncSelectModeUI();
     closeDetailView();
-    loadPage(1, false);
+    if (!skipLoad) loadPage(1, false);
 }
 
 async function loadPage(page, append) {
@@ -881,6 +1251,7 @@ async function loadPage(page, append) {
 
         state.hasMore = !!res.hasMore;
         state.total = res.total;
+        if (!append) state.selectedKeys.clear();
         state.items = append ? state.items.concat(res.items || []) : (res.items || []);
 
         if (status) {
@@ -891,6 +1262,7 @@ async function loadPage(page, append) {
         }
 
         renderGrid();
+        syncSelectModeUI();
         loadMoreWrap?.classList.toggle('hidden', !state.hasMore);
     } catch (err) {
         if (gen !== state.gen) return;
@@ -916,12 +1288,15 @@ async function loadPage(page, append) {
 function renderGrid() {
     const grid = document.getElementById('olbGrid');
     if (!grid) return;
+    grid.classList.toggle('select-mode', state.selectMode);
     if (!state.items.length) {
         grid.innerHTML = `<div class="olb-empty"><i class="fa-solid fa-book-open"></i><p>No lorebooks found matching your filters.</p></div>`;
         return;
     }
 
     grid.innerHTML = state.items.map((item, idx) => {
+        const key = getItemKey(item, idx);
+        const isSelected = state.selectedKeys.has(key);
         const stats = [];
         if (item.entryCount != null) stats.push(`<span><i class="fa-solid fa-list"></i> ${item.entryCount} entries</span>`);
         if (item.tokenCount != null) stats.push(`<span><i class="fa-solid fa-coins"></i> ${Number(item.tokenCount).toLocaleString()} tok</span>`);
@@ -931,8 +1306,11 @@ function renderGrid() {
         ).join('');
 
         return `
-            <div class="olb-card" data-idx="${idx}">
+            <div class="olb-card${isSelected ? ' selected' : ''}" data-idx="${idx}">
                 <div class="olb-card-top">
+                    <label class="olb-card-check" data-idx="${idx}" title="Select lorebook">
+                        <input type="checkbox" class="olb-card-checkbox" ${isSelected ? 'checked' : ''} tabindex="-1">
+                    </label>
                     ${item.avatarUrl
                         ? `<img class="olb-card-thumb" src="${esc(item.avatarUrl)}" alt="" loading="lazy" onerror="this.style.display='none'">`
                         : `<div class="olb-card-icon"><i class="fa-solid fa-book-atlas"></i></div>`}
@@ -988,6 +1366,7 @@ async function openDetailView(item) {
     state.entryFilter = '';
 
     document.getElementById('olbToolbar')?.classList.add('hidden');
+    document.getElementById('olbBatchBar')?.classList.add('hidden');
     document.getElementById('olbBody')?.classList.add('hidden');
     document.getElementById('olbDetail')?.classList.remove('hidden');
 
@@ -995,8 +1374,10 @@ async function openDetailView(item) {
     if (openLink) openLink.href = item.url || '#';
     const dlBtn = document.getElementById('olbDownloadJsonBtn');
     const impBtn = document.getElementById('olbImportStBtn');
+    const linkBtn = document.getElementById('olbImportLinkBtn');
     if (dlBtn) dlBtn.disabled = true;
     if (impBtn) impBtn.disabled = true;
+    if (linkBtn) linkBtn.disabled = true;
 
     const content = document.getElementById('olbDetailContent');
     if (content) {
@@ -1010,6 +1391,7 @@ async function openDetailView(item) {
         const canExport = book._entryCount > 0;
         if (dlBtn) dlBtn.disabled = !canExport;
         if (impBtn) impBtn.disabled = !canExport;
+        if (linkBtn) linkBtn.disabled = !canExport;
         renderDetailContent(item, book);
     } catch (err) {
         if (state.selectedItem !== item) return;
@@ -1109,14 +1491,736 @@ function closeDetailView() {
     document.getElementById('olbDetail')?.classList.add('hidden');
     document.getElementById('olbToolbar')?.classList.remove('hidden');
     document.getElementById('olbBody')?.classList.remove('hidden');
+    syncSelectModeUI();
 }
 
-export function openOnlineLorebooksModal(providerId = 'chub') {
+// ========================================
+// IMPORT & LINK TO CHARACTER MODAL (#olbLinkCharModal)
+// ========================================
+
+const linkModalState = {
+    worldName: '',
+    book: null,
+    mode: 'primary', // 'primary' | 'additional'
+    query: '',
+    selectedAvatars: new Set(),
+    linking: false,
+};
+
+function ensureLinkCharModal() {
+    ensureCssLoaded();
+    let modal = document.getElementById('olbLinkCharModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'olbLinkCharModal';
+    modal.className = 'modal-overlay hidden';
+    modal.innerHTML = `
+        <div class="modal-glass olb-submodal-shell olb-link-modal-shell">
+            <div class="olb-header">
+                <div class="olb-title-row">
+                    <h3><i class="fa-solid fa-link"></i> Import &amp; Link Lorebook</h3>
+                </div>
+                <button type="button" class="modal-close-btn" id="olbLinkCharCloseBtn" title="Close">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <div class="olb-submodal-body">
+                <div class="olb-link-book-summary" id="olbLinkBookSummary"></div>
+                <div class="olb-link-mode-row" role="radiogroup" aria-label="Link type">
+                    <label class="olb-link-mode-opt active" data-link-mode="primary">
+                        <input type="radio" name="olbLinkMode" value="primary" checked>
+                        <span><strong>Primary Lorebook</strong><small>Sets character's primary World Info (<code>extensions.world</code>)</small></span>
+                    </label>
+                    <label class="olb-link-mode-opt" data-link-mode="additional" id="olbLinkModeAdditionalOpt">
+                        <input type="radio" name="olbLinkMode" value="additional">
+                        <span><strong>Additional Lorebook</strong><small>Appends to character's auxiliary <code>world_info</code> lorebooks</small></span>
+                    </label>
+                </div>
+                <div class="olb-link-search-row">
+                    <div class="olb-search-wrap">
+                        <i class="fa-solid fa-magnifying-glass"></i>
+                        <input type="search" id="olbLinkCharSearch" class="cl-input" placeholder="Search local characters..." autocomplete="off">
+                    </div>
+                    <span class="olb-link-selected-badge" id="olbLinkSelectedCount">0 selected</span>
+                </div>
+                <div class="olb-link-char-list" id="olbLinkCharList"></div>
+            </div>
+            <div class="olb-submodal-footer">
+                <button type="button" class="glass-btn" id="olbLinkCharCancelBtn">Cancel</button>
+                <button type="button" class="glass-btn primary" id="olbLinkCharApplyBtn" disabled>
+                    <i class="fa-solid fa-link"></i> Import &amp; Link (0)
+                </button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    let downOnBackdrop = false;
+    modal.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === modal); });
+    modal.addEventListener('click', (e) => {
+        if (downOnBackdrop && e.target === modal) closeLinkCharModal();
+        downOnBackdrop = false;
+    });
+
+    document.getElementById('olbLinkCharCloseBtn')?.addEventListener('click', closeLinkCharModal);
+    document.getElementById('olbLinkCharCancelBtn')?.addEventListener('click', closeLinkCharModal);
+
+    modal.querySelectorAll('input[name="olbLinkMode"]').forEach(radio => {
+        radio.addEventListener('change', (e) => {
+            linkModalState.mode = e.target.value === 'additional' ? 'additional' : 'primary';
+            modal.querySelectorAll('.olb-link-mode-opt').forEach(opt => {
+                opt.classList.toggle('active', opt.dataset.linkMode === linkModalState.mode);
+            });
+            updateLinkCharFooter();
+        });
+    });
+
+    document.getElementById('olbLinkCharSearch')?.addEventListener('input', (e) => {
+        linkModalState.query = (e.target.value || '').trim().toLowerCase();
+        renderLinkCharList();
+    });
+
+    document.getElementById('olbLinkCharList')?.addEventListener('click', (e) => {
+        const row = e.target.closest('.olb-link-char-row');
+        if (!row) return;
+        const avatar = row.dataset.avatar;
+        if (!avatar) return;
+        if (linkModalState.selectedAvatars.has(avatar)) linkModalState.selectedAvatars.delete(avatar);
+        else linkModalState.selectedAvatars.add(avatar);
+        const sel = linkModalState.selectedAvatars.has(avatar);
+        row.classList.toggle('selected', sel);
+        const cb = row.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = sel;
+        updateLinkCharFooter();
+    });
+
+    document.getElementById('olbLinkCharApplyBtn')?.addEventListener('click', applyImportAndLink);
+
+    window.registerOverlay?.({
+        id: 'olbLinkCharModal',
+        tier: 3,
+        close: () => closeLinkCharModal(),
+        visible: (el) => !el.classList.contains('hidden'),
+    });
+
+    return modal;
+}
+
+function openLinkCharModal(worldName, book) {
+    const modal = ensureLinkCharModal();
+    linkModalState.worldName = sanitizeWorldBookName(worldName || book?.name);
+    linkModalState.book = book;
+    linkModalState.mode = 'primary';
+    linkModalState.query = '';
+    linkModalState.selectedAvatars.clear();
+    linkModalState.linking = false;
+
+    const summary = document.getElementById('olbLinkBookSummary');
+    if (summary) {
+        summary.innerHTML = `<i class="fa-solid fa-book-atlas"></i> Importing <strong>${esc(linkModalState.worldName)}</strong> (${book?._entryCount ?? Object.keys(book?.entries || {}).length} entries)`;
+    }
+
+    const searchInput = document.getElementById('olbLinkCharSearch');
+    if (searchInput) searchInput.value = '';
+
+    modal.querySelectorAll('input[name="olbLinkMode"]').forEach(r => { r.checked = r.value === 'primary'; });
+    modal.querySelectorAll('.olb-link-mode-opt').forEach(opt => {
+        opt.classList.toggle('active', opt.dataset.linkMode === 'primary');
+    });
+
+    const auxOpt = document.getElementById('olbLinkModeAdditionalOpt');
+    const canAux = Boolean(CoreAPI.canEditCharLore?.() || getHostWorldInfoObj());
+    if (auxOpt) {
+        auxOpt.classList.toggle('disabled', !canAux);
+        const radio = auxOpt.querySelector('input');
+        if (radio) radio.disabled = !canAux;
+        auxOpt.title = canAux
+            ? 'Append to character auxiliary world_info lorebooks'
+            : 'Open Character Library inside SillyTavern to link additional lorebooks';
+    }
+
+    renderLinkCharList();
+    updateLinkCharFooter();
+    modal.classList.remove('hidden');
+    window.pushOverlayGuard?.();
+    searchInput?.focus();
+}
+
+function closeLinkCharModal() {
+    if (linkModalState.linking) return;
+    document.getElementById('olbLinkCharModal')?.classList.add('hidden');
+}
+
+function getHostWorldInfoObj() {
+    try {
+        const host = window.parent && window.parent !== window ? window.parent : window;
+        return host?.SillyTavern?.getContext?.()?.world_info || null;
+    } catch {
+        return null;
+    }
+}
+
+function renderLinkCharList() {
+    const listEl = document.getElementById('olbLinkCharList');
+    if (!listEl) return;
+    const all = (CoreAPI.getAllCharacters?.() || []).filter(c => c && c.avatar);
+    const q = linkModalState.query;
+    const filtered = (q
+        ? all.filter(c =>
+            String(c.name || '').toLowerCase().includes(q)
+            || String(c.avatar || '').toLowerCase().includes(q)
+            || String(c.data?.creator || '').toLowerCase().includes(q)
+        )
+        : all
+    ).slice().sort((a, b) => String(a.name || a.avatar).localeCompare(String(b.name || b.avatar)));
+
+    if (!filtered.length) {
+        listEl.innerHTML = `<div class="olb-empty">${all.length ? 'No matching characters.' : 'No local characters found.'}</div>`;
+        return;
+    }
+
+    listEl.innerHTML = filtered.slice(0, 400).map(c => {
+        const sel = linkModalState.selectedAvatars.has(c.avatar);
+        const thumb = CoreAPI.getCharacterAvatarStThumbUrl?.(c.avatar) || `/thumbnail?type=avatar&file=${encodeURIComponent(c.avatar)}`;
+        const curWorld = c.data?.extensions?.world || '';
+        return `
+            <div class="olb-link-char-row${sel ? ' selected' : ''}" data-avatar="${esc(c.avatar)}">
+                <input type="checkbox" ${sel ? 'checked' : ''} tabindex="-1">
+                <img class="olb-link-char-avatar" src="${esc(thumb)}" alt="" loading="lazy" onerror="this.src='/img/ai4.png'">
+                <div class="olb-link-char-info">
+                    <div class="olb-link-char-name">${esc(c.name || c.avatar)}</div>
+                    ${curWorld ? `<div class="olb-link-char-world"><i class="fa-solid fa-book"></i> Current: ${esc(curWorld)}</div>` : ''}
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+function updateLinkCharFooter() {
+    const n = linkModalState.selectedAvatars.size;
+    const countEl = document.getElementById('olbLinkSelectedCount');
+    const applyBtn = document.getElementById('olbLinkCharApplyBtn');
+    if (countEl) countEl.textContent = `${n} selected`;
+    if (applyBtn && !linkModalState.linking) {
+        applyBtn.disabled = n === 0;
+        const label = linkModalState.mode === 'additional' ? 'Import & Add Auxiliary' : 'Import & Link';
+        applyBtn.innerHTML = `<i class="fa-solid fa-link"></i> ${label} (${n})`;
+    }
+}
+
+async function linkCharacterPrimary(avatar, worldName) {
+    if (typeof CoreAPI.applyCardFieldUpdates === 'function') {
+        const ok = await CoreAPI.applyCardFieldUpdates(avatar, { 'extensions.world': worldName });
+        if (ok) return true;
+    }
+    const payload = { avatar, data: { extensions: { world: worldName } } };
+    if (typeof CoreAPI.apiRequest === 'function') {
+        const resp = await CoreAPI.apiRequest('/characters/merge-attributes', 'POST', payload);
+        return Boolean(resp?.ok);
+    }
+    const headers = { 'Content-Type': 'application/json' };
+    const csrf = CoreAPI.getCSRFToken?.();
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+    const resp = await fetch('/api/characters/merge-attributes', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+    });
+    return Boolean(resp?.ok);
+}
+
+async function linkCharacterAdditional(avatar, worldName) {
+    if (CoreAPI.canEditCharLore?.() && typeof CoreAPI.getCharAdditionalLorebooks === 'function' && typeof CoreAPI.setCharAdditionalLorebooks === 'function') {
+        const existing = await CoreAPI.getCharAdditionalLorebooks(avatar);
+        if (existing.includes(worldName)) return true;
+        return Boolean(await CoreAPI.setCharAdditionalLorebooks(avatar, [...existing, worldName]));
+    }
+    // Direct ST world_info.charLore fallback when host window is accessible
+    try {
+        const host = window.parent && window.parent !== window ? window.parent : window;
+        const ctx = host?.SillyTavern?.getContext?.();
+        const wi = ctx?.world_info;
+        if (wi) {
+            if (!Array.isArray(wi.charLore)) wi.charLore = [];
+            const key = CoreAPI.charLoreKey?.(avatar) || String(avatar).replace(/\.[^.]+$/, '');
+            let rec = wi.charLore.find(e => e?.name === key);
+            if (!rec) {
+                rec = { name: key, extraBooks: [] };
+                wi.charLore.push(rec);
+            }
+            if (!Array.isArray(rec.extraBooks)) rec.extraBooks = [];
+            if (!rec.extraBooks.includes(worldName)) rec.extraBooks.push(worldName);
+            ctx?.saveSettingsDebounced?.();
+            return true;
+        }
+    } catch { /* fall through */ }
+    return false;
+}
+
+async function applyImportAndLink() {
+    if (linkModalState.linking || !linkModalState.book || linkModalState.selectedAvatars.size === 0) return;
+    linkModalState.linking = true;
+    const applyBtn = document.getElementById('olbLinkCharApplyBtn');
+    const cancelBtn = document.getElementById('olbLinkCharCancelBtn');
+    if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Importing &amp; Linking...';
+    }
+    if (cancelBtn) cancelBtn.disabled = true;
+
+    try {
+        const savedName = await importToSillyTavern(linkModalState.worldName, linkModalState.book);
+        const avatars = Array.from(linkModalState.selectedAvatars);
+        let linked = 0;
+        for (const avatar of avatars) {
+            try {
+                const ok = linkModalState.mode === 'additional'
+                    ? await linkCharacterAdditional(avatar, savedName)
+                    : await linkCharacterPrimary(avatar, savedName);
+                if (ok) linked++;
+            } catch (err) {
+                console.warn('[OnlineLorebooks] Link failed for', avatar, err);
+            }
+        }
+        const modeText = linkModalState.mode === 'additional' ? 'additional lorebook' : 'primary lorebook';
+        CoreAPI.showToast?.(
+            `Imported "${savedName}" and linked to ${linked}/${avatars.length} character${avatars.length === 1 ? '' : 's'} as ${modeText}`,
+            linked > 0 ? 'success' : 'warning',
+            5000,
+        );
+        linkModalState.linking = false;
+        closeLinkCharModal();
+    } catch (err) {
+        CoreAPI.showToast?.(`Import & link failed: ${err.message}`, 'error');
+        linkModalState.linking = false;
+        updateLinkCharFooter();
+    } finally {
+        if (cancelBtn) cancelBtn.disabled = false;
+    }
+}
+
+// ========================================
+// LOREBOOK UPDATE DIFF MODAL (#olbUpdateModal)
+// ========================================
+
+const updateModalState = {
+    worldName: '',
+    localData: null,
+    onApplied: null,
+    result: null,
+    applying: false,
+    gen: 0,
+};
+
+function snippetText(text, max = 220) {
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '(empty)';
+    return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+function ensureUpdateModal() {
+    ensureCssLoaded();
+    let modal = document.getElementById('olbUpdateModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'olbUpdateModal';
+    modal.className = 'modal-overlay hidden';
+    modal.innerHTML = `
+        <div class="modal-glass olb-submodal-shell olb-update-modal-shell">
+            <div class="olb-header">
+                <div class="olb-title-row">
+                    <h3><i class="fa-solid fa-cloud-arrow-down"></i> <span id="olbUpdateTitle">Check Online Update</span></h3>
+                </div>
+                <button type="button" class="modal-close-btn" id="olbUpdateCloseBtn" title="Close">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <div class="olb-submodal-body" id="olbUpdateBody"></div>
+            <div class="olb-submodal-footer hidden" id="olbUpdateFooter">
+                <span class="olb-update-footer-note" id="olbUpdateFooterNote"></span>
+                <div class="olb-update-footer-actions">
+                    <button type="button" class="glass-btn" id="olbUpdateCancelBtn">Cancel</button>
+                    <button type="button" class="glass-btn primary" id="olbUpdateApplyBtn">
+                        <i class="fa-solid fa-check"></i> Apply Selected Updates
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    let downOnBackdrop = false;
+    modal.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === modal); });
+    modal.addEventListener('click', (e) => {
+        if (downOnBackdrop && e.target === modal) closeLorebookUpdateModal();
+        downOnBackdrop = false;
+    });
+
+    document.getElementById('olbUpdateCloseBtn')?.addEventListener('click', closeLorebookUpdateModal);
+    document.getElementById('olbUpdateCancelBtn')?.addEventListener('click', closeLorebookUpdateModal);
+    document.getElementById('olbUpdateApplyBtn')?.addEventListener('click', applySelectedLorebookUpdates);
+
+    document.getElementById('olbUpdateBody')?.addEventListener('change', (e) => {
+        if (e.target.classList.contains('olb-diff-cb')) {
+            syncUpdateApplyCount();
+        }
+    });
+
+    window.registerOverlay?.({
+        id: 'olbUpdateModal',
+        tier: 3,
+        close: () => closeLorebookUpdateModal(),
+        visible: (el) => !el.classList.contains('hidden'),
+    });
+
+    return modal;
+}
+
+function closeLorebookUpdateModal() {
+    if (updateModalState.applying) return;
+    updateModalState.gen++;
+    document.getElementById('olbUpdateModal')?.classList.add('hidden');
+}
+
+function syncUpdateApplyCount() {
+    const body = document.getElementById('olbUpdateBody');
+    const applyBtn = document.getElementById('olbUpdateApplyBtn');
+    const noteEl = document.getElementById('olbUpdateFooterNote');
+    if (!body || !applyBtn) return;
+    const checked = body.querySelectorAll('.olb-diff-cb:checked');
+    let addN = 0, modN = 0, remN = 0;
+    checked.forEach(cb => {
+        if (cb.dataset.kind === 'added') addN++;
+        else if (cb.dataset.kind === 'modified') modN++;
+        else if (cb.dataset.kind === 'removed') remN++;
+    });
+    const total = addN + modN + remN;
+    applyBtn.disabled = total === 0;
+    applyBtn.innerHTML = `<i class="fa-solid fa-check"></i> Apply Selected Updates (${total})`;
+    if (noteEl) {
+        const parts = [];
+        if (addN) parts.push(`+${addN} added`);
+        if (modN) parts.push(`~${modN} modified`);
+        if (remN) parts.push(`-${remN} removed`);
+        noteEl.textContent = parts.length ? parts.join(' · ') : 'Select at least one change to apply';
+    }
+}
+
+function renderLorebookDiffModal(result) {
+    const body = document.getElementById('olbUpdateBody');
+    const footer = document.getElementById('olbUpdateFooter');
+    if (!body) return;
+
+    const { source, diff, remoteBook } = result;
+    const provider = LOREBOOK_ADAPTERS[source.provider]?.name || source.provider;
+    const sourceBar = `
+        <div class="olb-update-source-bar">
+            <span class="olb-badge"><i class="${LOREBOOK_ADAPTERS[source.provider]?.icon || 'fa-solid fa-globe'}"></i> ${esc(provider)}</span>
+            ${source.url ? `<a class="olb-update-ext-link" href="${esc(source.url)}" target="_blank" rel="noopener noreferrer"><i class="fa-solid fa-arrow-up-right-from-square"></i> View Online</a>` : ''}
+            ${source.updatedAt ? `<span class="olb-update-ts">Last updated: ${esc(new Date(source.updatedAt).toLocaleString())}</span>` : ''}
+        </div>
+    `;
+
+    if (remoteBook?._entryCount === 0 && remoteBook?._lockedNotice) {
+        body.innerHTML = `
+            ${sourceBar}
+            <div class="olb-notice"><i class="fa-solid fa-lock"></i> ${esc(remoteBook._lockedNotice)}</div>
+        `;
+        footer?.classList.add('hidden');
+        return;
+    }
+
+    if (!diff.hasChanges) {
+        body.innerHTML = `
+            ${sourceBar}
+            <div class="olb-empty">
+                <i class="fa-solid fa-circle-check" style="font-size: 2rem; color: #4ade80;"></i>
+                <p><strong>Up to date!</strong> All ${diff.unchangedCount} entr${diff.unchangedCount === 1 ? 'y matches' : 'ies match'} the remote lorebook.</p>
+            </div>
+        `;
+        footer?.classList.add('hidden');
+        return;
+    }
+
+    const summaryPills = `
+        <div class="olb-diff-summary">
+            <span class="olb-diff-pill added"><i class="fa-solid fa-plus"></i> ${diff.added.length} Added</span>
+            <span class="olb-diff-pill modified"><i class="fa-solid fa-pen"></i> ${diff.modified.length} Modified</span>
+            <span class="olb-diff-pill removed"><i class="fa-solid fa-minus"></i> ${diff.removed.length} Removed</span>
+            <span class="olb-diff-pill unchanged"><i class="fa-solid fa-equals"></i> ${diff.unchangedCount} Unchanged</span>
+        </div>
+    `;
+
+    const addedHtml = diff.added.length ? `
+        <div class="olb-diff-section">
+            <div class="olb-diff-section-head added">
+                <span><i class="fa-solid fa-plus"></i> Added Entries (${diff.added.length})</span>
+                <span class="olb-diff-hint">Checked by default</span>
+            </div>
+            ${diff.added.map((e, i) => `
+                <label class="olb-diff-row added">
+                    <input type="checkbox" class="olb-diff-cb" data-kind="added" data-idx="${i}" checked>
+                    <div class="olb-diff-row-body">
+                        <div class="olb-diff-row-title">${esc(e.comment || 'Untitled Entry')}</div>
+                        ${e.key?.length ? `<div class="olb-diff-keys">${e.key.map(k => `<span class="olb-key-pill">${esc(k)}</span>`).join('')}</div>` : ''}
+                        <div class="olb-diff-snippet">${esc(snippetText(e.content))}</div>
+                    </div>
+                </label>
+            `).join('')}
+        </div>
+    ` : '';
+
+    const modifiedHtml = diff.modified.length ? `
+        <div class="olb-diff-section">
+            <div class="olb-diff-section-head modified">
+                <span><i class="fa-solid fa-pen"></i> Modified Entries (${diff.modified.length})</span>
+                <span class="olb-diff-hint">Checked by default</span>
+            </div>
+            ${diff.modified.map((m, i) => `
+                <label class="olb-diff-row modified">
+                    <input type="checkbox" class="olb-diff-cb" data-kind="modified" data-idx="${i}" checked>
+                    <div class="olb-diff-row-body">
+                        <div class="olb-diff-row-title">
+                            <span>${esc(m.remote.comment || m.local.comment || 'Untitled Entry')}</span>
+                            <span class="olb-diff-fields">${m.changedFields.map(f => `<span class="olb-badge">${esc(f)}</span>`).join('')}</span>
+                        </div>
+                        <div class="olb-diff-compare">
+                            <div class="olb-diff-pane old">
+                                <div class="olb-diff-pane-label">Local (current)</div>
+                                ${m.changedFields.includes('key') ? `<div class="olb-diff-keys">${toKeyArray(m.local.key).map(k => `<span class="olb-key-pill secondary">${esc(k)}</span>`).join('')}</div>` : ''}
+                                <div class="olb-diff-snippet">${esc(snippetText(m.local.content, 240))}</div>
+                            </div>
+                            <div class="olb-diff-pane new">
+                                <div class="olb-diff-pane-label">Remote (new)</div>
+                                ${m.changedFields.includes('key') ? `<div class="olb-diff-keys">${toKeyArray(m.remote.key).map(k => `<span class="olb-key-pill">${esc(k)}</span>`).join('')}</div>` : ''}
+                                <div class="olb-diff-snippet">${esc(snippetText(m.remote.content, 240))}</div>
+                            </div>
+                        </div>
+                    </div>
+                </label>
+            `).join('')}
+        </div>
+    ` : '';
+
+    const removedHtml = diff.removed.length ? `
+        <div class="olb-diff-section">
+            <div class="olb-diff-section-head removed">
+                <span><i class="fa-solid fa-minus"></i> Removed in Remote (${diff.removed.length})</span>
+                <span class="olb-diff-hint">Unchecked by default to preserve local custom entries</span>
+            </div>
+            ${diff.removed.map((e, i) => `
+                <label class="olb-diff-row removed">
+                    <input type="checkbox" class="olb-diff-cb" data-kind="removed" data-idx="${i}">
+                    <div class="olb-diff-row-body">
+                        <div class="olb-diff-row-title">${esc(e.comment || 'Untitled Entry')}</div>
+                        ${toKeyArray(e.key).length ? `<div class="olb-diff-keys">${toKeyArray(e.key).map(k => `<span class="olb-key-pill secondary">${esc(k)}</span>`).join('')}</div>` : ''}
+                        <div class="olb-diff-snippet">${esc(snippetText(e.content))}</div>
+                    </div>
+                </label>
+            `).join('')}
+        </div>
+    ` : '';
+
+    body.innerHTML = sourceBar + summaryPills + addedHtml + modifiedHtml + removedHtml;
+    footer?.classList.remove('hidden');
+    syncUpdateApplyCount();
+}
+
+function findEntryKeyInMap(entriesMap, targetEntry) {
+    if (!entriesMap || !targetEntry) return null;
+    if (targetEntry.uid != null && Object.prototype.hasOwnProperty.call(entriesMap, String(targetEntry.uid))) {
+        const candidate = entriesMap[String(targetEntry.uid)];
+        if (candidate && candidate.comment === targetEntry.comment && candidate.content === targetEntry.content) {
+            return String(targetEntry.uid);
+        }
+    }
+    const targetComment = normalizeEntryComment(targetEntry);
+    const targetKeys = primaryKeySignature(targetEntry);
+    for (const [k, e] of Object.entries(entriesMap)) {
+        if (!e || typeof e !== 'object') continue;
+        if (targetEntry.uid != null && e.uid === targetEntry.uid) return k;
+        if (e.comment === targetEntry.comment && e.content === targetEntry.content) return k;
+    }
+    for (const [k, e] of Object.entries(entriesMap)) {
+        if (!e || typeof e !== 'object') continue;
+        if (targetComment && normalizeEntryComment(e) === targetComment) return k;
+        if (targetKeys && primaryKeySignature(e) === targetKeys) return k;
+    }
+    return null;
+}
+
+async function applySelectedLorebookUpdates() {
+    if (updateModalState.applying || !updateModalState.result || !updateModalState.localData) return;
+    const body = document.getElementById('olbUpdateBody');
+    const applyBtn = document.getElementById('olbUpdateApplyBtn');
+    const cancelBtn = document.getElementById('olbUpdateCancelBtn');
+    if (!body) return;
+
+    const { worldName, localData, onApplied, result } = updateModalState;
+    const { diff, source } = result;
+
+    const checkedAdded = [];
+    const checkedModified = [];
+    const checkedRemoved = [];
+    body.querySelectorAll('.olb-diff-cb:checked').forEach(cb => {
+        const idx = Number(cb.dataset.idx);
+        if (cb.dataset.kind === 'added' && diff.added[idx]) checkedAdded.push(diff.added[idx]);
+        else if (cb.dataset.kind === 'modified' && diff.modified[idx]) checkedModified.push(diff.modified[idx]);
+        else if (cb.dataset.kind === 'removed' && diff.removed[idx]) checkedRemoved.push(diff.removed[idx]);
+    });
+    if (!checkedAdded.length && !checkedModified.length && !checkedRemoved.length) return;
+
+    updateModalState.applying = true;
+    if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Saving...';
+    }
+    if (cancelBtn) cancelBtn.disabled = true;
+
+    try {
+        const merged = JSON.parse(JSON.stringify(localData));
+        if (!merged.entries || typeof merged.entries !== 'object' || Array.isArray(merged.entries)) {
+            const rebuilt = {};
+            extractEntriesArray(localData).forEach((e, i) => { rebuilt[String(e.uid ?? i)] = e; });
+            merged.entries = rebuilt;
+        }
+
+        const existingNums = Object.keys(merged.entries).map(Number).filter(n => Number.isFinite(n));
+        let nextUid = existingNums.length ? Math.max(...existingNums) + 1 : 0;
+
+        for (const m of checkedModified) {
+            const key = findEntryKeyInMap(merged.entries, m.local);
+            if (key !== null) {
+                const existing = merged.entries[key];
+                const keepUid = Number.isFinite(Number(existing.uid)) ? Number(existing.uid) : Number(key);
+                merged.entries[key] = {
+                    ...existing,
+                    ...m.remote,
+                    uid: Number.isFinite(keepUid) ? keepUid : existing.uid,
+                    displayIndex: existing.displayIndex ?? keepUid,
+                };
+            } else {
+                const uid = nextUid++;
+                merged.entries[String(uid)] = { ...m.remote, uid, displayIndex: uid };
+            }
+        }
+
+        for (const entry of checkedAdded) {
+            const uid = nextUid++;
+            merged.entries[String(uid)] = { ...entry, uid, displayIndex: uid };
+        }
+
+        for (const entry of checkedRemoved) {
+            const key = findEntryKeyInMap(merged.entries, entry);
+            if (key !== null) delete merged.entries[key];
+        }
+
+        merged.extensions = {
+            ...(merged.extensions && typeof merged.extensions === 'object' ? merged.extensions : {}),
+            character_library_source: {
+                ...(merged.extensions?.character_library_source || source || {}),
+                updatedAt: new Date().toISOString(),
+            },
+        };
+
+        const saveFn = typeof window.saveWorldInfoData === 'function'
+            ? window.saveWorldInfoData
+            : CoreAPI.saveWorldInfoData;
+        if (typeof saveFn !== 'function') {
+            throw new Error('SillyTavern World Info save API is not available');
+        }
+        const ok = await saveFn(worldName, merged);
+        if (!ok) throw new Error('SillyTavern failed to save updated World Info');
+
+        try {
+            const host = window.parent && window.parent !== window ? window.parent : window;
+            await host.SillyTavern?.getContext?.()?.updateWorldInfoList?.();
+        } catch { /* non-fatal */ }
+
+        const parts = [];
+        if (checkedAdded.length) parts.push(`+${checkedAdded.length} added`);
+        if (checkedModified.length) parts.push(`~${checkedModified.length} modified`);
+        if (checkedRemoved.length) parts.push(`-${checkedRemoved.length} removed`);
+        CoreAPI.showToast?.(`Updated "${worldName}": ${parts.join(', ')}`, 'success', 5000);
+
+        updateModalState.applying = false;
+        closeLorebookUpdateModal();
+        await onApplied?.(merged);
+    } catch (err) {
+        CoreAPI.showToast?.(`Failed to apply updates: ${err.message}`, 'error');
+        updateModalState.applying = false;
+        syncUpdateApplyCount();
+    } finally {
+        if (cancelBtn) cancelBtn.disabled = false;
+    }
+}
+
+/**
+ * Open the entry-by-entry online update diff modal for a locally tracked lorebook.
+ * @param {string} worldName
+ * @param {Object} localData
+ * @param {Function} [onApplied]
+ */
+export async function openLorebookUpdateModal(worldName, localData, onApplied) {
+    const modal = ensureUpdateModal();
+    const gen = ++updateModalState.gen;
+    updateModalState.worldName = worldName;
+    updateModalState.localData = localData;
+    updateModalState.onApplied = onApplied;
+    updateModalState.result = null;
+    updateModalState.applying = false;
+
+    const titleEl = document.getElementById('olbUpdateTitle');
+    if (titleEl) titleEl.textContent = `Online Update — ${worldName}`;
+    const body = document.getElementById('olbUpdateBody');
+    const footer = document.getElementById('olbUpdateFooter');
+    footer?.classList.add('hidden');
+    if (body) {
+        const providerId = localData?.extensions?.character_library_source?.provider || '';
+        const providerName = LOREBOOK_ADAPTERS[providerId]?.name || providerId || 'online source';
+        body.innerHTML = `<div class="olb-loading"><i class="fa-solid fa-spinner fa-spin"></i> Checking ${esc(providerName)} for updates to "${esc(worldName)}"...</div>`;
+    }
+
+    modal.classList.remove('hidden');
+    window.pushOverlayGuard?.();
+
+    try {
+        const result = await checkLorebookUpdate(worldName, localData);
+        if (gen !== updateModalState.gen) return null;
+        updateModalState.result = result;
+        renderLorebookDiffModal(result);
+        return result;
+    } catch (err) {
+        if (gen !== updateModalState.gen) return null;
+        if (body) {
+            body.innerHTML = `
+                <div class="olb-error">
+                    <i class="fa-solid fa-triangle-exclamation"></i>
+                    <div>Could not check updates: ${esc(err.message || String(err))}</div>
+                    <button type="button" class="glass-btn" id="olbUpdateRetryBtn"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                </div>
+            `;
+            document.getElementById('olbUpdateRetryBtn')?.addEventListener('click', () => {
+                openLorebookUpdateModal(worldName, localData, onApplied);
+            });
+        }
+        return null;
+    }
+}
+
+export function openOnlineLorebooksModal(providerId = 'chub', initialItem = null) {
     const modal = ensureModal();
     modal.classList.remove('hidden');
     window.pushOverlayGuard?.();
     const target = LOREBOOK_ADAPTERS[providerId] ? providerId : 'chub';
-    switchProvider(target);
+    if (initialItem) {
+        switchProvider(target, { skipLoad: false });
+        openDetailView(initialItem);
+    } else {
+        switchProvider(target);
+    }
 }
 
 export function closeOnlineLorebooksModal() {
@@ -1128,4 +2232,5 @@ export function closeOnlineLorebooksModal() {
 // Expose globally so any provider filter bar can open it cleanly
 if (typeof window !== 'undefined') {
     window.openOnlineLorebooksModal = openOnlineLorebooksModal;
+    window.openLorebookUpdateModal = openLorebookUpdateModal;
 }

@@ -387,6 +387,196 @@ test('cl-helper: initializes cleanly and validates JannyAI & Saucepan lorebook p
 });
 
 // ========================================
+// 5b. V7.5.0 POWER TOOLS (Multi-Search, Lorebook Diff, Smart Collections, Duplicate Cleaner, Card Hygiene, CT SvelteKit)
+// ========================================
+
+test('multi-search: mergeMultiSearchResults sorts and dedupes cross-site cards with alsoOn', async () => {
+    const { normalizeSearchKey, mergeMultiSearchResults, MULTI_SEARCH_ADAPTERS } = await import('../modules/providers/multi-search.js');
+    assert.ok(Object.keys(MULTI_SEARCH_ADAPTERS).length >= 10);
+    assert.equal(normalizeSearchKey('Séra — Mage!', '@Alice'), 'sera mage::alice');
+
+    const merged = mergeMultiSearchResults([
+        {
+            providerId: 'chub',
+            providerName: 'ChubAI',
+            items: [
+                { id: '1', name: 'Aria', creator: 'Alice', likes: 500, downloads: 1000, url: 'https://chub.ai/characters/alice/aria' },
+                { id: '2', name: 'Zed', creator: 'Bob', likes: 50, downloads: 10, url: 'https://chub.ai/characters/bob/zed' },
+            ],
+        },
+        {
+            providerId: 'wyvern',
+            providerName: 'Wyvern',
+            items: [
+                { id: 'w1', name: 'Aria', creator: 'Alice', likes: 120, downloads: 80, url: 'https://app.wyvern.chat/characters/w1' },
+            ],
+        },
+    ], { sort: 'popular', dedupe: true });
+
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].name, 'Aria');
+    assert.equal(merged[0].providerId, 'chub');
+    assert.equal(merged[0].alsoOn.length, 1);
+    assert.equal(merged[0].alsoOn[0].providerId, 'wyvern');
+});
+
+test('online-lorebooks: diffLorebookEntries detects added, modified, removed, unchanged', async () => {
+    const { diffLorebookEntries } = await import('../modules/providers/online-lorebooks.js');
+    const localWorld = {
+        entries: {
+            '0': { uid: 0, comment: 'Dragon', key: ['dragon'], content: 'Old lore' },
+            '1': { uid: 1, comment: 'Tavern', key: ['tavern'], content: 'Same lore' },
+            '2': { uid: 2, comment: 'LocalCustom', key: ['custom'], content: 'User note' },
+        },
+    };
+    const remoteWorld = {
+        entries: {
+            '0': { uid: 0, comment: 'Dragon', key: ['dragon', 'wyrm'], content: 'Updated lore' },
+            '1': { uid: 1, comment: 'Tavern', key: ['tavern'], content: 'Same lore' },
+            '2': { uid: 2, comment: 'NewCity', key: ['city'], content: 'Brand new' },
+        },
+    };
+    const diff = diffLorebookEntries(localWorld, remoteWorld);
+    assert.equal(diff.hasChanges, true);
+    assert.equal(diff.added.length, 1);
+    assert.equal(diff.added[0].comment, 'NewCity');
+    assert.equal(diff.modified.length, 1);
+    assert.equal(diff.modified[0].remote.comment, 'Dragon');
+    assert.equal(diff.removed.length, 1);
+    assert.equal(diff.removed[0].comment, 'LocalCustom');
+    assert.equal(diff.unchangedCount, 1);
+});
+
+test('smart-collections: built-in rules, custom collections, chat stats & sorting', async () => {
+    const {
+        BUILT_IN_COLLECTIONS,
+        evaluateCollection,
+        formatChatStatsBadge,
+        sortCharactersByChatActivity,
+    } = await import('../modules/smart-collections.js');
+
+    assert.ok(BUILT_IN_COLLECTIONS.length >= 6);
+    const now = Date.parse('2026-12-15T12:00:00Z');
+    const chatStatsMap = new Map([
+        ['a.png', { chatCount: 3, messageCount: 142, lastChatAt: now - 2 * 86400_000 }],
+        ['b.png', { chatCount: 0, messageCount: 0, lastChatAt: 0 }],
+    ]);
+    const chars = [
+        { avatar: 'a.png', name: 'Alpha', description: 'Long enough description text here', first_mes: 'Hi', tags: ['Elf'], data: { extensions: { world: 'MyWorld' } } },
+        { avatar: 'b.png', name: 'Beta', description: '', first_mes: '', tags: [] },
+    ];
+
+    const never = evaluateCollection(chars, { rule: 'never_chatted' }, { chatStatsMap, nowMs: now });
+    assert.deepEqual(never.map(c => c.avatar), ['b.png']);
+
+    const withLb = evaluateCollection(chars, { rule: 'has_lorebook' }, { chatStatsMap, nowMs: now });
+    assert.deepEqual(withLb.map(c => c.avatar), ['a.png']);
+
+    const cleanup = evaluateCollection(chars, { rule: 'needs_cleanup' }, { chatStatsMap, nowMs: now });
+    assert.deepEqual(cleanup.map(c => c.avatar), ['b.png']);
+
+    const badge = formatChatStatsBadge(chatStatsMap.get('a.png'), now);
+    assert.ok(badge.includes('3 chats') && badge.includes('142 msgs'));
+    assert.equal(formatChatStatsBadge(chatStatsMap.get('b.png'), now), '');
+
+    const sorted = sortCharactersByChatActivity(chars, chatStatsMap, 'most_messages');
+    assert.equal(sorted[0].avatar, 'a.png');
+});
+
+test('duplicate-cleaner: groups exact/link/description duplicates and plans non-destructive merge', async () => {
+    const { findLocalDuplicateGroups, computeDuplicateMergePlan } = await import('../modules/duplicate-cleaner.js');
+    const chars = [
+        { avatar: 'a1.png', name: 'Lyra', creator: 'Nyx', description: 'A celestial oracle', first_mes: 'Hello', tags: ['Fantasy'], data: { alternate_greetings: ['Alt 1'] } },
+        { avatar: 'a2.png', name: 'Lyra', creator: 'nyx', description: 'A celestial oracle', personality: 'Calm', first_mes: 'Hello', tags: ['fantasy', 'Oracle'], data: { alternate_greetings: ['Alt 1', 'Alt 2'] } },
+        { avatar: 'b1.png', name: 'UniqueBot', creator: 'Someone', description: 'Totally different character', first_mes: 'Yo', tags: ['Sci-Fi'] },
+    ];
+    const groups = findLocalDuplicateGroups(chars);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].members.length, 2);
+    assert.ok(groups[0].confidence >= 90);
+
+    const plan = computeDuplicateMergePlan(chars[0], chars[1]);
+    assert.equal(plan.hasChanges, true);
+    assert.deepEqual(plan.addedTags, ['Oracle']);
+    assert.ok(plan.filledFields.includes('personality'));
+    assert.deepEqual(plan.addedGreetings, ['Alt 2']);
+});
+
+test('card-hygiene: token breakdown, linter rules, and valid PKZIP generation', async () => {
+    const {
+        estimateTokens,
+        computeCardTokenBreakdown,
+        lintCharacterCard,
+        createZipBytes,
+    } = await import('../modules/card-hygiene.js');
+
+    assert.ok(estimateTokens('Hello world this is a test') > 0);
+    const card = {
+        name: 'BrokenBot',
+        description: 'Hi {char}, [insert backstory here]',
+        personality: '',
+        first_mes: '',
+        tags: ['RPG', 'rpg'],
+        data: {
+            description: 'Hi {char}, [insert backstory here]',
+            first_mes: '',
+            tags: ['RPG', 'rpg'],
+            character_book: { entries: [{ content: 'World lore entry content here' }] },
+        },
+    };
+    const breakdown = computeCardTokenBreakdown(card);
+    assert.ok(breakdown.permanent.total > 0);
+    assert.equal(breakdown.lorebook.entryCount, 1);
+    assert.ok(breakdown.grandTotal >= breakdown.permanent.total + breakdown.lorebook.tokens);
+
+    const issues = lintCharacterCard(card, { avatarBytes: 3 * 1024 * 1024 });
+    const codes = new Set(issues.map(i => i.code));
+    assert.ok(codes.has('malformed_macro'));
+    assert.ok(codes.has('missing_greeting'));
+    assert.ok(codes.has('placeholder_text'));
+    assert.ok(codes.has('oversized_avatar'));
+    assert.ok(codes.has('duplicate_tags'));
+
+    const zip = createZipBytes([
+        { name: 'manifest.json', data: '{"ok":true}' },
+        { name: 'cards/test.txt', data: new Uint8Array([1, 2, 3, 4]) },
+    ]);
+    assert.equal(zip[0], 0x50); // 'P'
+    assert.equal(zip[1], 0x4b); // 'K'
+    assert.equal(zip[2], 0x03);
+    assert.equal(zip[3], 0x04);
+});
+
+test('chartavern-api: decodes SvelteKit devalue __data.json search envelope', async () => {
+    const { decodeCtSvelteKitSearch } = await import('../modules/providers/chartavern/chartavern-api.js');
+    const mockEnvelope = {
+        type: 'data',
+        nodes: [
+            { type: 'data', data: [{ user: 1 }, null] },
+            {
+                type: 'data',
+                data: [
+                    { searchResults: 1 },
+                    { hits: 2, totalHits: 3, totalPages: 4, page: 4 },
+                    [5],
+                    42,
+                    1,
+                    { path: 6, name: 7, isNSFW: 8 },
+                    'author/hero',
+                    'Hero',
+                    false,
+                ],
+            },
+        ],
+    };
+    const decoded = decodeCtSvelteKitSearch(mockEnvelope);
+    assert.equal(decoded.totalHits, 42);
+    assert.equal(decoded.hits.length, 1);
+    assert.equal(decoded.hits[0].path, 'author/hero');
+    assert.equal(decoded.hits[0].name, 'Hero');
+});
+
+// ========================================
 // 6. STATIC REPO INTEGRITY (JSON, Classic Script, CSS, ESM Exports)
 // ========================================
 

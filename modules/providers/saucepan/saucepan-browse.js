@@ -27,6 +27,7 @@ import {
     searchSaucepan,
     fetchSaucepanCompanionsOfUser,
     fetchSaucepanCompanion,
+    fetchSaucepanCompanionLorebooks,
     fetchSaucepanFandoms,
     fetchSaucepanV2Card,
     hasSaucepanToken,
@@ -1469,12 +1470,21 @@ function openPreviewModal(hit) {
     const lorebookCount = parseInt(hit.lorebook_count, 10) || 0;
     if (lorebookStat) {
         if (lorebookCount > 0) {
-            lorebookStat.innerHTML = `<i class="fa-solid fa-book"></i> <span id="saucepanCharLorebookCount">${lorebookCount}</span> lorebook${lorebookCount === 1 ? '' : 's'}`;
+            lorebookStat.innerHTML = `<i class="fa-solid fa-book"></i> <span id="saucepanCharLorebookCount">${lorebookCount}</span> lorebook${lorebookCount === 1 ? '' : 's'} <i class="fa-solid fa-chevron-down" style="font-size: 0.72em; opacity: 0.75;"></i>`;
             lorebookStat.style.display = 'flex';
+            lorebookStat.classList.add('saucepan-stat-clickable');
+            lorebookStat.title = 'Click to view attached Saucepan lorebooks';
+            lorebookStat.setAttribute('role', 'button');
+            lorebookStat.setAttribute('tabindex', '0');
         } else {
             lorebookStat.style.display = 'none';
+            lorebookStat.classList.remove('saucepan-stat-clickable');
         }
     }
+    const lbSection = document.getElementById('saucepanCharLorebooksSection');
+    const lbList = document.getElementById('saucepanCharLorebooksList');
+    if (lbSection) lbSection.style.display = 'none';
+    if (lbList) lbList.innerHTML = '';
 
     // Tags (clickable: click to include, Shift+click to exclude)
     const rawTags = Array.isArray(hit.tags) ? hit.tags : [];
@@ -1692,10 +1702,15 @@ async function fetchAndPopulateDetails(hit, token) {
             const loreStat = document.getElementById('saucepanCharLorebookStat');
             if (loreStat) {
                 if (loreCount > 0) {
-                    loreStat.innerHTML = `<i class="fa-solid fa-book"></i> <span id="saucepanCharLorebookCount">${loreCount}</span> lorebook${loreCount === 1 ? '' : 's'}`;
+                    loreStat.innerHTML = `<i class="fa-solid fa-book"></i> <span id="saucepanCharLorebookCount">${loreCount}</span> lorebook${loreCount === 1 ? '' : 's'} <i class="fa-solid fa-chevron-down" style="font-size: 0.72em; opacity: 0.75;"></i>`;
                     loreStat.style.display = 'flex';
+                    loreStat.classList.add('saucepan-stat-clickable');
+                    loreStat.title = 'Click to view attached Saucepan lorebooks';
+                    loreStat.setAttribute('role', 'button');
+                    loreStat.setAttribute('tabindex', '0');
                 } else {
                     loreStat.style.display = 'none';
+                    loreStat.classList.remove('saucepan-stat-clickable');
                 }
             }
         }
@@ -1832,6 +1847,105 @@ function renderAltGreetings(greetings, charName, titles = []) {
     CoreAPI.setBrowseAltGreetings(greetings);
 }
 
+function renderAttachedLorebooksPanel(lbResult) {
+    const listEl = document.getElementById('saucepanCharLorebooksList');
+    const countEl = document.getElementById('saucepanCharLorebooksCount');
+    if (!listEl) return;
+
+    const books = Array.isArray(lbResult?.lorebooks) ? lbResult.lorebooks : [];
+    if (countEl) countEl.textContent = books.length ? `(${books.length})` : '';
+
+    if (!books.length) {
+        listEl.innerHTML = `<div style="color: var(--text-muted, #9aa); font-size: 0.84rem; padding: 6px 0;">No attached lorebook details could be loaded (they may be private or require a Saucepan token).</div>`;
+        return;
+    }
+
+    listEl.innerHTML = books.map((lb, idx) => {
+        const entries = Array.isArray(lb.entries) ? lb.entries : [];
+        const entriesHtml = entries.length
+            ? `<div class="saucepan-lb-entries">${entries.slice(0, 100).map(e => `
+                <details class="olb-entry-item">
+                    <summary class="olb-entry-summary">
+                        <span class="olb-entry-title">${escapeHtml(e.comment || 'Untitled Entry')}</span>
+                        <span class="olb-entry-badges">
+                            ${e.constant ? '<span class="olb-badge constant">Constant</span>' : ''}
+                            ${!e.enabled ? '<span class="olb-badge disabled">Disabled</span>' : ''}
+                            <span class="olb-badge order">#${escapeHtml(String(e.insertion_order ?? 100))}</span>
+                        </span>
+                    </summary>
+                    <div class="olb-entry-body">
+                        ${Array.isArray(e.keys) && e.keys.length ? `<div class="olb-entry-keys">${e.keys.map(k => `<span class="olb-key-pill">${escapeHtml(k)}</span>`).join('')}</div>` : ''}
+                        <pre class="olb-entry-content">${escapeHtml(e.content || '')}</pre>
+                    </div>
+                </details>
+            `).join('')}</div>`
+            : `<div class="olb-notice" style="margin-bottom: 0;"><i class="fa-solid fa-lock"></i> ${lb.locked
+                ? 'This lorebook has definition protection enabled, so its chapters cannot be viewed or exported.'
+                : 'No accessible chapters returned for this lorebook.'}</div>`;
+
+        return `
+            <div class="saucepan-lb-card">
+                <div class="saucepan-lb-head">
+                    <div class="saucepan-lb-title">
+                        <i class="fa-solid fa-book-atlas"></i>
+                        <span>${escapeHtml(lb.name)}</span>
+                        ${lb.ownerHandle ? `<span style="font-weight: 400; font-size: 0.78rem; color: var(--text-muted, #9aa);">by @${escapeHtml(lb.ownerHandle)}</span>` : ''}
+                        ${lb.locked ? '<span class="olb-lock-pill" title="Definition protected"><i class="fa-solid fa-lock"></i> Protected</span>' : ''}
+                        ${lb.chapterCount != null ? `<span class="olb-badge">${escapeHtml(String(lb.chapterCount))} ch</span>` : ''}
+                    </div>
+                    <div class="saucepan-lb-actions">
+                        <button type="button" class="glass-btn saucepan-lb-action-btn" data-action="open-olb" data-lb-idx="${idx}" title="Inspect or import in Online Lorebooks viewer">
+                            <i class="fa-solid fa-book-atlas"></i> Online Lorebooks
+                        </button>
+                        ${lb.url ? `<a class="glass-btn saucepan-lb-action-btn" href="${escapeHtml(lb.url)}" target="_blank" rel="noopener noreferrer" title="Open lorebook on Saucepan"><i class="fa-solid fa-arrow-up-right-from-square"></i> Saucepan</a>` : ''}
+                    </div>
+                </div>
+                ${lb.description ? `<div class="saucepan-lb-desc">${escapeHtml(lb.description)}</div>` : ''}
+                ${entriesHtml}
+            </div>
+        `;
+    }).join('');
+}
+
+async function toggleAndLoadAttachedLorebooks() {
+    const hit = saucepanSelectedChar;
+    const section = document.getElementById('saucepanCharLorebooksSection');
+    const listEl = document.getElementById('saucepanCharLorebooksList');
+    if (!hit || !section || !listEl) return;
+
+    const charId = getCharId(hit);
+    if (!charId) return;
+
+    const isVisible = section.style.display !== 'none';
+    if (isVisible && hit._attachedLorebooks) {
+        section.style.display = 'none';
+        return;
+    }
+
+    section.style.display = 'block';
+    section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    if (hit._attachedLorebooks) {
+        renderAttachedLorebooksPanel(hit._attachedLorebooks);
+        return;
+    }
+
+    const token = saucepanDetailFetchToken;
+    listEl.innerHTML = `<div style="color: var(--text-secondary, #888); padding: 8px 0;"><i class="fa-solid fa-spinner fa-spin"></i> Loading attached Saucepan lorebooks...</div>`;
+
+    const result = await fetchSaucepanCompanionLorebooks(charId).catch(() => ({
+        lorebooks: [],
+        characterBook: null,
+        totalEntries: 0,
+        hasLocked: false,
+    }));
+    if (token !== saucepanDetailFetchToken) return;
+    if (saucepanSelectedChar && getCharId(saucepanSelectedChar) === charId) {
+        saucepanSelectedChar._attachedLorebooks = result;
+    }
+    renderAttachedLorebooksPanel(result);
+}
+
 function cleanupCharModal() {
     BrowseView.closeAvatarViewer();
     CoreAPI.setBrowseAltGreetings(null);
@@ -1845,6 +1959,7 @@ function cleanupCharModal() {
         'saucepanCharAltGreetings',
         'saucepanCharTags',
         'saucepanCharGalleryGrid',
+        'saucepanCharLorebooksList',
     ];
     for (const id of sectionIds) {
         const el = document.getElementById(id);
@@ -1852,6 +1967,8 @@ function cleanupCharModal() {
         el.innerHTML = '';
         delete el.dataset.fullContent;
     }
+    const lbSection = document.getElementById('saucepanCharLorebooksSection');
+    if (lbSection) lbSection.style.display = 'none';
     const notesEl = document.getElementById('saucepanCharCreatorNotes');
     if (notesEl) cleanupCreatorNotesContainer(notesEl);
 }
@@ -2543,6 +2660,42 @@ function ensureModalEventsAttached() {
         });
     }
 
+    const loreStatEl = document.getElementById('saucepanCharLorebookStat');
+    if (loreStatEl) {
+        loreStatEl.addEventListener('click', () => {
+            if (loreStatEl.classList.contains('saucepan-stat-clickable')) {
+                toggleAndLoadAttachedLorebooks();
+            }
+        });
+        loreStatEl.addEventListener('keydown', (e) => {
+            if ((e.key === 'Enter' || e.key === ' ') && loreStatEl.classList.contains('saucepan-stat-clickable')) {
+                e.preventDefault();
+                toggleAndLoadAttachedLorebooks();
+            }
+        });
+    }
+
+    const lorebooksListEl = document.getElementById('saucepanCharLorebooksList');
+    if (lorebooksListEl) {
+        lorebooksListEl.addEventListener('click', (e) => {
+            const openOlbBtn = e.target.closest('[data-action="open-olb"]');
+            if (!openOlbBtn) return;
+            const idx = Number(openOlbBtn.dataset.lbIdx);
+            const lb = saucepanSelectedChar?._attachedLorebooks?.lorebooks?.[idx];
+            if (!lb) return;
+            window.openOnlineLorebooksModal?.('saucepan', {
+                id: lb.id,
+                name: lb.name,
+                creator: lb.ownerHandle ? `@${lb.ownerHandle}` : '',
+                description: lb.description || '',
+                avatarUrl: lb.avatarUrl || '',
+                url: lb.url || '',
+                locked: lb.locked,
+                raw: lb.raw || {},
+            });
+        });
+    }
+
     on('saucepanImportBtn', 'click', () => {
         const importBtn = document.getElementById('saucepanImportBtn');
         if (importBtn?.dataset.authNeeded) {
@@ -2995,6 +3148,14 @@ class SaucepanBrowseView extends BrowseView {
                         </div>
                     </div>
                     <div class="browse-char-tags" id="saucepanCharTags"></div>
+                </div>
+
+                <!-- Attached Lorebooks (lazy-loaded on clicking Lorebook stat badge) -->
+                <div class="browse-char-section" id="saucepanCharLorebooksSection" style="display: none;">
+                    <h3 class="browse-section-title" data-section="saucepanCharLorebooksList" data-label="Attached Lorebooks" data-icon="fa-solid fa-book-atlas" title="Click to expand">
+                        <i class="fa-solid fa-book-atlas"></i> Attached Lorebooks <span class="browse-section-count" id="saucepanCharLorebooksCount"></span>
+                    </h3>
+                    <div id="saucepanCharLorebooksList" class="saucepan-lorebooks-panel"></div>
                 </div>
 
                 <!-- Creator's Notes -->

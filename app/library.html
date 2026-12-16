@@ -7,7 +7,7 @@
     <meta name="referrer" content="no-referrer">
     <meta name="character-library" content="1"><!-- marker for the optional JanitorAI bridge userscript -->
     <title>SillyTavern Character Library</title>
-    <link rel="stylesheet" href="library.css?v=110">
+    <link rel="stylesheet" href="library.css?v=111">
     <link rel="stylesheet" href="library-mobile.css?v=38">
     <!-- Noto Sans from SillyTavern's bundled webfonts -->
     <link rel="stylesheet" href="/webfonts/NotoSans/stylesheet.css">
@@ -161,6 +161,10 @@
                     <option value="created_old" data-icon="fa-solid fa-calendar-plus">Date Created (Oldest)</option>
                     <option value="tokens_high" data-icon="fa-solid fa-weight-hanging">Token Count (High to Low)</option>
                     <option value="tokens_low" data-icon="fa-solid fa-feather">Token Count (Low to High)</option>
+                    <option value="recent_chat" data-icon="fa-solid fa-comment-dots">Recently Chatted</option>
+                    <option value="most_messages" data-icon="fa-solid fa-comments">Most Messages</option>
+                    <option value="most_chats" data-icon="fa-solid fa-layer-group">Most Chats</option>
+                    <option value="never_chatted" data-icon="fa-solid fa-comment-slash">Never Chatted</option>
                     <option value="random" data-icon="fa-solid fa-shuffle">Random</option>
                 </select>
 
@@ -239,6 +243,12 @@
                         </button>
                         <button id="checkDuplicatesBtn" class="dropdown-item">
                             <i class="fa-solid fa-clone"></i> Find Duplicates
+                        </button>
+                        <button id="menuDuplicateCleanerBtn" class="dropdown-item">
+                            <i class="fa-solid fa-broom"></i> Duplicate Cleaner &amp; Merge
+                        </button>
+                        <button id="menuBackupExportBtn" class="dropdown-item">
+                            <i class="fa-solid fa-file-zipper"></i> Export Backup (.zip)
                         </button>
                         <button id="bulkAutoLinkBtn" class="dropdown-item">
                             <i class="fa-solid fa-link"></i> Auto-Link Characters
@@ -326,6 +336,8 @@
                 <div class="loading-subtitle">Loading your collection</div>
             </div>
             
+            <div id="smartCollectionsBar" class="smart-collections-bar" role="toolbar" aria-label="Smart Collections"></div>
+
             <div id="characterGrid" class="character-grid">
                 <!-- Cards will be injected here -->
             </div>
@@ -547,6 +559,8 @@
                                 <div id="modalLinkedLorebookContent" class="scrolling-text detail-collapsible-body"></div>
                             </details>
                         </div>
+
+                        <div class="card-hygiene-box" id="modalHygieneBox" style="margin-top: 16px;"></div>
                     </div>
 
                     <div class="tab-pane" id="pane-edit">
@@ -2241,6 +2255,10 @@ https://jannyai.com/characters/uuid_slug
                                     <option value="created_old" data-icon="fa-solid fa-calendar-plus">Date Created (Oldest)</option>
                                     <option value="tokens_high" data-icon="fa-solid fa-weight-hanging">Token Count (High to Low)</option>
                                     <option value="tokens_low" data-icon="fa-solid fa-feather">Token Count (Low to High)</option>
+                                    <option value="recent_chat" data-icon="fa-solid fa-comment-dots">Recently Chatted</option>
+                                    <option value="most_messages" data-icon="fa-solid fa-comments">Most Messages</option>
+                                    <option value="most_chats" data-icon="fa-solid fa-layer-group">Most Chats</option>
+                                    <option value="never_chatted" data-icon="fa-solid fa-comment-slash">Never Chatted</option>
                                     <option value="random" data-icon="fa-solid fa-shuffle">Random</option>
                                 </select>
                             </div>
@@ -2427,6 +2445,12 @@ https://jannyai.com/characters/uuid_slug
                                     <input type="checkbox" id="settingsHidePlaylistBadges"> Hide playlist badges on cards
                                 </label>
                                 <span class="settings-hint">Hide the playlist indicator icon on character cards</span>
+                            </div>
+                            <div class="settings-row">
+                                <label>
+                                    <input type="checkbox" id="settingsShowChatStats"> Show chat count &amp; last active on cards
+                                </label>
+                                <span class="settings-hint">Display chat count and last active time on character cards (loads chat stats on demand)</span>
                             </div>
                             <div class="settings-row">
                                 <label>

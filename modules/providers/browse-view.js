@@ -1,6 +1,7 @@
 // BrowseView - base class for provider browse views in the Online tab
 
 import CoreAPI from '../core-api.js';
+import { ProviderBase } from './provider-interface.js';
 import { normalizeBrowseName, isMobileMode, scrollBrowseListTop, fetchWithProxy, slugify } from './provider-utils.js';
 import { CHUB_API_BASE, getChubHeaders, extractNodes } from './chub/chub-api.js';
 import { BOTBOORU_BASE, fetchBotbooruUser } from './botbooru/botbooru-api.js';
@@ -646,6 +647,12 @@ export class BrowseView {
         this._mgrSort = 'name_asc';
         this._mgrDebounceTimer = null;
         this._mgrConfirmTimer = null;
+        // Multi-select batch import state
+        this._selectMode = false;
+        this._selectedCards = new Map();
+        this._selectLastCard = null;
+        this._selectClickHandler = null;
+        this._selectContainer = null;
     }
 
     // ── HTML Rendering ──────────────────────────────────────
@@ -714,6 +721,10 @@ export class BrowseView {
         if (this.creatorDownloadEnabled()) {
             this._injectCreatorDownloadButton(container);
         }
+        this._selectContainer = container || document.getElementById('onlineView');
+        if (this.supportsBatchSelect) {
+            this._injectSelectToggleButton();
+        }
     }
 
     /**
@@ -769,6 +780,7 @@ export class BrowseView {
      * Subclasses should call super.deactivate().
      */
     deactivate() {
+        this._exitSelectMode();
         this._removeDropdownDismiss();
         this._detachScrollListener();
         // Reset manager state for clean re-activation
@@ -2016,14 +2028,19 @@ export class BrowseView {
         });
     }
 
-    _cdShowProgress(creatorName, total) {
+    _cdShowProgress(creatorName, total, opts = {}) {
         const modal = this._cdEnsureModal();
         this._cdPhase = 'progress';
         const esc = (s) => CoreAPI.escapeHtml?.(s) ?? s;
+        const headingEl = modal.querySelector('.cl-modal-header h3');
+        if (headingEl) {
+            headingEl.innerHTML = opts.headingHtml || '<i class="fa-solid fa-download"></i> Creator Download';
+        }
         const body = document.getElementById('creatorDlBody');
         const footer = document.getElementById('creatorDlFooter');
+        const leadHtml = opts.leadHtml || `Downloading cards by <strong>${esc(creatorName)}</strong>`;
         body.innerHTML = `
-            <p class="browse-cdl-lead">Downloading cards by <strong>${esc(creatorName)}</strong></p>
+            <p class="browse-cdl-lead">${leadHtml}</p>
             <div class="browse-cdl-bar"><div class="browse-cdl-bar-fill" id="creatorDlBarFill"></div></div>
             <div class="browse-cdl-count" id="creatorDlCount">0 / ${total}</div>
             <div class="browse-cdl-current" id="creatorDlCurrent"></div>`;
@@ -2041,11 +2058,11 @@ export class BrowseView {
         if (current && !this._cdCancelled) current.textContent = name;
     }
 
-    _cdShowDone({ creatorName, imported, failed, failures, skipped, cancelled }) {
+    _cdShowDone({ creatorName, imported, failed, failures, skipped, cancelled, label = 'Creator download' }) {
         this._cdPhase = 'done';
         const modal = document.getElementById('creatorDlModal');
         if (modal && !modal.classList.contains('visible')) {
-            CoreAPI.showToast?.(`Creator download ${cancelled ? 'cancelled' : 'finished'}: ${imported} imported${failed > 0 ? `, ${failed} failed` : ''}`, failed > 0 ? 'warning' : 'success');
+            CoreAPI.showToast?.(`${label} ${cancelled ? 'cancelled' : 'finished'}: ${imported} imported${failed > 0 ? `, ${failed} failed` : ''}`, failed > 0 ? 'warning' : 'success');
             return;
         }
         const esc = (s) => CoreAPI.escapeHtml?.(s) ?? s;
@@ -2063,6 +2080,423 @@ export class BrowseView {
         document.getElementById('creatorDlDoneBtn')?.addEventListener('click', () => {
             document.getElementById('creatorDlModal')?.classList.remove('visible');
         });
+    }
+
+    // ── Multi-Select Online Batch Import ────────────────────
+
+    get supportsBatchSelect() {
+        return typeof this.provider?.importCharacter === 'function'
+            && this.provider.importCharacter !== ProviderBase.prototype.importCharacter;
+    }
+
+    _injectSelectToggleButton() {
+        const filterContainer = document.getElementById('onlineFilterContent');
+        if (!filterContainer) return;
+        const pid = this.provider?.id || '';
+        let btn = filterContainer.querySelector('.browse-select-toggle-btn');
+        if (btn && btn.dataset.selectOwner !== pid) {
+            btn.remove();
+            btn = null;
+        }
+        if (!btn) {
+            btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'glass-btn browse-select-toggle-btn';
+            btn.dataset.selectOwner = pid;
+            btn.title = 'Select multiple characters to batch import';
+            btn.innerHTML = '<i class="fa-solid fa-square-check"></i><span>Select</span>';
+            btn.addEventListener('click', () => this.toggleSelectMode());
+            filterContainer.appendChild(btn);
+        }
+        btn.classList.toggle('active', this._selectMode);
+    }
+
+    _getActiveBrowseGrids() {
+        const grids = new Set();
+        for (const id of this._getImageGridIds()) {
+            const el = document.getElementById(id);
+            if (el) grids.add(el);
+        }
+        const root = this._selectContainer || document.getElementById('onlineView');
+        if (root) {
+            for (const el of root.querySelectorAll('.browse-grid')) {
+                grids.add(el);
+            }
+        }
+        return [...grids];
+    }
+
+    toggleSelectMode() {
+        if (this._selectMode) {
+            this._exitSelectMode();
+        } else {
+            this._enterSelectMode();
+        }
+    }
+
+    _enterSelectMode() {
+        if (!this.supportsBatchSelect || this._selectMode) return;
+        this._selectMode = true;
+        this._selectedCards.clear();
+        this._selectLastCard = null;
+
+        for (const grid of this._getActiveBrowseGrids()) {
+            grid.classList.add('browse-select-mode');
+        }
+
+        const toggleBtn = document.querySelector('#onlineFilterContent .browse-select-toggle-btn');
+        toggleBtn?.classList.add('active');
+
+        const root = this._selectContainer || document.getElementById('onlineView');
+        if (root) {
+            if (this._selectClickHandler) {
+                root.removeEventListener('click', this._selectClickHandler, true);
+            }
+            this._selectClickHandler = (e) => {
+                if (!this._selectMode) return;
+                const card = e.target?.closest?.('.browse-card');
+                if (!card) return;
+                const grid = card.closest('.browse-grid');
+                if (!grid) return;
+                // Ensure dynamically shown/switched grids get the class too
+                grid.classList.add('browse-select-mode');
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                this._handleSelectCardClick(card, grid, e.shiftKey);
+            };
+            root.addEventListener('click', this._selectClickHandler, true);
+        }
+
+        this._renderBatchImportBar();
+    }
+
+    _exitSelectMode() {
+        const root = this._selectContainer || document.getElementById('onlineView');
+        if (root && this._selectClickHandler) {
+            root.removeEventListener('click', this._selectClickHandler, true);
+        }
+        this._selectClickHandler = null;
+        this._selectMode = false;
+        this._selectedCards.clear();
+        this._selectLastCard = null;
+
+        for (const grid of this._getActiveBrowseGrids()) {
+            grid.classList.remove('browse-select-mode');
+            for (const card of grid.querySelectorAll('.browse-card.browse-selected')) {
+                card.classList.remove('browse-selected');
+            }
+        }
+        const toggleBtn = document.querySelector('#onlineFilterContent .browse-select-toggle-btn');
+        toggleBtn?.classList.remove('active');
+        document.getElementById('browseBatchImportBar')?.remove();
+    }
+
+    _extractCardBatchDescriptor(card) {
+        if (!card) return null;
+        const pid = this.provider?.id || '';
+        const ds = card.dataset || {};
+        const nameEl = card.querySelector('.botbooru-card-name-text, .browse-card-name');
+        const name = (nameEl?.textContent || '').trim() || 'Unnamed';
+        const creatorEl = card.querySelector('.browse-card-creator-link, .browse-card-creator');
+        const creator = (creatorEl?.dataset?.author || creatorEl?.dataset?.creatorName || creatorEl?.textContent || '').trim();
+
+        let key = '';
+        let identifier = '';
+        let raw = null;
+
+        switch (pid) {
+            case 'chub':
+                key = ds.fullPath || '';
+                identifier = key;
+                raw = { fullPath: key, full_path: key, name };
+                break;
+            case 'chartavern':
+                key = ds.ctPath || '';
+                identifier = key;
+                raw = { path: key, name };
+                break;
+            case 'wyvern':
+                key = ds.charId || '';
+                identifier = key;
+                raw = { id: key, name };
+                break;
+            case 'pygmalion':
+                key = ds.pygId || '';
+                identifier = key;
+                raw = { id: key, name };
+                break;
+            case 'botbooru':
+                key = ds.postId || '';
+                identifier = key;
+                raw = { id: Number(key) || key, character_name: name };
+                break;
+            case 'jannyai': {
+                key = ds.jannyId || '';
+                const slug = ds.slug || slugify(name || 'character') || 'character';
+                identifier = key ? `${key}_character-${slug}` : '';
+                raw = { id: key, name };
+                break;
+            }
+            case 'janitorai':
+                key = ds.janitoraiId || '';
+                identifier = key;
+                raw = { id: key, character_id: key, name };
+                break;
+            case 'saucepan':
+                key = ds.saucepanId || '';
+                identifier = key;
+                raw = { id: key, character_id: key, name };
+                break;
+            case 'spicychat':
+                key = ds.spicyId || '';
+                identifier = key;
+                raw = { id: key, name };
+                break;
+            case 'charavault':
+                key = ds.fullPath || '';
+                identifier = key;
+                raw = { fullPath: key, name };
+                break;
+            case 'datacat': {
+                key = ds.datacatId || '';
+                identifier = key;
+                const badgeText = (card.querySelector('.datacat-source-badge, .browse-feature-badges-tl')?.textContent || '').toLowerCase();
+                const sourceKind = badgeText.includes('saucepan') ? 'saucepan' : 'janitor';
+                raw = { id: key, character_id: key, name, primary_content_source_kind: sourceKind };
+                break;
+            }
+            default:
+                key = ds.fullPath || ds.ctPath || ds.charId || ds.pygId || ds.postId || ds.jannyId
+                    || ds.janitoraiId || ds.saucepanId || ds.spicyId || ds.datacatId || ds.id || '';
+                identifier = key;
+                raw = { id: key, name };
+                break;
+        }
+
+        if (!key) return null;
+        return { key, identifier, name, creator, raw };
+    }
+
+    _setCardSelected(card, selected) {
+        const desc = this._extractCardBatchDescriptor(card);
+        if (!desc) return;
+        if (selected) {
+            this._selectedCards.set(desc.key, desc);
+            card.classList.add('browse-selected');
+        } else {
+            this._selectedCards.delete(desc.key);
+            card.classList.remove('browse-selected');
+        }
+    }
+
+    _handleSelectCardClick(card, grid, isShift) {
+        const desc = this._extractCardBatchDescriptor(card);
+        if (!desc) return;
+        const targetSelected = !this._selectedCards.has(desc.key);
+
+        if (isShift && this._selectLastCard && grid.contains(this._selectLastCard)) {
+            const cards = Array.from(grid.querySelectorAll('.browse-card'));
+            const lastIdx = cards.indexOf(this._selectLastCard);
+            const currIdx = cards.indexOf(card);
+            if (lastIdx >= 0 && currIdx >= 0) {
+                const start = Math.min(lastIdx, currIdx);
+                const end = Math.max(lastIdx, currIdx);
+                for (let i = start; i <= end; i++) {
+                    this._setCardSelected(cards[i], targetSelected);
+                }
+            } else {
+                this._setCardSelected(card, targetSelected);
+            }
+        } else {
+            this._setCardSelected(card, targetSelected);
+        }
+
+        this._selectLastCard = card;
+        this._updateBatchImportBar();
+    }
+
+    _renderBatchImportBar() {
+        document.getElementById('browseBatchImportBar')?.remove();
+        const bar = document.createElement('div');
+        bar.id = 'browseBatchImportBar';
+        bar.className = 'browse-batch-bar';
+        bar.innerHTML = `
+            <div class="browse-batch-bar-info">
+                <i class="fa-solid fa-square-check"></i>
+                <span class="browse-batch-count" id="browseBatchCount">0 selected</span>
+                <span class="browse-batch-hint">Shift+click for range</span>
+            </div>
+            <div class="browse-batch-bar-actions">
+                <button type="button" class="glass-btn" id="browseBatchSelectVisibleBtn">Select Visible</button>
+                <button type="button" class="glass-btn" id="browseBatchClearBtn">Clear</button>
+                <button type="button" class="glass-btn primary" id="browseBatchImportGoBtn" disabled>
+                    <i class="fa-solid fa-download"></i> <span>Import Selected (0)</span>
+                </button>
+                <button type="button" class="glass-btn icon-only" id="browseBatchExitBtn" title="Exit Select Mode">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+        `;
+        document.body.appendChild(bar);
+
+        document.getElementById('browseBatchSelectVisibleBtn')?.addEventListener('click', () => {
+            for (const grid of this._getActiveBrowseGrids()) {
+                if (grid.closest('.hidden')) continue;
+                const style = typeof getComputedStyle === 'function' ? getComputedStyle(grid) : null;
+                if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+                grid.classList.add('browse-select-mode');
+                for (const card of grid.querySelectorAll('.browse-card')) {
+                    this._setCardSelected(card, true);
+                }
+            }
+            this._updateBatchImportBar();
+        });
+
+        document.getElementById('browseBatchClearBtn')?.addEventListener('click', () => {
+            this._selectedCards.clear();
+            this._selectLastCard = null;
+            for (const grid of this._getActiveBrowseGrids()) {
+                for (const card of grid.querySelectorAll('.browse-card.browse-selected')) {
+                    card.classList.remove('browse-selected');
+                }
+            }
+            this._updateBatchImportBar();
+        });
+
+        document.getElementById('browseBatchImportGoBtn')?.addEventListener('click', () => {
+            this.runBatchImportSelected();
+        });
+
+        document.getElementById('browseBatchExitBtn')?.addEventListener('click', () => {
+            this._exitSelectMode();
+        });
+
+        this._updateBatchImportBar();
+    }
+
+    _updateBatchImportBar() {
+        const count = this._selectedCards.size;
+        const countEl = document.getElementById('browseBatchCount');
+        if (countEl) countEl.textContent = `${count} selected`;
+        const goBtn = document.getElementById('browseBatchImportGoBtn');
+        if (goBtn) {
+            goBtn.disabled = count === 0;
+            const span = goBtn.querySelector('span');
+            if (span) span.textContent = `Import Selected (${count})`;
+        }
+    }
+
+    async _importOneBatchCard(card) {
+        const pid = this.provider?.id;
+        // DataCat uses extraction/full-character resolution in CD_ADAPTERS; JanitorAI is called
+        // directly below so inter-card pacing isn't doubled with CD_ADAPTERS.janitorai's pre-sleep.
+        if (pid && CD_ADAPTERS[pid] && pid !== 'janitorai') {
+            return CD_ADAPTERS[pid].importOne(this, card);
+        }
+
+        const provider = this.provider;
+        if (!provider?.importCharacter) {
+            return { ok: false, error: 'Provider does not support import' };
+        }
+        const opts = pid === 'janitorai' ? { requireDefinition: true } : {};
+        const result = await provider.importCharacter(card.identifier, card.raw, opts);
+        if (!result?.success) {
+            if (pid === 'janitorai' && /rate limit/i.test(result?.error || '')) {
+                await new Promise(r => setTimeout(r, 13000));
+            }
+            return { ok: false, error: result?.error || 'Import failed' };
+        }
+
+        const summaryArgs = {
+            galleryCharacters: result.hasGallery ? [{
+                name: result.characterName,
+                fullPath: result.fullPath,
+                provider,
+                linkInfo: { providerId: pid, id: result.providerCharId, fullPath: result.fullPath },
+                url: result.fullPath ? (provider.getCharacterUrl?.({ providerId: pid, id: result.providerCharId, fullPath: result.fullPath }) || '') : '',
+                avatar: result.fileName,
+                galleryId: result.galleryId,
+                cardData: result.cardData,
+            }] : [],
+            mediaCharacters: cdHasMedia(result) ? [cdMediaEntry(result)] : [],
+        };
+        return { ok: true, avatarFileName: result.fileName, summaryArgs };
+    }
+
+    async runBatchImportSelected() {
+        const cards = Array.from(this._selectedCards.values());
+        if (cards.length === 0) return;
+        if (_cdActiveView) {
+            CoreAPI.showToast?.('A batch import or creator download is already running', 'warning');
+            return;
+        }
+
+        _cdActiveView = this;
+        this._cdRunning = true;
+        this._cdCancelled = false;
+        const pid = this.provider?.id || '';
+        const providerName = this.provider?.name || 'Online';
+        const esc = (s) => CoreAPI.escapeHtml?.(s) ?? s;
+
+        try {
+            this._cdShowProgress(providerName, cards.length, {
+                headingHtml: '<i class="fa-solid fa-layer-group"></i> Batch Import',
+                leadHtml: `Importing <strong>${cards.length}</strong> selected character${cards.length === 1 ? '' : 's'} from <strong>${esc(providerName)}</strong>`,
+            });
+
+            let imported = 0;
+            let failed = 0;
+            const failures = [];
+
+            for (let i = 0; i < cards.length; i++) {
+                if (this._cdCancelled) break;
+                const card = cards[i];
+                this._cdUpdateProgress(i, cards.length, card.name || '', imported, failed);
+
+                try {
+                    const res = await this._importOneBatchCard(card);
+                    if (res?.ok) {
+                        imported++;
+                        if (res.avatarFileName) {
+                            const added = await CoreAPI.fetchAndAddCharacter(res.avatarFileName);
+                            if (added) this.addCharToLookup(added);
+                        }
+                        if (res.summaryArgs && CoreAPI.getSetting('importMediaAction') !== 'none') {
+                            CoreAPI.queueImportMediaJobs(res.summaryArgs);
+                        }
+                    } else {
+                        failed++;
+                        failures.push(card.name || '?');
+                        CoreAPI.debugLog?.('[BatchImport] Import failed:', card.name, res?.error);
+                    }
+                } catch (e) {
+                    failed++;
+                    failures.push(card.name || '?');
+                    CoreAPI.debugLog?.('[BatchImport] Import threw:', card.name, e?.message || e);
+                }
+
+                if (i + 1 < cards.length && !this._cdCancelled) {
+                    const interCardDelay = pid === 'botbooru' ? 2500 : (pid === 'janitorai' ? 2000 : 400);
+                    await new Promise(r => setTimeout(r, interCardDelay));
+                }
+            }
+
+            this.refreshInLibraryBadges();
+            this._exitSelectMode();
+            this._cdShowDone({
+                creatorName: providerName,
+                imported,
+                failed,
+                failures,
+                skipped: 0,
+                cancelled: this._cdCancelled,
+                label: 'Batch import',
+            });
+        } finally {
+            this._cdRunning = false;
+            _cdActiveView = null;
+        }
     }
 
     // ── Mobile Integration ──────────────────────────────────

@@ -3,6 +3,14 @@
 
 import CoreAPI from './core-api.js';
 import { proxyEncode } from './providers/provider-utils.js';
+import { checkLorebookUpdate, openLorebookUpdateModal } from './providers/online-lorebooks.js';
+
+const ONLINE_SOURCE_LABELS = {
+    chub: { name: 'ChubAI', icon: 'fa-solid fa-fire' },
+    wyvern: { name: 'Wyvern', icon: 'fa-solid fa-dragon' },
+    charavault: { name: 'CharaVault', icon: 'fa-solid fa-vault' },
+    saucepan: { name: 'Saucepan', icon: 'fa-solid fa-utensils' },
+};
 
 const esc = (s) => CoreAPI.escapeHtml(String(s ?? ''));
 
@@ -251,6 +259,9 @@ function createModal() {
                                 </button>
                                 <button class="dropdown-item" id="lbBrowseOnlineBtn">
                                     <i class="fa-solid fa-book-atlas"></i> Browse Online Lorebooks
+                                </button>
+                                <button class="dropdown-item" id="lbCheckOnlineUpdatesBtn">
+                                    <i class="fa-solid fa-cloud-arrow-down"></i> Check Online Updates
                                 </button>
                             </div>
                         </div>
@@ -734,6 +745,142 @@ async function selectWorld(fileId) {
     renderWorldList();
 }
 
+async function reloadCurrentWorld() {
+    if (!currentWorld) return;
+    const data = await CoreAPI.getWorldInfoData(currentWorld);
+    if (!data) return;
+    diskSnapshot = JSON.stringify(data);
+    if (!data.entries || typeof data.entries !== 'object') data.entries = {};
+    workingWorld = JSON.parse(JSON.stringify(data));
+    for (const [key, entry] of Object.entries(workingWorld.entries)) {
+        const n = Number(key);
+        if (entry && typeof entry === 'object' && Number.isFinite(n) && entry.uid !== n) entry.uid = n;
+    }
+    originalSnapshot = JSON.stringify(workingWorld);
+    dirty = false;
+    entryCountCache.set(currentWorld, Object.keys(workingWorld.entries).length);
+    renderEditor();
+    renderWorldList();
+}
+
+async function checkCurrentWorldOnlineUpdate() {
+    if (!currentWorld || !workingWorld) return;
+    const src = workingWorld?.extensions?.character_library_source;
+    if (!src?.provider) {
+        CoreAPI.showToast('This lorebook has no online source metadata.', 'info');
+        return;
+    }
+    await openLorebookUpdateModal(currentWorld, workingWorld, reloadCurrentWorld);
+}
+
+let scanningOnlineUpdates = false;
+
+async function scanAllOnlineLorebookUpdates() {
+    if (scanningOnlineUpdates) {
+        CoreAPI.showToast('Online lorebook update scan already in progress...', 'info');
+        return;
+    }
+    scanningOnlineUpdates = true;
+    try {
+        const files = worldsList.length ? worldsList : await CoreAPI.listWorldInfoFiles();
+        if (!files.length) {
+            CoreAPI.showToast('No local lorebooks found.', 'info');
+            return;
+        }
+        CoreAPI.showToast(`Scanning ${files.length} local lorebook${files.length === 1 ? '' : 's'} for online sources...`, 'info', 2500);
+
+        // Read all local world files (bounded concurrency) to find those with character_library_source
+        const tracked = [];
+        let readIdx = 0;
+        const readWorker = async () => {
+            while (readIdx < files.length) {
+                const w = files[readIdx++];
+                try {
+                    const data = (w.file_id === currentWorld && workingWorld)
+                        ? workingWorld
+                        : await CoreAPI.getWorldInfoData(w.file_id);
+                    const src = data?.extensions?.character_library_source;
+                    if (src?.provider && src?.id != null && src.id !== '') {
+                        tracked.push({ fileId: w.file_id, data, source: src });
+                    }
+                } catch { /* skip unreadable file */ }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, files.length) }, readWorker));
+
+        if (!tracked.length) {
+            CoreAPI.showToast('No local lorebooks have online source metadata.', 'info', 4000);
+            return;
+        }
+
+        CoreAPI.showToast(`Checking ${tracked.length} online lorebook${tracked.length === 1 ? '' : 's'} for updates...`, 'info', 3000);
+
+        const updated = [];
+        let upToDate = 0;
+        let failed = 0;
+        let checkIdx = 0;
+        const checkWorker = async () => {
+            while (checkIdx < tracked.length) {
+                const item = tracked[checkIdx++];
+                try {
+                    const res = await checkLorebookUpdate(item.fileId, item.data);
+                    if (res.remoteBook?._entryCount === 0 && res.remoteBook?._lockedNotice) {
+                        failed++;
+                    } else if (res.diff?.hasChanges) {
+                        updated.push({ ...item, diff: res.diff });
+                    } else {
+                        upToDate++;
+                    }
+                } catch {
+                    failed++;
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(3, tracked.length) }, checkWorker));
+
+        if (!updated.length) {
+            CoreAPI.showToast(
+                `All ${upToDate} tracked online lorebook${upToDate === 1 ? '' : 's'} are up to date${failed ? ` (${failed} failed to check)` : ''}.`,
+                failed ? 'warning' : 'success',
+                5000,
+            );
+            return;
+        }
+
+        CoreAPI.showToast(
+            `${updated.length} of ${tracked.length} online lorebook${tracked.length === 1 ? '' : 's'} have updates available${failed ? ` (${failed} failed)` : ''}.`,
+            'success',
+            5000,
+        );
+
+        const summaryLines = updated.map(u => {
+            const parts = [];
+            if (u.diff.added.length) parts.push(`+${u.diff.added.length} added`);
+            if (u.diff.modified.length) parts.push(`~${u.diff.modified.length} modified`);
+            if (u.diff.removed.length) parts.push(`-${u.diff.removed.length} removed`);
+            return `${u.fileId} (${parts.join(', ')})`;
+        });
+        const ok = await CoreAPI.showConfirm({
+            title: `${updated.length} Lorebook Update${updated.length === 1 ? '' : 's'} Available`,
+            message: `${updated.length} of ${tracked.length} online-tracked lorebooks have changes available.`,
+            content: [{ type: 'list', items: summaryLines }],
+            confirmLabel: updated.length === 1 ? 'Review Update' : 'Review First Update',
+            cancelLabel: 'Close',
+        });
+        if (ok) {
+            const first = updated[0];
+            if (first.fileId !== currentWorld) {
+                await selectWorld(first.fileId);
+            }
+            if (currentWorld === first.fileId) {
+                await openLorebookUpdateModal(first.fileId, workingWorld || first.data, reloadCurrentWorld);
+            }
+        }
+    } finally {
+        scanningOnlineUpdates = false;
+    }
+}
+
 // ========================================
 // LOREBOOK LIST KEYBOARD NAV (up/down through the sidebar)
 // ========================================
@@ -742,7 +889,7 @@ async function selectWorld(fileId) {
 function lbNavAllowed() {
     const modal = document.getElementById('lorebookModal');
     if (!modal || modal.classList.contains('hidden')) return false;
-    if (document.querySelector('.cl-modal.visible, .confirm-modal:not(.hidden), .cl-confirm-overlay:not(.hidden)')) return false;
+    if (document.querySelector('.cl-modal.visible, .confirm-modal:not(.hidden), .cl-confirm-overlay:not(.hidden), #olbUpdateModal:not(.hidden), #onlineLorebooksModal:not(.hidden)')) return false;
     const cm = document.getElementById('charModal');
     if (cm && !cm.classList.contains('hidden')) return false;
     return true;
@@ -800,6 +947,12 @@ function renderEditor() {
     const total = Object.keys(workingWorld.entries).length;
     const displayName = currentWorld; // the filename (file_id) is the canonical name, matching ST
     const usingChats = usedByMode === 'chats';
+    const onlineSource = workingWorld?.extensions?.character_library_source?.provider
+        ? workingWorld.extensions.character_library_source
+        : null;
+    const sourceMeta = onlineSource
+        ? (ONLINE_SOURCE_LABELS[onlineSource.provider] || { name: onlineSource.provider, icon: 'fa-solid fa-globe' })
+        : null;
 
     el.innerHTML = `
         <div class="lb-editor">
@@ -810,6 +963,10 @@ function renderEditor() {
                         <button class="lb-save-btn${dirty ? ' dirty' : ''}" id="lbSaveBtn" data-action="save" ${dirty ? '' : 'disabled'} title="Save changes">
                             <i class="fa-solid fa-floppy-disk"></i> <span>${dirty ? 'Save *' : 'Saved'}</span>
                         </button>
+                        ${onlineSource ? `
+                        <button class="lb-online-update-btn lb-action-desktop" data-action="check-online-update" title="Check for updates from ${esc(sourceMeta.name)}">
+                            <i class="fa-solid fa-cloud-arrow-down"></i> <span>Check Online Update</span>
+                        </button>` : ''}
                         <button class="lb-link-btn lb-action-desktop" data-action="${usingChats ? 'bind-chats' : 'link-chars'}" title="${usingChats ? 'Bind this lorebook to chats' : 'Link this lorebook to characters'}">
                             <i class="fa-solid fa-${usingChats ? 'comments' : 'link'}"></i> <span>${usingChats ? 'Bind' : 'Link'}</span>
                         </button>
@@ -820,6 +977,7 @@ function renderEditor() {
                         <div class="lb-editor-overflow lb-action-mobile">
                             <button class="lb-icon-btn" data-action="editor-overflow" aria-label="More actions" title="More"><i class="fa-solid fa-ellipsis-vertical"></i></button>
                             <div class="lb-split-menu lb-editor-overflow-menu hidden" id="lbEditorOverflowMenu">
+                                ${onlineSource ? `<button class="dropdown-item" data-action="check-online-update"><i class="fa-solid fa-cloud-arrow-down"></i> Check Online Update</button>` : ''}
                                 <button class="dropdown-item" data-action="${usingChats ? 'bind-chats' : 'link-chars'}"><i class="fa-solid fa-${usingChats ? 'comments' : 'link'}"></i> ${usingChats ? 'Bind to chats' : 'Link to characters'}</button>
                                 <button class="dropdown-item" data-action="rename-world"><i class="fa-solid fa-pen"></i> Rename</button>
                                 <button class="dropdown-item" data-action="duplicate-world"><i class="fa-solid fa-clone"></i> Duplicate</button>
@@ -831,6 +989,11 @@ function renderEditor() {
                 </div>
                 <div class="lb-editor-meta">
                     <span class="lb-meta-pill"><i class="fa-solid fa-list"></i> ${total} ${total === 1 ? 'entry' : 'entries'}</span>
+                    ${onlineSource ? `
+                    <span class="lb-meta-pill lb-source-pill" title="Online source: ${esc(sourceMeta.name)}${onlineSource.creator ? ` by ${esc(onlineSource.creator)}` : ''}">
+                        <i class="${sourceMeta.icon}"></i> ${esc(sourceMeta.name)}
+                        ${onlineSource.url ? `<a class="lb-source-ext" href="${esc(onlineSource.url)}" target="_blank" rel="noopener noreferrer" title="Open source lorebook online"><i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}
+                    </span>` : ''}
                     ${usingChats ? renderBoundChatChips() : renderLinkedChips(linkedMap.get(currentWorld) || [], auxMap.get(currentWorld) || [])}
                 </div>
             </div>
@@ -2511,6 +2674,10 @@ function attachEvents() {
         document.getElementById('lbNewMenu')?.classList.add('hidden');
         window.openOnlineLorebooksModal?.('chub');
     });
+    document.getElementById('lbCheckOnlineUpdatesBtn')?.addEventListener('click', () => {
+        document.getElementById('lbNewMenu')?.classList.add('hidden');
+        scanAllOnlineLorebookUpdates();
+    });
     // close the split menu on any outside click
     document.addEventListener('click', (e) => {
         const menu = document.getElementById('lbNewMenu');
@@ -2686,6 +2853,7 @@ function onContentClick(e) {
 
     switch (action) {
         case 'save': saveWorld(); break;
+        case 'check-online-update': checkCurrentWorldOnlineUpdate(); break;
         case 'rename-world': startRename(); break;
         case 'link-chars': openLinkPicker('characters'); break;
         case 'bind-chats': openLinkPicker('chats'); break;

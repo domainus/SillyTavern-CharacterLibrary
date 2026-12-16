@@ -265,7 +265,60 @@ async function ctFetch(url, apiRequest) {
 // ========================================
 
 /**
- * Search characters via /api/search/cards
+ * Decode SvelteKit's flattened devalue data table returned by /search/cards/__data.json.
+ * Also passes through plain { hits: [...] } responses from custom gateways unchanged.
+ * @param {Object} documentData
+ * @returns {{ hits: Array, totalHits?: number, hitsPerPage?: number, page?: number, totalPages?: number, query?: string }}
+ */
+export function decodeCtSvelteKitSearch(documentData) {
+    if (Array.isArray(documentData?.hits)) return documentData;
+    if (Array.isArray(documentData?.searchResults?.hits)) return documentData.searchResults;
+    if (!Array.isArray(documentData?.nodes)) {
+        throw Object.assign(new Error('CharacterTavern returned an invalid search envelope'), { code: 'invalid-response' });
+    }
+    const errorNode = documentData.nodes.find(node => node?.type === 'error');
+    if (errorNode) {
+        const status = Number.isInteger(errorNode.status) && errorNode.status >= 400 && errorNode.status <= 599 ? errorNode.status : 502;
+        throw Object.assign(new Error(`CharacterTavern page failed (HTTP ${status})`), { status });
+    }
+    for (const node of documentData.nodes) {
+        const table = node?.data;
+        if (!Array.isArray(table) || !table.length) continue;
+        const memo = new Map();
+        const deref = (index, depth = 0) => {
+            if (depth > 64) throw Object.assign(new Error('CharacterTavern search data is too deeply nested'), { code: 'invalid-response' });
+            if (index === -1) return undefined;
+            if (index === -2) return NaN;
+            if (index === -3) return Infinity;
+            if (index === -4) return -Infinity;
+            if (index === -5) return -0;
+            if (!Number.isInteger(index) || index < 0 || index >= table.length) return undefined;
+            if (memo.has(index)) return memo.get(index);
+            const item = table[index];
+            if (Array.isArray(item)) {
+                if (item[0] === 'Date') return typeof item[1] === 'string' ? item[1] : undefined;
+                const arr = [];
+                memo.set(index, arr);
+                for (const ref of item) arr.push(deref(ref, depth + 1));
+                return arr;
+            }
+            if (item !== null && typeof item === 'object') {
+                const obj = Object.create(null);
+                memo.set(index, obj);
+                for (const [key, ref] of Object.entries(item)) obj[key] = deref(ref, depth + 1);
+                return obj;
+            }
+            return item;
+        };
+        const root = deref(0);
+        if (Array.isArray(root?.searchResults?.hits)) return root.searchResults;
+    }
+    throw Object.assign(new Error('CharacterTavern search results are unavailable in this response'), { code: 'invalid-response' });
+}
+
+/**
+ * Search characters via CharacterTavern's SvelteKit /search/cards/__data.json endpoint
+ * (also accepts legacy/gateway { hits } JSON responses).
  * @param {Object} opts
  * @param {Function} [apiRequest] - CoreAPI.apiRequest for authenticated proxy
  * @returns {Promise<{hits: Array, totalHits: number, totalPages: number, page: number}>}
@@ -303,10 +356,26 @@ export async function searchCards(opts = {}, apiRequest) {
         if (!existing.includes('nsfw')) existing.push('nsfw');
         params.set('exclude_tags', existing.join(','));
     }
+    params.set('x-sveltekit-invalidated', '001');
 
-    const url = `${getCtApiBase()}/search/cards?${params}`;
+    const url = `${getCtSiteBase()}/search/cards/__data.json?${params}`;
     const resp = await ctFetch(url, apiRequest);
-    return readJsonClassified(resp);
+    const raw = await readJsonClassified(resp);
+    const result = decodeCtSvelteKitSearch(raw);
+    const hits = (result.hits || []).filter(hit => typeof hit?.path === 'string' && hit.path).map(hit => ({
+        ...hit,
+        totalTokens: hit.totalTokens ?? hit.permanentTokens ?? 0,
+        pageDescription: hit.pageDescription ?? hit.tagline ?? '',
+        isNSFW: hit.isNSFW === true || (Array.isArray(hit.contentWarnings) && hit.contentWarnings.length > 0),
+    }));
+    return {
+        hits,
+        totalHits: result.totalHits ?? hits.length,
+        hitsPerPage: result.hitsPerPage ?? hits.length,
+        page: result.page ?? page,
+        totalPages: result.totalPages ?? 1,
+        query: result.query ?? query,
+    };
 }
 
 /**

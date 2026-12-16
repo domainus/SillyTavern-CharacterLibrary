@@ -2,6 +2,7 @@
 
 import { invalidateSharedBaseLookup } from './browse-view.js';
 import { hasOnlineLorebooks, openOnlineLorebooksModal } from './online-lorebooks.js';
+import { openMultiSiteSearchModal } from './multi-search.js';
 
 /** @type {Map<string, import('./provider-interface.js').ProviderBase>} */
 const providers = new Map();
@@ -334,7 +335,30 @@ export function renderProviderSelector(activeId) {
         return `<option value="${p.id}"${selected} data-icon-url="${iconUrl}"${status}>${p.name}</option>`;
     }).join('');
 
-    return `<select id="providerSelect" class="glass-select">${options}</select>`;
+    return `<select id="providerSelect" class="glass-select">${options}</select>` +
+        `<button type="button" id="onlineSearchAllBtn" class="provider-pill multi-search-pill" title="Search across all enabled sites at once"><i class="fa-solid fa-magnifying-glass-plus"></i> Search All</button>`;
+}
+
+/**
+ * Ensure the "Search All" button exists inside #providerSelectorArea and is wired.
+ */
+function ensureSearchAllButton() {
+    let btn = document.getElementById('onlineSearchAllBtn');
+    if (!btn) {
+        const selectorArea = document.getElementById('providerSelectorArea');
+        if (!selectorArea) return;
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.id = 'onlineSearchAllBtn';
+        btn.className = 'provider-pill multi-search-pill';
+        btn.title = 'Search across all enabled sites at once';
+        btn.innerHTML = '<i class="fa-solid fa-magnifying-glass-plus"></i> Search All';
+        selectorArea.appendChild(btn);
+    }
+    if (!btn.dataset.wired) {
+        btn.dataset.wired = '1';
+        btn.addEventListener('click', () => openMultiSiteSearchModal());
+    }
 }
 
 /**
@@ -347,6 +371,7 @@ function updateProviderSelector(activeId) {
         select.value = activeId;
         select.dispatchEvent(new Event('change', { bubbles: true }));
     }
+    ensureSearchAllButton();
 }
 
 /**
@@ -356,17 +381,18 @@ function updateProviderSelector(activeId) {
  */
 export function initProviderSelector(onSwitch) {
     const select = document.getElementById('providerSelect');
-    if (!select) return;
+    if (select) {
+        select.addEventListener('change', () => {
+            const id = select.value;
+            if (id && id !== activeProviderId) {
+                onSwitch(id);
+            }
+        });
 
-    select.addEventListener('change', () => {
-        const id = select.value;
-        if (id && id !== activeProviderId) {
-            onSwitch(id);
-        }
-    });
-
-    // Convert to styled dropdown
-    coreAPI?.initCustomSelect?.(select);
+        // Convert to styled dropdown
+        coreAPI?.initCustomSelect?.(select);
+    }
+    ensureSearchAllButton();
 }
 
 // ========================================

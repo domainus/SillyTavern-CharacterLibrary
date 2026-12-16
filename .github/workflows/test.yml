@@ -1,0 +1,37 @@
+name: Tests & Syntax Checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run regression test suite
+        run: node --test tests/regression.test.mjs
+
+      - name: Syntax check all JS/MJS files
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find . -type f \( -name '*.js' -o -name '*.mjs' \) \
+            -not -path './.git/*' \
+            -not -path './node_modules/*' \
+            -not -path './app/vendor/*' \
+            | sort)
+          echo "Checking ${#files[@]} JavaScript files..."
+          for f in "${files[@]}"; do
+            node --check "$f"
+          done
+          echo "All ${#files[@]} files passed node --check."

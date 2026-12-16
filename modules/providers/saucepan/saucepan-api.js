@@ -2,7 +2,7 @@
 // saucepan-browse.js, plus DataCat and the Creator Downloads adapter for
 // creator/companion lookups. All calls go through cl-helper (transport only).
 
-import { CL_HELPER_PLUGIN_BASE } from '../provider-utils.js';
+import { CL_HELPER_PLUGIN_BASE, fetchWithProxy } from '../provider-utils.js';
 
 // ========================================
 // CONSTANTS
@@ -729,4 +729,231 @@ export async function fetchSaucepanV2Card(hit) {
         return null;
     }
     return buildV2FromSaucepan(hit, result);
+}
+
+// ========================================
+// ATTACHED COMPANION LOREBOOKS
+// ========================================
+
+function toSaucepanKeyArray(val) {
+    if (Array.isArray(val)) return val.map(k => String(k ?? '').trim()).filter(Boolean);
+    if (typeof val === 'string') return val.split(',').map(k => k.trim()).filter(Boolean);
+    return [];
+}
+
+function extractChapterContent(ch) {
+    if (!ch || typeof ch !== 'object') return '';
+    const raw = ch.content ?? ch.body ?? ch.text ?? ch.description ?? '';
+    if (raw && typeof raw === 'object' && Array.isArray(raw.fragments)) {
+        return unscrambleFragments(raw);
+    }
+    return String(raw ?? '');
+}
+
+/**
+ * Fetch a Saucepan JSON endpoint through cl-helper's saucepan-proxy with fetchWithProxy fallback.
+ * Gracefully handles 403/404 and network errors without throwing.
+ * @param {string} apiPath - e.g. `/api/v2/companions/${id}/lorebooks`
+ * @returns {Promise<{ ok: boolean, status: number, data: Object|Array|null }>}
+ */
+async function fetchSaucepanLorebookJson(apiPath) {
+    // 1. Prefer cl-helper proxy via bound apiRequest (handles /api prefix, CSRF, and token push)
+    if (_apiRequest) {
+        try {
+            const resp = await saucepanFetch('GET', apiPath);
+            if (resp?.ok) {
+                let data = null;
+                try { data = await resp.json(); } catch { /* non-JSON */ }
+                return { ok: true, status: resp.status, data };
+            }
+            // Genuine upstream 403/404 from Saucepan: treat gracefully without throwing
+            if (resp && (resp.status === 403 || resp.status === 404)) {
+                return { ok: false, status: resp.status, data: null };
+            }
+        } catch { /* fall through to fallback */ }
+    } else {
+        try {
+            const resp = await fetch(`/api${SAUCEPAN_PROXY_BASE}${apiPath}`, {
+                headers: { Accept: 'application/json' },
+            });
+            if (resp?.ok) {
+                let data = null;
+                try { data = await resp.json(); } catch { /* non-JSON */ }
+                return { ok: true, status: resp.status, data };
+            }
+            if (resp && (resp.status === 403 || resp.status === 404)) {
+                return { ok: false, status: resp.status, data: null };
+            }
+        } catch { /* fall through to fetchWithProxy */ }
+    }
+
+    // 2. Fallback via fetchWithProxy
+    try {
+        const resp = await fetchWithProxy(`https://saucepan.ai${apiPath}`, {
+            headers: { Accept: 'application/json' },
+        });
+        if (!resp?.ok) return { ok: false, status: resp?.status || 0, data: null };
+        let data = null;
+        try { data = await resp.json(); } catch { /* non-JSON */ }
+        return { ok: true, status: resp.status, data };
+    } catch {
+        return { ok: false, status: 0, data: null };
+    }
+}
+
+/**
+ * Fetch attached lorebooks for a Saucepan companion via
+ * `GET /api/v2/companions/{id}/lorebooks` (proxied through cl-helper with
+ * `fetchWithProxy` fallback), and for any lorebook without `definition_protection`,
+ * fetch `GET /api/v2/lorebooks/{id}/chapters` to assemble V2 `character_book` entries.
+ * Handles 403/404 and network errors gracefully without throwing.
+ *
+ * @param {string} companionId
+ * @returns {Promise<{ lorebooks: Array<Object>, characterBook: Object|null, totalEntries: number, hasLocked: boolean }>}
+ */
+export async function fetchSaucepanCompanionLorebooks(companionId) {
+    const empty = { lorebooks: [], characterBook: null, totalEntries: 0, hasLocked: false };
+    if (!companionId) return empty;
+
+    const listRes = await fetchSaucepanLorebookJson(
+        `/api/v2/companions/${encodeURIComponent(companionId)}/lorebooks`,
+    );
+    if (!listRes.ok || !listRes.data) return empty;
+
+    const rawList = Array.isArray(listRes.data)
+        ? listRes.data
+        : (Array.isArray(listRes.data.lorebooks)
+            ? listRes.data.lorebooks
+            : (Array.isArray(listRes.data.data) ? listRes.data.data : []));
+    if (!rawList.length) return empty;
+
+    const allEntries = [];
+    const enrichedLorebooks = [];
+    let entryIdCounter = 0;
+
+    for (const lb of rawList) {
+        if (!lb || typeof lb !== 'object') continue;
+        const lbId = lb.id ?? lb.lorebook_id ?? '';
+        const lbName = String(lb.name || lb.title || 'Untitled Lorebook');
+        const lbDesc = String(lb.short_description || lb.description || '');
+        const ownerHandle = lb.owner_handle || lb.author_handle || '';
+        const locked = Boolean(lb.definition_protection);
+        const lbUrl = lbId ? `https://saucepan.ai/lorebook/${encodeURIComponent(lbId)}` : '';
+        const imageId = lb.image_id || lb.image?.id || '';
+        const avatarUrl = imageId ? `${SAUCEPAN_CDN_PROXY_BASE}${imageId}/${SAUCEPAN_IMG_CARD}` : '';
+
+        let rawChapters = [];
+        let chaptersBlocked = locked;
+
+        if (!locked && lbId) {
+            const chRes = await fetchSaucepanLorebookJson(
+                `/api/v2/lorebooks/${encodeURIComponent(lbId)}/chapters`,
+            );
+            if (chRes.ok && chRes.data) {
+                rawChapters = Array.isArray(chRes.data)
+                    ? chRes.data
+                    : (Array.isArray(chRes.data.chapters)
+                        ? chRes.data.chapters
+                        : (Array.isArray(chRes.data.entries) ? chRes.data.entries : []));
+            } else if (chRes.status === 403) {
+                chaptersBlocked = true;
+            }
+        }
+
+        const lbEntries = [];
+        for (const ch of rawChapters) {
+            if (!ch || typeof ch !== 'object') continue;
+            const keys = toSaucepanKeyArray(ch.triggers ?? ch.keys ?? ch.key ?? ch.keywords ?? ch.trigger_words);
+            const secondaryKeys = toSaucepanKeyArray(ch.secondary_keys ?? ch.keysecondary ?? ch.secondaryKeys);
+            const content = extractChapterContent(ch);
+            const comment = String(ch.title ?? ch.name ?? ch.comment ?? '').trim() || keys[0] || `Entry ${entryIdCounter + 1}`;
+            const order = Number.isFinite(Number(ch.order ?? ch.insertion_order))
+                ? Number(ch.order ?? ch.insertion_order)
+                : 100;
+            const enabled = typeof ch.enabled === 'boolean'
+                ? ch.enabled
+                : (typeof ch.disable === 'boolean' ? !ch.disable : true);
+            const constant = Boolean(ch.constant ?? ch.always_active ?? (keys.length === 0 && ch.is_constant));
+            const uid = entryIdCounter++;
+
+            const v2Entry = {
+                id: uid,
+                keys,
+                secondary_keys: secondaryKeys,
+                comment,
+                content,
+                constant,
+                selective: typeof ch.selective === 'boolean' ? ch.selective : secondaryKeys.length > 0,
+                insertion_order: order,
+                enabled,
+                position: 'before_char',
+                extensions: {
+                    position: 0,
+                    exclude_recursion: false,
+                    display_index: uid,
+                    probability: 100,
+                    useProbability: true,
+                    depth: 4,
+                    selectiveLogic: 0,
+                    group: '',
+                    group_override: false,
+                    group_weight: 100,
+                    prevent_recursion: false,
+                    delay_until_recursion: false,
+                    scan_depth: null,
+                    match_whole_words: null,
+                    use_group_scoring: false,
+                    case_sensitive: null,
+                    automation_id: '',
+                    role: 0,
+                    vectorized: false,
+                    sticky: 0,
+                    cooldown: 0,
+                    delay: 0,
+                    saucepan_lorebook_id: lbId,
+                    saucepan_lorebook_name: lbName,
+                },
+            };
+            lbEntries.push(v2Entry);
+            allEntries.push(v2Entry);
+        }
+
+        enrichedLorebooks.push({
+            id: lbId,
+            name: lbName,
+            description: lbDesc,
+            ownerHandle,
+            chapterCount: lb.chapter_count ?? (lbEntries.length || null),
+            totalWordCount: lb.total_word_count ?? null,
+            locked: chaptersBlocked,
+            url: lbUrl,
+            avatarUrl,
+            entries: lbEntries,
+            raw: lb,
+        });
+    }
+
+    const characterBook = allEntries.length > 0 ? {
+        name: enrichedLorebooks.map(b => b.name).filter(Boolean).join(' / ') || 'Saucepan Lorebook',
+        description: enrichedLorebooks.map(b => b.description).filter(Boolean).join('\n\n'),
+        scan_depth: 4,
+        token_budget: 2048,
+        recursive_scanning: false,
+        extensions: {
+            saucepan_lorebooks: enrichedLorebooks.map(b => ({
+                id: b.id,
+                name: b.name,
+                url: b.url,
+                locked: b.locked,
+            })),
+        },
+        entries: allEntries,
+    } : null;
+
+    return {
+        lorebooks: enrichedLorebooks,
+        characterBook,
+        totalEntries: allEntries.length,
+        hasLocked: enrichedLorebooks.some(b => b.locked),
+    };
 }

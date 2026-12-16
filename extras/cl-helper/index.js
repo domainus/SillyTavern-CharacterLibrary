@@ -756,6 +756,7 @@ function captureCtExpiry(setCookieHeader) {
 
 // CT API paths the proxy is allowed to forward (read-only endpoints only).
 const CT_ALLOWED_PATHS = [
+    /^\/search\/cards\/__data\.json$/,
     /^\/api\/search\/cards\b/,
     /^\/api\/character\/[^/]+\/[^/]+$/,
     /^\/api\/catalog\/top-tags$/,
@@ -813,8 +814,8 @@ function registerCharacterTavernRoutes(router) {
         }
 
         try {
-            // Search a term that returns both SFW and NSFW results when authenticated
-            const response = await fetch('https://character-tavern.com/api/search/cards?query=sara+lane&limit=5', {
+            // Search via CT's SvelteKit __data.json endpoint to verify session cookie & NSFW access
+            const response = await fetch('https://character-tavern.com/search/cards/__data.json?query=sara+lane&page=1&x-sveltekit-invalidated=001', {
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)',
                     'Accept': 'application/json',
@@ -824,24 +825,31 @@ function registerCharacterTavernRoutes(router) {
 
             if (response.ok) {
                 const data = await response.json();
-                const hits = data?.hits || [];
-                // Authenticated sessions return NSFW results (isNSFW=true, contentWarnings populated)
-                const hasNsfw = hits.some(h => h.isNSFW === true);
-                
                 // Check if server rejected the cookie (by setting it to empty/expired)
                 const setCookie = response.headers.get('set-cookie');
                 const isRejected = setCookie && (setCookie.includes('session=;') || setCookie.includes('Max-Age=0'));
-                
                 if (isRejected) {
                     console.warn('[cl-helper] CT session rejected (Set-Cookie deletion detected)');
-                    ctSessionCookies = null; // Clear our invalid cookie
+                    ctSessionCookies = null;
                     ctSessionExpires = null;
                     res.json({ valid: false, definitive: true, reason: 'Session rejected/expired by server' });
                     return;
                 }
 
-                captureCtExpiry(setCookie); // this authed request slid the window; snapshot the new expiry
-                console.log(`[cl-helper] CT validate: ${hits.length} hits, totalHits=${data?.totalHits}, hasNSFW=${hasNsfw}`);
+                // Detect authenticated user / NSFW hits in either legacy JSON or SvelteKit data nodes
+                const rawStr = JSON.stringify(data);
+                const hasNsfw = /"isNSFW":true/i.test(rawStr) || (Array.isArray(data?.hits) && data.hits.some(h => h.isNSFW === true));
+                const firstNodeData = data?.nodes?.[0]?.data;
+                const loggedOutNode = Array.isArray(firstNodeData) && firstNodeData[0]?.user === 1 && firstNodeData[1] === null;
+                if (loggedOutNode && !hasNsfw) {
+                    ctSessionCookies = null;
+                    ctSessionExpires = null;
+                    res.json({ valid: false, definitive: true, reason: 'Session not accepted by CharacterTavern' });
+                    return;
+                }
+
+                captureCtExpiry(setCookie);
+                console.log(`[cl-helper] CT validate: ok hasNSFW=${hasNsfw}`);
                 res.json({ valid: true, hasNsfw, expires: ctSessionExpires });
             } else if (response.status === 403) {
                 ctSessionCookies = null;
