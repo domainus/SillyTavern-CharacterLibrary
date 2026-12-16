@@ -8,8 +8,10 @@ import {
     fetchWithProxy,
     readJsonClassified,
     copyTextToClipboard,
+    proxyEncode,
     CL_HELPER_PLUGIN_BASE,
 } from './provider-utils.js';
+import { enqueueBackgroundImport } from './background-import-queue.js';
 
 // ========================================
 // PURE LOREBOOK NORMALIZERS (testable)
@@ -382,7 +384,20 @@ function getCvConfig() {
     const headers = { Accept: 'application/json' };
     if (gwUrl && gwKey) headers['Authorization'] = `Bearer ${gwKey}`;
     if (appPw) headers['X-App-Password'] = appPw;
-    return { apiBase, headers };
+    return { apiBase, headers, hasGateway: Boolean(gwUrl) };
+}
+
+async function fetchCvLorebookApi(relPath) {
+    const { apiBase, headers, hasGateway } = getCvConfig();
+    if (!hasGateway) {
+        try {
+            const resp = typeof CoreAPI.apiRequest === 'function'
+                ? await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/charavault-proxy/api${relPath}`, 'GET', null, headers)
+                : await fetch(`/api${CL_HELPER_PLUGIN_BASE}/charavault-proxy/api${relPath}`, { headers });
+            if (resp && resp.status !== 404) return resp;
+        } catch { /* fallback below */ }
+    }
+    return await fetchWithProxy(`${apiBase}${relPath}`, { headers });
 }
 
 export const LOREBOOK_ADAPTERS = {
@@ -541,6 +556,101 @@ export const LOREBOOK_ADAPTERS = {
         },
     },
 
+    botbooru: {
+        id: 'botbooru',
+        name: 'Botbooru',
+        icon: 'fa-solid fa-robot',
+        sorts: [
+            { value: 'latest', label: 'Latest' },
+            { value: 'favorites', label: 'Most Favorited' },
+            { value: 'downloads', label: 'Most Downloaded' },
+            { value: 'entries', label: 'Most Entries' },
+        ],
+        async search({ query, sort, page, nsfw }) {
+            const limit = 36;
+            const offset = (page - 1) * limit;
+            const params = new URLSearchParams({
+                limit: String(limit),
+                offset: String(offset),
+                sfw_only: String(!nsfw),
+            });
+            if (query) params.set('q', query);
+            if (sort) params.set('sort', sort);
+            const path = `/api/lorebooks?${params.toString()}`;
+            let resp;
+            const bbToken = CoreAPI.getSetting?.('botbooruToken');
+            try {
+                if (typeof CoreAPI.apiRequest === 'function') {
+                    const headers = bbToken ? { 'X-CL-Botbooru-Auth': `Bearer ${bbToken}` } : {};
+                    resp = await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/botbooru-proxy${path}`, 'GET', null, headers);
+                    if (!resp || resp.status === 404 || resp.status === 403) throw new Error('fallback');
+                } else {
+                    throw new Error('fallback');
+                }
+            } catch {
+                const headers = { Accept: 'application/json' };
+                if (bbToken) headers['Authorization'] = `Bearer ${bbToken}`;
+                resp = await fetchWithProxy(`https://botbooru.com${path}`, { headers });
+            }
+            const data = await readJsonClassified(resp);
+            const list = Array.isArray(data?.items) ? data.items : [];
+            const items = list.map(lb => {
+                const num = lb.number ?? lb.id;
+                const coverFile = lb.cover_image_filename;
+                const avatarUrl = coverFile
+                    ? `/proxy/${proxyEncode(`https://botbooru.com/images/preview/480/${coverFile}`)}`
+                    : '';
+                return {
+                    id: num,
+                    number: num,
+                    name: lb.title || lb.name || 'Untitled Lorebook',
+                    creator: lb.uploader_username || '',
+                    description: lb.tagline || lb.first_entry_snippet || '',
+                    avatarUrl,
+                    tags: Array.isArray(lb.top_keys) ? lb.top_keys.slice(0, 6) : [],
+                    entryCount: lb.entry_count ?? null,
+                    tokenCount: lb.token_estimate ?? null,
+                    stars: lb.favorite_count ?? 0,
+                    downloads: lb.downloads ?? null,
+                    nsfw: lb.content_rating && lb.content_rating !== 'sfw',
+                    url: `https://botbooru.com/lorebook/${encodeURIComponent(num)}`,
+                    raw: lb,
+                };
+            });
+            const total = data?.total ?? null;
+            const hasMore = total != null ? (offset + list.length < total) : list.length >= limit;
+            return { items, hasMore, total };
+        },
+        async fetchDetail(item) {
+            const num = item.number ?? item.id;
+            const path = `/api/lorebooks/${encodeURIComponent(num)}/download.json`;
+            const bbToken = CoreAPI.getSetting?.('botbooruToken');
+            let resp;
+            try {
+                if (typeof CoreAPI.apiRequest === 'function') {
+                    const headers = bbToken ? { 'X-CL-Botbooru-Auth': `Bearer ${bbToken}` } : {};
+                    resp = await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/botbooru-proxy${path}`, 'GET', null, headers);
+                    if (!resp || resp.status === 404 || resp.status === 403) throw new Error('fallback');
+                } else {
+                    throw new Error('fallback');
+                }
+            } catch {
+                const headers = { Accept: 'application/json' };
+                if (bbToken) headers['Authorization'] = `Bearer ${bbToken}`;
+                resp = await fetchWithProxy(`https://botbooru.com${path}`, { headers });
+            }
+            const raw = await readJsonClassified(resp);
+            return normalizeLorebookToSillyTavern(raw, {
+                name: item.name,
+                description: item.description,
+                creator: item.creator,
+                sourceProvider: 'botbooru',
+                sourceId: num,
+                sourceUrl: item.url,
+            });
+        },
+    },
+
     charavault: {
         id: 'charavault',
         name: 'CharaVault',
@@ -552,7 +662,6 @@ export const LOREBOOK_ADAPTERS = {
             { value: 'name', label: 'Name A–Z' },
         ],
         async search({ query, sort, page, nsfw }) {
-            const { apiBase, headers } = getCvConfig();
             const limit = 36;
             const offset = (page - 1) * limit;
             const params = new URLSearchParams({
@@ -562,7 +671,7 @@ export const LOREBOOK_ADAPTERS = {
             if (query) params.set('q', query);
             if (!nsfw) params.set('nsfw', '0');
             if (sort) params.set('sort', sort);
-            const resp = await fetchWithProxy(`${apiBase}/lorebooks?${params.toString()}`, { headers });
+            const resp = await fetchCvLorebookApi(`/lorebooks?${params.toString()}`);
             const data = await readJsonClassified(resp);
             const list = Array.isArray(data?.lorebooks) ? data.lorebooks : [];
             const items = list.map(lb => ({
@@ -585,8 +694,7 @@ export const LOREBOOK_ADAPTERS = {
             return { items, hasMore, total };
         },
         async fetchDetail(item) {
-            const { apiBase, headers } = getCvConfig();
-            const resp = await fetchWithProxy(`${apiBase}/lorebooks/${encodeURIComponent(item.id)}`, { headers });
+            const resp = await fetchCvLorebookApi(`/lorebooks/${encodeURIComponent(item.id)}`);
             const raw = await readJsonClassified(resp);
             return normalizeLorebookToSillyTavern(raw, {
                 name: raw?.name || item.name,
@@ -744,6 +852,7 @@ function esc(str) {
 function getDefaultNsfw(providerId) {
     if (providerId === 'chub') return CoreAPI.getSetting?.('chubNsfw') === true;
     if (providerId === 'wyvern') return CoreAPI.getSetting?.('wyvernNsfw') === true;
+    if (providerId === 'botbooru') return CoreAPI.getSetting?.('botbooruNsfw') === true;
     if (providerId === 'charavault') return CoreAPI.getSetting?.('charavaultNsfw') === true;
     if (providerId === 'saucepan') return CoreAPI.getSetting?.('saucepanNsfw') === true;
     return false;
@@ -815,7 +924,7 @@ function ensureModal() {
     modal.id = 'onlineLorebooksModal';
     modal.className = 'modal-overlay hidden';
     modal.innerHTML = `
-        <div class="modal-glass olb-modal-shell">
+        <div class="modal-glass olb-modal-shell" id="olbShell">
             <div class="olb-header">
                 <div class="olb-title-row">
                     <h3><i class="fa-solid fa-book-atlas"></i> Online Lorebooks</h3>
@@ -1129,7 +1238,6 @@ function toggleCardSelection(item, idx) {
 }
 
 async function handleBatchImport() {
-    if (state.batchImporting) return;
     const adapter = LOREBOOK_ADAPTERS[state.providerId];
     if (!adapter) return;
 
@@ -1140,61 +1248,34 @@ async function handleBatchImport() {
     });
     if (!chosen.length) return;
 
-    state.batchImporting = true;
-    const importBtn = document.getElementById('olbBatchImportBtn');
-    const progressEl = document.getElementById('olbBatchProgress');
-    const selectAllBtn = document.getElementById('olbBatchSelectAllBtn');
-    const clearBtn = document.getElementById('olbBatchClearBtn');
-    if (importBtn) importBtn.disabled = true;
-    if (selectAllBtn) selectAllBtn.disabled = true;
-    if (clearBtn) clearBtn.disabled = true;
-    if (progressEl) progressEl.classList.remove('hidden');
-
-    let imported = 0;
-    let skipped = 0;
-    let failed = 0;
-
-    try {
-        for (let i = 0; i < chosen.length; i++) {
-            const { item, key } = chosen[i];
-            const stepLabel = `Importing ${i + 1}/${chosen.length}: ${item.name}`;
-            if (progressEl) {
-                progressEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>${esc(stepLabel)}</span>`;
-            }
-            if (importBtn) {
-                importBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Importing (${i + 1}/${chosen.length})...`;
-            }
-            try {
+    let queued = 0;
+    for (const { item } of chosen) {
+        const res = enqueueBackgroundImport({
+            id: item.id,
+            name: item.name,
+            providerId: adapter.id,
+            providerName: adapter.name,
+            kind: 'lorebook',
+            run: async () => {
                 const book = await adapter.fetchDetail(item);
                 if (!book._entryCount && book._lockedNotice) {
-                    skipped++;
-                    continue;
+                    return { ok: false, error: book._lockedNotice };
                 }
-                await importToSillyTavern(book.name, book);
-                imported++;
-                state.selectedKeys.delete(key);
-            } catch (err) {
-                console.warn('[OnlineLorebooks] Batch import failed for', item.name, err);
-                failed++;
-            }
-        }
+                const savedName = await importToSillyTavern(book.name, book);
+                CoreAPI.showToast?.(`Imported lorebook "${savedName}" (${book._entryCount} entries)`, 'success');
+                return { ok: true, savedName };
+            },
+        }, { silentToast: true });
+        if (res.queued) queued++;
+    }
 
-        const parts = [];
-        if (imported) parts.push(`Imported ${imported} lorebook${imported === 1 ? '' : 's'}`);
-        if (skipped) parts.push(`${skipped} locked/empty skipped`);
-        if (failed) parts.push(`${failed} failed`);
-        const msg = parts.join(' · ') || 'No lorebooks imported';
-        CoreAPI.showToast?.(msg, imported > 0 ? (failed || skipped ? 'warning' : 'success') : 'error', 5000);
-    } finally {
-        state.batchImporting = false;
-        if (progressEl) {
-            progressEl.classList.add('hidden');
-            progressEl.innerHTML = '';
-        }
-        if (selectAllBtn) selectAllBtn.disabled = false;
-        if (clearBtn) clearBtn.disabled = false;
-        syncSelectModeUI();
-        renderGrid();
+    state.selectedKeys.clear();
+    state.selectMode = false;
+    syncSelectModeUI();
+    renderGrid();
+
+    if (queued > 0) {
+        CoreAPI.showToast?.(`Queued ${queued} lorebook${queued === 1 ? '' : 's'} in background — keep browsing while they import`, 'info', 4000);
     }
 }
 
@@ -1342,24 +1423,29 @@ function renderGrid() {
 async function handleQuickImport(item, btn) {
     const adapter = LOREBOOK_ADAPTERS[state.providerId];
     if (!adapter) return;
-    const orig = btn.innerHTML;
-    btn.disabled = true;
-    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
-    try {
-        const book = await adapter.fetchDetail(item);
-        if (!book._entryCount && book._lockedNotice) {
-            CoreAPI.showToast?.(book._lockedNotice, 'warning');
-            btn.innerHTML = orig;
-            return;
-        }
-        const savedName = await importToSillyTavern(book.name, book);
-        CoreAPI.showToast?.(`Imported "${savedName}" (${book._entryCount} entries) into SillyTavern`, 'success');
-        btn.innerHTML = '<i class="fa-solid fa-check"></i>';
-    } catch (err) {
-        CoreAPI.showToast?.(`Failed to import lorebook: ${err.message}`, 'error');
-        btn.innerHTML = orig;
-    } finally {
-        setTimeout(() => { btn.disabled = false; }, 1000);
+    const res = enqueueBackgroundImport({
+        id: item.id,
+        name: item.name,
+        providerId: adapter.id,
+        providerName: adapter.name,
+        kind: 'lorebook',
+        run: async () => {
+            const book = await adapter.fetchDetail(item);
+            if (!book._entryCount && book._lockedNotice) {
+                return { ok: false, error: book._lockedNotice };
+            }
+            const savedName = await importToSillyTavern(book.name, book);
+            CoreAPI.showToast?.(`Imported "${savedName}" (${book._entryCount} entries) into SillyTavern`, 'success');
+            if (btn && btn.isConnected) {
+                btn.innerHTML = '<i class="fa-solid fa-check"></i>';
+                btn.disabled = false;
+            }
+            return { ok: true, savedName };
+        },
+    });
+    if (res.queued && btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-clock"></i> Queued';
     }
 }
 
@@ -2215,8 +2301,38 @@ export async function openLorebookUpdateModal(worldName, localData, onApplied) {
     }
 }
 
+export function mountOnlineLorebooksInline(container, providerId = 'chub') {
+    if (!container) return;
+    const modal = ensureModal();
+    const shell = document.getElementById('olbShell');
+    if (shell) {
+        shell.classList.add('olb-inline-mode');
+        if (shell.parentElement !== container) {
+            container.innerHTML = '';
+            container.appendChild(shell);
+        }
+    }
+    modal.classList.add('hidden');
+    const target = LOREBOOK_ADAPTERS[providerId] ? providerId : 'chub';
+    if (state.providerId !== target || state.items.length === 0) {
+        switchProvider(target);
+    }
+}
+
+export function unmountOnlineLorebooksInline() {
+    const modal = document.getElementById('onlineLorebooksModal');
+    const shell = document.getElementById('olbShell');
+    if (shell && modal) {
+        shell.classList.remove('olb-inline-mode');
+        if (shell.parentElement !== modal) {
+            modal.appendChild(shell);
+        }
+    }
+}
+
 export function openOnlineLorebooksModal(providerId = 'chub', initialItem = null) {
     const modal = ensureModal();
+    unmountOnlineLorebooksInline();
     modal.classList.remove('hidden');
     window.pushOverlayGuard?.();
     const target = LOREBOOK_ADAPTERS[providerId] ? providerId : 'chub';
@@ -2237,5 +2353,7 @@ export function closeOnlineLorebooksModal() {
 // Expose globally so any provider filter bar can open it cleanly
 if (typeof window !== 'undefined') {
     window.openOnlineLorebooksModal = openOnlineLorebooksModal;
+    window.mountOnlineLorebooksInline = mountOnlineLorebooksInline;
+    window.unmountOnlineLorebooksInline = unmountOnlineLorebooksInline;
     window.openLorebookUpdateModal = openLorebookUpdateModal;
 }

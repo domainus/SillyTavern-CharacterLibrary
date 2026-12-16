@@ -1,17 +1,20 @@
 # SillyTavern Character Library
 
-> **Development on this extension is paused** until the standalone version, **Project Σ**, is released.
+> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v7.6.0)**
 >
-> Project Σ is Character Library rebuilt as its own app, with its own server and database. It does not rely or use SillyTavern at all. The main differences:
+> Upstream (`Sillyanonymous/SillyTavern-CharacterLibrary`) paused development to build standalone *Project Σ*. This fork continues active development, bug fixes, and feature additions directly for SillyTavern!
 >
-> - **Fast at any size.** Your library lives in a real database, built for libraries of up to a million characters. One search box covers your characters, chats, messages and lorebook entries at once.
-> - **Chats run in the app.** It works with any OpenAI-compatible connection or Anthropic's API.
-> - **No more workarounds.** There's no cl-helper plugin to install and no CORS proxy to switch on, because the server talks to the character sites itself.
-> - **Your existing library comes with you.** A built-in migration brings over your cards, tags, favorites, chats, lorebooks, gallery media, version snapshots, playlists, personas and custom CSS. It then checks the result against the original, field by field. Your SillyTavern folder is only read, never changed.
-> - **Extensions with real power.** Extensions can do anything the app's own code does: hook events, store data, add settings, windows, views and even new character sites, each with database tables of its own. Anthropic support itself ships as an extension. Install them from a git URL or a zip, or start with the bundled set: memory summaries, trackers, a translator, story beats, library stats and more.
-> - **And a lot more.** A theme editor with presets and live preview, a full phone layout, optional accounts with a separate library each, scheduled backups with a consistency checker, and a documented HTTP API for scripting and automation.
+> ### What's New in This Fork (v7.3.0 – v7.6.0)
+> - **11 Online Character Providers** — ChubAI, CharacterTavern (updated for SvelteKit `/search/cards/__data.json`), Wyvern, Pygmalion, BotBooru, JannyAI, JanitorAI, Saucepan, DataCat, plus **SpicyChat** (Typesense) and **CharaVault** (routed cleanly through `cl-helper` to bypass CORS/CORP/bot-UA restrictions).
+> - **Unified Multi-Site Search ("Search All")** — Search across all enabled providers simultaneously with deduplication, "Also on" badges, native preview modals, and background batch importing.
+> - **Online Lorebooks Browser & Importer (5 Sites + Inline View Mode)** — Browse, search, preview entries, diff updates, download JSON, or import & link lorebooks directly into SillyTavern World Info from **ChubAI, Wyvern, BotBooru, CharaVault, and Saucepan** — either inline inside the Online tab or in a modal.
+> - **Background Download Queue** — Queue individual cards (hover download button or modal **Background** button), multi-selected batches, Multi-Site Search picks, or lorebooks and keep searching/browsing while they download in the background with per-site rate pacing, retry, cancel, and a floating progress drawer.
+> - **Fast Parallel Boot** — Online providers load in parallel immediately on startup with incremental selector hydration (no more multi-second sequential waterfall).
+> - **Local Library Power Tools** — Card Duplication, Update Card via File, Wildcard Tag Search (`*`, `?`, `tag:*`), ST Native Tag Sync, Smart Collections & Chat Stats, Local Duplicate Cleaner, Card Hygiene / Token Breakdown / Linter / PKZIP Backup.
+> - **Updated `cl-helper` Server Plugin (`v1.13.3`)** — Adds `/charavault-proxy/*`, BotBooru `/api/lorebooks` allowlist, updated CharacterTavern SvelteKit proxy allowlist, and Saucepan lorebooks support.
+> - **Automated Tests & Live Provider Probe** — Run `node --test tests/regression.test.mjs` and `node scripts/probe-providers.mjs` (plus GitHub Actions CI).
 >
-> It's coming **soon**. Join the [Discord](https://discord.gg/YpWrpqT4DF) for news and more information. See you there!
+> *Original extension by [Sillyanonymous](https://github.com/Sillyanonymous/SillyTavern-CharacterLibrary). Upstream standalone project announcements live in their [Discord](https://discord.gg/YpWrpqT4DF).*
 
 A powerful SillyTavern extension for discovering, organizing, and managing your character library with a modern glassmorphic interface.
 
@@ -49,9 +52,10 @@ A powerful SillyTavern extension for discovering, organizing, and managing your 
 
 ## Installation
 
-1. Clone to your SillyTavern extensions folder:
-   ```
-   SillyTavern/data/default-user/extensions/SillyTavern-CharacterLibrary
+1. Clone this fork into your SillyTavern extensions folder (or install via SillyTavern's **Extensions → Install extension** using `https://github.com/domainus/SillyTavern-CharacterLibrary`):
+   ```bash
+   git clone https://github.com/domainus/SillyTavern-CharacterLibrary.git \
+     SillyTavern/data/default-user/extensions/SillyTavern-CharacterLibrary
    ```
 2. Refresh SillyTavern's page
 3. Click the new Character Library icon in SillyTavern's top bar (to the right of Character Management)

@@ -1,7 +1,14 @@
 // Provider Registry - manages external source providers for the Online tab
 
 import { invalidateSharedBaseLookup } from './browse-view.js';
-import { hasOnlineLorebooks, openOnlineLorebooksModal } from './online-lorebooks.js';
+import {
+    hasOnlineLorebooks,
+    openOnlineLorebooksModal,
+    mountOnlineLorebooksInline,
+    unmountOnlineLorebooksInline,
+} from './online-lorebooks.js';
+
+let _inlineLorebooksActive = false;
 
 async function launchMultiSiteSearch() {
     const mod = await import('./multi-search.js');
@@ -70,24 +77,45 @@ function reconcileNewDisabledByDefault() {
     if (next.length !== disabled.length) coreAPI?.setSetting?.('disabledProviders', next);
 }
 
+const _initedProviders = new WeakSet();
+let _finalizedInit = false;
+
 /**
- * Initialize all registered providers with the CoreAPI reference.
+ * Initialize a single provider immediately upon dynamic import (for fast incremental boot).
+ */
+export async function initSingleProvider(provider, api) {
+    coreAPI = api;
+    if (!provider || _initedProviders.has(provider)) return;
+    _initedProviders.add(provider);
+    try {
+        await provider.init(api);
+        if (provider.browseView) provider.browseView.provider = provider;
+        coreAPI?.debugLog?.(`[ProviderRegistry] Initialized provider: ${provider.id}`);
+    } catch (err) {
+        console.error(`[ProviderRegistry] Failed to init provider "${provider.id}":`, err);
+    }
+}
+
+/**
+ * Finalize one-time registry reconciliation after all providers finish loading.
+ */
+export async function finalizeProvidersInit(api) {
+    coreAPI = api;
+    if (_finalizedInit) return;
+    _finalizedInit = true;
+    reconcileNewDisabledByDefault();
+    initRecoveryBannerDismiss();
+}
+
+/**
+ * Initialize all registered providers with the CoreAPI reference in parallel.
  * Called once during app startup after CoreAPI is available.
  * @param {Object} api - CoreAPI object
  */
 export async function initProviders(api) {
     coreAPI = api;
-    for (const [id, provider] of providers) {
-        try {
-            await provider.init(api);
-            if (provider.browseView) provider.browseView.provider = provider;
-            coreAPI.debugLog(`[ProviderRegistry] Initialized provider: ${id}`);
-        } catch (err) {
-            console.error(`[ProviderRegistry] Failed to init provider "${id}":`, err);
-        }
-    }
-    reconcileNewDisabledByDefault();
-    initRecoveryBannerDismiss();
+    await Promise.allSettled([...providers.values()].map(p => initSingleProvider(p, api)));
+    await finalizeProvidersInit(api);
 }
 
 // ========================================
@@ -189,7 +217,17 @@ export async function activateProvider(providerId, container, filterContainer) {
     }
 
     // Render dedicated Online Actions Bar right above #onlineView (visible on desktop, embedded, and mobile)
-    renderOnlineActionsBar(provider);
+    // If inline Lorebooks mode was active and the new provider has Lorebooks, follow along;
+    // otherwise switch cleanly back to Characters view.
+    if (_inlineLorebooksActive) {
+        if (hasOnlineLorebooks(providerId)) {
+            setOnlineSectionMode('lorebooks', provider);
+        } else {
+            setOnlineSectionMode('characters', provider);
+        }
+    } else {
+        renderOnlineActionsBar(provider, 'characters');
+    }
 
     // Render view - re-render when switching to a different provider
     const renderedId = container.dataset.renderedProvider;
@@ -229,6 +267,13 @@ export async function activateProvider(providerId, container, filterContainer) {
  * Deactivate the current provider (e.g. when leaving the Online tab).
  */
 export function deactivateCurrentProvider() {
+    if (_inlineLorebooksActive) {
+        _inlineLorebooksActive = false;
+        unmountOnlineLorebooksInline();
+        document.getElementById('onlineLorebooksInline')?.classList.add('hidden');
+        const filterContent = document.getElementById('onlineFilterContent');
+        if (filterContent) filterContent.style.display = '';
+    }
     const provider = getActiveProvider();
     if (provider) {
         try { provider.deactivate(); } catch (e) { console.error('[ProviderRegistry] deactivate error:', e); }
@@ -313,41 +358,76 @@ export function getProviderForUrl(url, { accept } = {}) {
 // ========================================
 
 /**
- * Render the dedicated Online Actions Bar above #onlineView so Characters vs Lorebooks,
+ * Switch the Online tab between Characters view and Inline Lorebooks view.
+ * @param {'characters'|'lorebooks'} mode
+ * @param {import('./provider-interface.js').ProviderBase} [provider]
+ */
+function setOnlineSectionMode(mode, provider = getActiveProvider()) {
+    const inlineHost = document.getElementById('onlineLorebooksInline');
+    const onlineView = document.getElementById('onlineView');
+    const filterContent = document.getElementById('onlineFilterContent');
+    if (mode === 'lorebooks' && inlineHost) {
+        _inlineLorebooksActive = true;
+        onlineView?.classList.add('hidden');
+        if (filterContent) filterContent.style.display = 'none';
+        inlineHost.classList.remove('hidden');
+        const targetPid = (provider && hasOnlineLorebooks(provider.id)) ? provider.id : 'chub';
+        mountOnlineLorebooksInline(inlineHost, targetPid);
+        renderOnlineActionsBar(provider, 'lorebooks');
+    } else {
+        _inlineLorebooksActive = false;
+        unmountOnlineLorebooksInline();
+        inlineHost?.classList.add('hidden');
+        onlineView?.classList.remove('hidden');
+        if (filterContent) filterContent.style.display = '';
+        renderOnlineActionsBar(provider, 'characters');
+        if (provider?.browseView?.supportsBatchSelect) {
+            provider.browseView._injectSelectToggleButton?.();
+        }
+    }
+}
+
+/**
+ * Render the dedicated Online Actions Bar above #onlineView so Characters vs Inline Lorebooks,
  * Search All Sites, and Select Cards are always clearly visible on desktop, embedded panel, and mobile.
  * @param {import('./provider-interface.js').ProviderBase} provider
+ * @param {'characters'|'lorebooks'} [mode='characters']
  */
-function renderOnlineActionsBar(provider) {
+function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'lorebooks' : 'characters') {
     const bar = document.getElementById('onlineActionsBar');
     if (!bar || !provider) return;
 
     const pid = provider.id;
     const esc = (s) => coreAPI?.escapeHtml ? coreAPI.escapeHtml(String(s ?? '')) : String(s ?? '');
     const providerHasLorebooks = hasOnlineLorebooks(pid);
+    const inLorebooks = mode === 'lorebooks';
 
     bar.innerHTML = `
         <div class="online-actions-group online-section-switch" role="group" aria-label="Browse section">
-            <span class="online-section-pill active" title="Currently browsing ${esc(provider.name)} characters">
+            <button type="button" class="online-section-pill${!inLorebooks ? ' active' : ''}" id="onlineBarCharsBtn" title="Browse ${esc(provider.name)} characters">
                 <i class="fa-solid fa-users"></i> ${esc(provider.name)} Characters
-            </span>
+            </button>
             ${providerHasLorebooks
-                ? `<button type="button" class="online-section-pill online-lorebooks-pill has-native" id="onlineBarLorebooksBtn" title="Browse, search, inspect, and import standalone ${esc(provider.name)} Lorebooks">
+                ? `<button type="button" class="online-section-pill online-lorebooks-pill has-native${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="Browse, search, inspect, and import standalone ${esc(provider.name)} Lorebooks inline">
                         <i class="fa-solid fa-book-atlas"></i> ${esc(provider.name)} Lorebooks
                    </button>`
-                : `<button type="button" class="online-section-pill online-lorebooks-pill" id="onlineBarLorebooksBtn" title="${esc(provider.name)} does not host a standalone lorebooks catalog. Browse Lorebooks on ChubAI, Wyvern, CharaVault &amp; Saucepan.">
-                        <i class="fa-solid fa-book-atlas"></i> Browse Lorebooks <span class="online-pill-sub">(Chub · Wyvern · Vault · Saucepan)</span>
+                : `<button type="button" class="online-section-pill online-lorebooks-pill${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="${esc(provider.name)} does not host a standalone lorebooks catalog. Browse Lorebooks on ChubAI, Wyvern, BotBooru, CharaVault &amp; Saucepan.">
+                        <i class="fa-solid fa-book-atlas"></i> Browse Lorebooks <span class="online-pill-sub">(Chub · Wyvern · BotBooru · Vault · Saucepan)</span>
                    </button>`}
         </div>
         <div class="online-actions-group online-tools-group">
-            <span id="onlineSelectSlot" class="online-select-slot"></span>
+            <span id="onlineSelectSlot" class="online-select-slot"${inLorebooks ? ' style="display:none;"' : ''}></span>
             <button type="button" class="online-tool-btn primary" id="onlineBarSearchAllBtn" title="Search characters across all enabled sites at once">
                 <i class="fa-solid fa-magnifying-glass-plus"></i> Search All Sites
             </button>
         </div>
     `;
 
+    document.getElementById('onlineBarCharsBtn')?.addEventListener('click', () => {
+        if (_inlineLorebooksActive) setOnlineSectionMode('characters', provider);
+    });
     document.getElementById('onlineBarLorebooksBtn')?.addEventListener('click', () => {
-        openOnlineLorebooksModal(providerHasLorebooks ? pid : 'chub');
+        setOnlineSectionMode('lorebooks', provider);
     });
     document.getElementById('onlineBarSearchAllBtn')?.addEventListener('click', () => {
         launchMultiSiteSearch();
@@ -537,7 +617,10 @@ export function activeProviderHasModeToggle() {
 
 export default {
     registerProvider,
+    initSingleProvider,
+    finalizeProvidersInit,
     initProviders,
+    setOnlineSectionMode,
     getProvider,
     getAllProviders,
     getViewProviders,

@@ -14,7 +14,7 @@ import CoreAPI from './core-api.js';
 // CSS LOADER
 // ========================================
 
-const MODULE_CSS_VERSION = 85;
+const MODULE_CSS_VERSION = 86;
 
 function loadModuleCSS(path) {
     return new Promise((resolve) => {
@@ -169,160 +169,194 @@ const ModuleLoader = {
 // ========================================
 
 async function initModuleSystem() {
-    window.debugLog?.('[ModuleLoader] Initializing module system...');
+    window.debugLog?.('[ModuleLoader] Initializing module system (parallel fast-boot)...');
 
     const dependencies = {};
 
+    // Start provider CSS & all 11 provider imports IMMEDIATELY in parallel — do NOT wait
+    // behind 14 sequential Tier 1 imports!
+    const providerCssList = [
+        './providers/browse-shared.css',
+        './providers/multi-search.css',
+        './providers/online-lorebooks.css',
+        './providers/charavault/charavault-browse.css',
+        './providers/spicychat/spicychat-browse.css',
+        './providers/chub/chub-browse.css',
+        './providers/chartavern/chartavern-browse.css',
+        './providers/pygmalion/pygmalion-browse.css',
+        './providers/wyvern/wyvern-browse.css',
+        './providers/datacat/datacat-browse.css',
+        './providers/saucepan/saucepan-browse.css',
+        './providers/botbooru/botbooru-browse.css',
+        './providers/janitorai/janitorai-browse.css',
+    ];
+    for (const css of providerCssList) loadModuleCSS(css);
+
+    const providerImports = [
+        { name: 'chub', load: () => import('./providers/chub/chub-provider.js') },
+        // Ahead of janny for the same-state tie-break: getProviderForUrl prefers ENABLED
+        // claimants, so with janitorai disabled (the shipped default) a janitorai.com link
+        // resolves to jannyai; once both are enabled this order sends it to the source.
+        { name: 'janitorai', load: () => import('./providers/janitorai/janitorai-provider.js') },
+        { name: 'janny', load: () => import('./providers/janny/janny-provider.js') },
+        { name: 'chartavern', load: () => import('./providers/chartavern/chartavern-provider.js') },
+        { name: 'pygmalion', load: () => import('./providers/pygmalion/pygmalion-provider.js') },
+        { name: 'wyvern', load: () => import('./providers/wyvern/wyvern-provider.js') },
+        { name: 'datacat', load: () => import('./providers/datacat/datacat-provider.js') },
+        { name: 'saucepan', load: () => import('./providers/saucepan/saucepan-provider.js') },
+        { name: 'botbooru', load: () => import('./providers/botbooru/botbooru-provider.js') },
+        { name: 'spicychat', load: () => import('./providers/spicychat/spicychat-provider.js') },
+        { name: 'charavault', load: () => import('./providers/charavault/charavault-provider.js') },
+    ];
+
+    // Expose ProviderRegistry right away & notify as soon as the first enabled provider lands
+    // so switching to Online is near-instant instead of waiting for all 25 modules sequentially.
+    window.ProviderRegistry = ProviderRegistry;
+    window.closeActiveBrowseDropdowns = ProviderRegistry.closeActiveBrowseDropdowns;
+
+    let firstProviderReadyFired = false;
+    const providerTasks = providerImports.map((entry) =>
+        entry.load().then(async (mod) => {
+            const p = mod.default;
+            if (!p) return;
+            ProviderRegistry.registerProvider(p);
+            await ProviderRegistry.initSingleProvider?.(p, CoreAPI);
+            if (!firstProviderReadyFired && p.hasView && !p.disabledByDefault) {
+                firstProviderReadyFired = true;
+                window.dispatchEvent(new CustomEvent('cl-providers-ready'));
+                if (window.getCurrentView?.() === 'online') {
+                    window.activateOnlineProvider?.();
+                }
+            }
+        }).catch((err) => {
+            console.warn(`[ModuleLoader] Failed to load ${entry.name} provider:`, err);
+        })
+    );
+
+    const allProvidersDone = Promise.allSettled(providerTasks).then(async () => {
+        try {
+            await ProviderRegistry.finalizeProvidersInit?.(CoreAPI);
+        } catch (err) {
+            console.warn('[ModuleLoader] Provider finalization error:', err);
+        }
+        window.debugLog?.(`[ModuleLoader] All providers ready (${ProviderRegistry.getAllProviders().length}/${providerImports.length})`);
+        window.dispatchEvent(new CustomEvent('cl-providers-ready'));
+        window.dispatchEvent(new CustomEvent('cl-providers-updated'));
+        if (window.getCurrentView?.() === 'online') {
+            window.refreshOnlineProviderSelector?.();
+            window.activateOnlineProvider?.();
+        }
+    });
+
     // ============================
-    // TIER 1 - Immediate modules
+    // TIER 1 - Parallel immediate modules (zero sequential waterfall!)
     // ============================
 
-    try {
-        const multiSelectModule = await import('./multi-select.js');
-        loadModuleCSS('./multi-select.css');
-        ModuleLoader.register('multi-select', multiSelectModule.default);
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load multi-select module:', err);
-    }
+    loadModuleCSS('./card-file-ops.css');
+    loadModuleCSS('./local-power-tools.css');
 
-    try {
-        const contextMenuModule = await import('./context-menu.js');
-        loadModuleCSS('./context-menu.css');
-        ModuleLoader.register('context-menu', contextMenuModule.default);
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load context-menu module:', err);
-    }
+    const tier1Tasks = [
+        import('./multi-select.js').then(m => {
+            loadModuleCSS('./multi-select.css');
+            ModuleLoader.register('multi-select', m.default);
+        }).catch(err => console.warn('[ModuleLoader] Could not load multi-select module:', err)),
 
-    try {
-        const galleryViewerModule = await import('./gallery-viewer.js');
-        loadModuleCSS('./gallery-viewer.css');
-        ModuleLoader.register('gallery-viewer', galleryViewerModule.default);
+        import('./context-menu.js').then(m => {
+            loadModuleCSS('./context-menu.css');
+            ModuleLoader.register('context-menu', m.default);
+        }).catch(err => console.warn('[ModuleLoader] Could not load context-menu module:', err)),
 
-        window.openGalleryViewerWithImages = galleryViewerModule.openViewerWithImages;
-        window.closeGalleryViewer = galleryViewerModule.closeViewer;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load gallery-viewer module:', err);
-    }
+        import('./gallery-viewer.js').then(m => {
+            loadModuleCSS('./gallery-viewer.css');
+            ModuleLoader.register('gallery-viewer', m.default);
+            window.openGalleryViewerWithImages = m.openViewerWithImages;
+            window.closeGalleryViewer = m.closeViewer;
+        }).catch(err => console.warn('[ModuleLoader] Could not load gallery-viewer module:', err)),
 
-    try {
-        const charVersionsModule = await import('./character-versions.js');
-        loadModuleCSS('./character-versions.css');
-        ModuleLoader.register('character-versions', charVersionsModule.default);
+        import('./character-versions.js').then(m => {
+            loadModuleCSS('./character-versions.css');
+            ModuleLoader.register('character-versions', m.default);
+            window.renderVersionsPane = m.renderVersionsPane;
+            window.cleanupVersionsPane = m.cleanupVersionsPane;
+            window.autoSnapshotBeforeChange = m.autoSnapshotBeforeChange;
+        }).catch(err => console.warn('[ModuleLoader] Could not load character-versions module:', err)),
 
-        window.renderVersionsPane = charVersionsModule.renderVersionsPane;
-        window.cleanupVersionsPane = charVersionsModule.cleanupVersionsPane;
-        window.autoSnapshotBeforeChange = charVersionsModule.autoSnapshotBeforeChange;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load character-versions module:', err);
-    }
+        import('./card-updates.js').then(m => {
+            loadModuleCSS('./card-updates.css');
+            ModuleLoader.register('card-updates', m.default);
+            window.checkAllCardUpdates = m.checkAllLinkedCharacters;
+        }).catch(err => console.warn('[ModuleLoader] Could not load card-updates module:', err)),
 
-    try {
-        loadModuleCSS('./card-updates.css');
-        const cardUpdatesModule = await import('./card-updates.js');
-        ModuleLoader.register('card-updates', cardUpdatesModule.default);
+        import('./gallery-sync.js').then(m => {
+            loadModuleCSS('./gallery-sync.css');
+            ModuleLoader.register('gallery-sync', m.default);
+            window.auditGalleryIntegrity = m.auditGalleryIntegrity;
+            window.updateGallerySyncWarning = m.updateWarningIndicator;
+        }).catch(err => console.warn('[ModuleLoader] Could not load gallery-sync module:', err)),
 
-        window.checkAllCardUpdates = cardUpdatesModule.checkAllLinkedCharacters;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load card-updates module:', err);
-    }
+        import('./recommender.js').then(m => {
+            loadModuleCSS('./recommender.css');
+            ModuleLoader.register('recommender', m.default);
+            window.openRecommender = m.openModal;
+        }).catch(err => console.warn('[ModuleLoader] Could not load recommender module:', err)),
 
-    try {
-        loadModuleCSS('./gallery-sync.css');
-        const gallerySyncModule = await import('./gallery-sync.js');
-        ModuleLoader.register('gallery-sync', gallerySyncModule.default);
+        import('./custom-css.js').then(m => {
+            loadModuleCSS('./custom-css.css');
+            ModuleLoader.register('custom-css', m.default);
+            window.openCustomCssModal = m.openModal;
+        }).catch(err => console.warn('[ModuleLoader] Could not load custom-css module:', err)),
 
-        window.auditGalleryIntegrity = gallerySyncModule.auditGalleryIntegrity;
-        window.updateGallerySyncWarning = gallerySyncModule.updateWarningIndicator;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load gallery-sync module:', err);
-    }
+        import('./css-assistant.js').then(m => {
+            loadModuleCSS('./css-assistant.css');
+            ModuleLoader.register('css-assistant', m.default);
+        }).catch(err => console.warn('[ModuleLoader] Could not load css-assistant module:', err)),
 
-    try {
-        loadModuleCSS('./recommender.css');
-        const recommenderModule = await import('./recommender.js');
-        ModuleLoader.register('recommender', recommenderModule.default);
+        import('./character-creator.js').then(m => {
+            loadModuleCSS('./character-creator.css');
+            ModuleLoader.register('character-creator', m.default);
+            window.openCharacterCreator = m.openModal;
+            window.closeCharacterCreator = m.maybeClose;
+            window.isCharacterCreatorDirty = m.isDirty;
+            window.closeAiStudio = m.closeStudio;
+            window.closeNotesPreview = m.closeNotesPreview;
+        }).catch(err => console.warn('[ModuleLoader] Could not load character-creator module:', err)),
 
-        window.openRecommender = recommenderModule.openModal;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load recommender module:', err);
-    }
+        import('./lorebook-manager.js').then(m => {
+            loadModuleCSS('./lorebook-manager.css');
+            ModuleLoader.register('lorebook-manager', m.default);
+            window.openLorebookManager = m.openModal;
+        }).catch(err => console.warn('[ModuleLoader] Could not load lorebook-manager module:', err)),
 
-    try {
-        loadModuleCSS('./custom-css.css');
-        const customCssModule = await import('./custom-css.js');
-        ModuleLoader.register('custom-css', customCssModule.default);
+        import('./playlists.js').then(m => {
+            loadModuleCSS('./playlists.css');
+            ModuleLoader.register('playlists', m.default);
+            window.playlistsLoadPlaylists = m.loadPlaylists;
+            window.playlistsRemoveFromPlaylist = m.removeFromPlaylist;
+            window.playlistsGetAll = m.getAllPlaylists;
+            window.playlistsGetPlaylist = m.getPlaylist;
+            window.playlistsGetCharacters = m.getPlaylistCharacters;
+            window.playlistsGetAvatarSet = m.getPlaylistAvatarSet;
+            window.playlistsGetForChar = m.getPlaylistsForChar;
+            window.playlistsIsCharInAny = m.isCharInAnyPlaylist;
+            window.playlistsOnCharDeleted = m.onCharacterDeleted;
+            window.playlistsPruneDeleted = m.pruneDeletedCharacters;
+            window.openPlaylistPicker = m.openPlaylistPicker;
+            window.openPlaylistManager = m.openPlaylistManager;
+        }).catch(err => console.warn('[ModuleLoader] Could not load playlists module:', err)),
 
-        window.openCustomCssModal = customCssModule.openModal;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load custom-css module:', err);
-    }
+        import('./media-download-queue.js').then(m => {
+            loadModuleCSS('./media-download-queue.css');
+            ModuleLoader.register('media-download-queue', m.default);
+            window.enqueueMediaDownloadJob = m.enqueueJob;
+            window.mediaDownloadQueueOnCharDeleted = m.onCharacterDeleted;
+        }).catch(err => console.warn('[ModuleLoader] Could not load media-download-queue module:', err)),
 
-    try {
-        loadModuleCSS('./css-assistant.css');
-        const cssAssistantModule = await import('./css-assistant.js');
-        ModuleLoader.register('css-assistant', cssAssistantModule.default);
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load css-assistant module:', err);
-    }
-
-    try {
-        loadModuleCSS('./character-creator.css');
-        const creatorModule = await import('./character-creator.js');
-        ModuleLoader.register('character-creator', creatorModule.default);
-
-        window.openCharacterCreator = creatorModule.openModal;
-        window.closeCharacterCreator = creatorModule.maybeClose;
-        window.isCharacterCreatorDirty = creatorModule.isDirty;
-        window.closeAiStudio = creatorModule.closeStudio;
-        window.closeNotesPreview = creatorModule.closeNotesPreview;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load character-creator module:', err);
-    }
-
-    try {
-        loadModuleCSS('./lorebook-manager.css');
-        const lorebookModule = await import('./lorebook-manager.js');
-        ModuleLoader.register('lorebook-manager', lorebookModule.default);
-
-        window.openLorebookManager = lorebookModule.openModal;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load lorebook-manager module:', err);
-    }
-
-    try {
-        loadModuleCSS('./playlists.css');
-        const playlistsModule = await import('./playlists.js');
-        ModuleLoader.register('playlists', playlistsModule.default);
-
-        window.playlistsLoadPlaylists = playlistsModule.loadPlaylists;
-        window.playlistsRemoveFromPlaylist = playlistsModule.removeFromPlaylist;
-        window.playlistsGetAll = playlistsModule.getAllPlaylists;
-        window.playlistsGetPlaylist = playlistsModule.getPlaylist;
-        window.playlistsGetCharacters = playlistsModule.getPlaylistCharacters;
-        window.playlistsGetAvatarSet = playlistsModule.getPlaylistAvatarSet;
-        window.playlistsGetForChar = playlistsModule.getPlaylistsForChar;
-        window.playlistsIsCharInAny = playlistsModule.isCharInAnyPlaylist;
-        window.playlistsOnCharDeleted = playlistsModule.onCharacterDeleted;
-        window.playlistsPruneDeleted = playlistsModule.pruneDeletedCharacters;
-        window.openPlaylistPicker = playlistsModule.openPlaylistPicker;
-        window.openPlaylistManager = playlistsModule.openPlaylistManager;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load playlists module:', err);
-    }
-
-    try {
-        loadModuleCSS('./media-download-queue.css');
-        const mediaQueueModule = await import('./media-download-queue.js');
-        ModuleLoader.register('media-download-queue', mediaQueueModule.default);
-
-        window.enqueueMediaDownloadJob = mediaQueueModule.enqueueJob;
-        window.mediaDownloadQueueOnCharDeleted = mediaQueueModule.onCharacterDeleted;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load media-download-queue module:', err);
-    }
+        import('./tag-utils.js').then(m => {
+            window.TagUtils = m;
+        }).catch(err => console.warn('[ModuleLoader] Could not load tag-utils module:', err)),
+    ];
 
     // Gallery Extractors - lazy-loaded on first use to save memory
-    // All call sites guard with typeof window.extractGalleryImages === 'function'
     let _extractorsLoaded = false;
     async function ensureExtractorsLoaded() {
         if (_extractorsLoaded) return;
@@ -352,80 +386,14 @@ async function initModuleSystem() {
     }
     window.ensureExtractorsLoaded = ensureExtractorsLoaded;
 
-    try {
-        const tagUtilsModule = await import('./tag-utils.js');
-        window.TagUtils = tagUtilsModule;
-    } catch (err) {
-        console.warn('[ModuleLoader] Could not load tag-utils module:', err);
-    }
-
-    loadModuleCSS('./card-file-ops.css');
-    loadModuleCSS('./local-power-tools.css');
-
-    // Providers - must be Tier 1 because ProviderRegistry is queried
-    // during character grid rendering (link indicators, taglines, etc.)
-    loadModuleCSS('./providers/browse-shared.css');
-    loadModuleCSS('./providers/multi-search.css');
-    loadModuleCSS('./providers/online-lorebooks.css');
-    loadModuleCSS('./providers/charavault/charavault-browse.css');
-    loadModuleCSS('./providers/spicychat/spicychat-browse.css');
-    loadModuleCSS('./providers/chub/chub-browse.css');
-    loadModuleCSS('./providers/chartavern/chartavern-browse.css');
-    loadModuleCSS('./providers/pygmalion/pygmalion-browse.css');
-    loadModuleCSS('./providers/wyvern/wyvern-browse.css');
-    loadModuleCSS('./providers/datacat/datacat-browse.css');
-    loadModuleCSS('./providers/saucepan/saucepan-browse.css');
-    loadModuleCSS('./providers/botbooru/botbooru-browse.css');
-    loadModuleCSS('./providers/janitorai/janitorai-browse.css');
-    {
-        const providerImports = [
-            { name: 'chub', load: () => import('./providers/chub/chub-provider.js') },
-            // Ahead of janny for the same-state tie-break: getProviderForUrl prefers ENABLED
-            // claimants, so with janitorai disabled (the shipped default) a janitorai.com link
-            // resolves to jannyai; once both are enabled this order sends it to the source.
-            // jannyai.com URLs are unaffected either way.
-            { name: 'janitorai', load: () => import('./providers/janitorai/janitorai-provider.js') },
-            { name: 'janny', load: () => import('./providers/janny/janny-provider.js') },
-            { name: 'chartavern', load: () => import('./providers/chartavern/chartavern-provider.js') },
-            { name: 'pygmalion', load: () => import('./providers/pygmalion/pygmalion-provider.js') },
-            { name: 'wyvern', load: () => import('./providers/wyvern/wyvern-provider.js') },
-            { name: 'datacat', load: () => import('./providers/datacat/datacat-provider.js') },
-            { name: 'saucepan', load: () => import('./providers/saucepan/saucepan-provider.js') },
-            { name: 'botbooru', load: () => import('./providers/botbooru/botbooru-provider.js') },
-            { name: 'spicychat', load: () => import('./providers/spicychat/spicychat-provider.js') },
-            { name: 'charavault', load: () => import('./providers/charavault/charavault-provider.js') },
-        ];
-        const results = await Promise.allSettled(providerImports.map(p => p.load()));
-        for (let i = 0; i < results.length; i++) {
-            if (results[i].status === 'fulfilled') {
-                ProviderRegistry.registerProvider(results[i].value.default);
-            } else {
-                console.warn(`[ModuleLoader] Failed to load ${providerImports[i].name} provider:`, results[i].reason);
-            }
-        }
-        try {
-            await ProviderRegistry.initProviders(CoreAPI);
-        } catch (err) {
-            console.warn('[ModuleLoader] Provider initialization error:', err);
-        }
-        window.ProviderRegistry = ProviderRegistry;
-        window.closeActiveBrowseDropdowns = ProviderRegistry.closeActiveBrowseDropdowns;
-        window.debugLog?.(`[ModuleLoader] Providers registered and initialized (${ProviderRegistry.getAllProviders().length}/${providerImports.length})`);
-        window.dispatchEvent(new CustomEvent('cl-providers-ready'));
-        if (window.getCurrentView?.() === 'online') {
-            window.activateOnlineProvider?.();
-        }
-    }
-
-    // ============================
-    // TIER 2 - Lazy modules
-    // ============================
-
+    // Register Tier 2 lazy bridges immediately (zero network cost)
     setupLazyBatchTagging();
     setupLazyTagsManager();
     setupLazyBatchTransfer();
     loadModuleCSS('./chats.css');
     setupLazyChats();
+
+    await Promise.allSettled([...tier1Tasks, allProvidersDone]);
 
     // Initialize all Tier 1 modules
     await ModuleLoader.initAll(dependencies);
@@ -547,5 +515,5 @@ window.ModuleLoader = ModuleLoader;
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initModuleSystem);
 } else {
-    setTimeout(initModuleSystem, 100);
+    queueMicrotask(initModuleSystem);
 }

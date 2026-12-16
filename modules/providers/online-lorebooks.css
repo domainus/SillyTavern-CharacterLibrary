@@ -1026,3 +1026,32 @@
     max-height: 260px;
     overflow-y: auto;
 }
+
+/* ── Inline Lorebooks View Mode (embedded inside Online tab) ── */
+.online-lorebooks-inline {
+    width: 100%;
+}
+
+.online-lorebooks-inline.hidden {
+    display: none !important;
+}
+
+.olb-modal-shell.olb-inline-mode {
+    width: 100%;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
+    box-shadow: none;
+}
+
+.olb-modal-shell.olb-inline-mode #olbCloseBtn {
+    display: none;
+}
+
+.olb-modal-shell.olb-inline-mode .olb-body,
+.olb-modal-shell.olb-inline-mode .olb-detail {
+    overflow: visible;
+}

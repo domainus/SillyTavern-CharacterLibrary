@@ -6,10 +6,10 @@ import { assignGalleryId, importFromPng, slugify } from '../provider-utils.js';
 import charavaultBrowseView, { markCvCardImported } from './charavault-browse.js';
 import {
     initCvApi,
-    getCvCdnBase,
-    getCvHeaders,
+    cvFetch,
     cvThumbUrl,
-    cvDownloadUrl,
+    cvDownloadPath,
+    cvThumbPath,
     cvFullPath,
     splitCvPath,
     fetchCvCards,
@@ -29,7 +29,9 @@ class CharaVaultProvider extends ProviderBase {
     get id() { return 'charavault'; }
     get name() { return 'CharaVault'; }
     get icon() { return 'fa-solid fa-vault'; }
-    get iconUrl() { return `${getCvCdnBase()}/favicon.ico`; }
+    get iconUrl() {
+        return "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Crect x='6' y='8' width='20' height='16' rx='3' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='none' stroke='%23fff' stroke-width='2'/%3E%3Cpath d='M16 12.5V10.5M16 21.5v-2M12.5 16h-2M21.5 16h-2' stroke='%23fff' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E";
+    }
     get browseView() { return charavaultBrowseView; }
 
     // ── Lifecycle ───────────────────────────────────────────
@@ -278,10 +280,9 @@ class CharaVaultProvider extends ProviderBase {
             assignGalleryId(characterCard, options, api);
 
             const { folder, file } = splitCvPath(fullPath);
-            const pngUrl = cvDownloadUrl(folder, file);
             let imageBuffer = null;
             try {
-                const resp = await fetch(pngUrl, { headers: getCvHeaders() });
+                const resp = await cvFetch(cvDownloadPath(folder, file));
                 if (resp.ok) {
                     imageBuffer = await resp.arrayBuffer();
                 }
@@ -292,8 +293,7 @@ class CharaVaultProvider extends ProviderBase {
             // Fall back to thumbnail if PNG download failed
             if (!imageBuffer) {
                 try {
-                    const thumbUrl = cvThumbUrl(folder, file);
-                    const resp = await fetch(thumbUrl, { headers: getCvHeaders() });
+                    const resp = await cvFetch(cvThumbPath(folder, file));
                     if (resp.ok) imageBuffer = await resp.arrayBuffer();
                 } catch (e) {
                     api?.debugLog?.('[CharaVaultProvider] thumb fallback:', e.message);

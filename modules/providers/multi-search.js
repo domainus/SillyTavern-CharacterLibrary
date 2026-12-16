@@ -4,6 +4,7 @@
 
 import CoreAPI from '../core-api.js';
 import ProviderRegistry from './provider-registry.js';
+import { enqueueBackgroundImport } from './background-import-queue.js';
 import {
     fetchWithProxy,
     readJsonClassified,
@@ -1013,6 +1014,15 @@ function ensureModal() {
         const item = state.mergedItems[idx];
         if (!item) return;
 
+        // 1-click background download button
+        const bgBtn = e.target.closest('.ms-card-bg-dl-btn');
+        if (bgBtn) {
+            e.preventDefault();
+            e.stopPropagation();
+            queueMultiSearchItem(item, bgBtn);
+            return;
+        }
+
         // Checkbox button or Shift/Ctrl/Meta click toggles batch selection
         const selectBtn = e.target.closest('.ms-card-select-btn');
         if (selectBtn || e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -1224,6 +1234,9 @@ function renderGrid() {
                     ${item.nsfw ? '<span class="ms-nsfw-badge">NSFW</span>' : ''}
                     <span class="ms-provider-badge" title="${esc(item.providerName)}">${esc(item.providerName)}</span>
                     ${inLib ? '<span class="ms-inlib-badge" title="In Your Library"><i class="fa-solid fa-check"></i></span>' : ''}
+                    <button type="button" class="ms-card-bg-dl-btn browse-card-bg-dl-btn" title="Download in background (keep searching)">
+                        <i class="fa-solid fa-cloud-arrow-down"></i>
+                    </button>
                 </div>
                 <div class="ms-card-body">
                     <div class="ms-card-name" title="${esc(item.name)}">${esc(item.name)}</div>
@@ -1404,105 +1417,96 @@ async function openItemPreview(item) {
     }
 }
 
+function queueMultiSearchItem(item, triggerBtn = null, { silentToast = false } = {}) {
+    const registry = getRegistry();
+    const provider = registry?.getProvider?.(item.providerId) || CoreAPI.getProvider?.(item.providerId);
+    const adapter = MULTI_SEARCH_ADAPTERS[item.providerId];
+    if (!provider?.importCharacter || !adapter) {
+        if (!silentToast) CoreAPI.showToast?.(`Cannot import from ${item.providerName}`, 'error');
+        return { queued: false };
+    }
+
+    const res = enqueueBackgroundImport({
+        id: item.id,
+        name: item.name,
+        providerId: item.providerId,
+        providerName: item.providerName,
+        kind: 'card',
+        run: async () => {
+            const args = adapter.resolveImportArgs
+                ? await adapter.resolveImportArgs(item)
+                : adapter.getImportArgs(item);
+            const result = await provider.importCharacter(args.identifier, args.hitData, args.options || {});
+            if (!result?.success) {
+                return { ok: false, error: result?.error || 'Import failed' };
+            }
+            const hasMedia = (result.embeddedMediaUrls?.length || 0) > 0 || (result.galleryPageUrls?.length || 0) > 0;
+            const summaryArgs = (hasMedia || result.hasGallery) ? {
+                galleryCharacters: result.hasGallery ? [{
+                    name: result.characterName,
+                    fullPath: result.fullPath,
+                    provider,
+                    linkInfo: { providerId: item.providerId, id: result.providerCharId, fullPath: result.fullPath },
+                    url: item.url,
+                    avatar: result.fileName,
+                    galleryId: result.galleryId,
+                    cardData: result.cardData,
+                }] : [],
+                mediaCharacters: hasMedia ? [{
+                    name: result.characterName,
+                    characterName: result.characterName,
+                    avatar: result.fileName,
+                    fileName: result.fileName,
+                    avatarUrl: result.avatarUrl,
+                    mediaUrls: result.embeddedMediaUrls || [],
+                    galleryPageUrls: result.galleryPageUrls || [],
+                    galleryId: result.galleryId,
+                    cardData: result.cardData,
+                }] : [],
+            } : null;
+
+            if (triggerBtn && triggerBtn.isConnected) {
+                triggerBtn.classList.remove('queued');
+                triggerBtn.classList.add('done');
+                triggerBtn.innerHTML = '<i class="fa-solid fa-check"></i>';
+            }
+            CoreAPI.showToast?.(`Imported "${item.name}" (${item.providerName}) in background`, 'success');
+            return { ok: true, avatarFileName: result.fileName, summaryArgs };
+        },
+        onComplete: () => {
+            refreshLibraryLookup();
+        },
+    }, { silentToast });
+
+    if (res.queued && triggerBtn) {
+        triggerBtn.classList.add('queued');
+        triggerBtn.innerHTML = '<i class="fa-solid fa-clock"></i>';
+    }
+    return res;
+}
+
 async function runMultiSearchBatchImport() {
     const items = state.mergedItems.filter(it => state.selectedKeys.has(itemSelectionKey(it)));
     if (items.length === 0) return;
 
-    state.batchImporting = true;
-    state.batchCancelled = false;
-    syncBatchBar();
+    let queued = 0;
+    for (const item of items) {
+        const res = queueMultiSearchItem(item, null, { silentToast: true });
+        if (res?.queued) queued++;
+    }
 
-    const progEl = document.getElementById('msBatchProgress');
-    const registry = getRegistry();
-    let imported = 0;
-    let failed = 0;
+    state.selectedKeys.clear();
+    state.lastSelectedIndex = -1;
+    syncSelectionVisuals();
 
-    try {
-        for (let i = 0; i < items.length; i++) {
-            if (state.batchCancelled) break;
-            const item = items[i];
-            if (progEl) {
-                progEl.textContent = `Importing ${i + 1}/${items.length}: ${item.name} (${item.providerName})...`;
-            }
-
-            const provider = registry?.getProvider?.(item.providerId) || CoreAPI.getProvider?.(item.providerId);
-            const adapter = MULTI_SEARCH_ADAPTERS[item.providerId];
-            if (!provider?.importCharacter || !adapter) {
-                failed++;
-                continue;
-            }
-
-            try {
-                const args = adapter.resolveImportArgs
-                    ? await adapter.resolveImportArgs(item)
-                    : adapter.getImportArgs(item);
-
-                const result = await provider.importCharacter(args.identifier, args.hitData, args.options || {});
-                if (result?.success) {
-                    imported++;
-                    state.selectedKeys.delete(itemSelectionKey(item));
-                    if (result.fileName) {
-                        const added = await CoreAPI.fetchAndAddCharacter?.(result.fileName);
-                        if (added) {
-                            registry?.getActiveProvider?.()?.browseView?.addCharToLookup?.(added);
-                        }
-                    }
-                    if (CoreAPI.getSetting?.('importMediaAction') !== 'none') {
-                        const hasMedia = (result.embeddedMediaUrls?.length || 0) > 0 || (result.galleryPageUrls?.length || 0) > 0;
-                        if (hasMedia || result.hasGallery) {
-                            CoreAPI.queueImportMediaJobs?.({
-                                galleryCharacters: result.hasGallery ? [{
-                                    name: result.characterName,
-                                    fullPath: result.fullPath,
-                                    provider,
-                                    linkInfo: { providerId: item.providerId, id: result.providerCharId, fullPath: result.fullPath },
-                                    url: item.url,
-                                    avatar: result.fileName,
-                                    galleryId: result.galleryId,
-                                    cardData: result.cardData,
-                                }] : [],
-                                mediaCharacters: hasMedia ? [{
-                                    name: result.characterName,
-                                    characterName: result.characterName,
-                                    avatar: result.fileName,
-                                    fileName: result.fileName,
-                                    avatarUrl: result.avatarUrl,
-                                    mediaUrls: result.embeddedMediaUrls || [],
-                                    galleryPageUrls: result.galleryPageUrls || [],
-                                    galleryId: result.galleryId,
-                                    cardData: result.cardData,
-                                }] : [],
-                            });
-                        }
-                    }
-                } else {
-                    failed++;
-                    if (item.providerId === 'janitorai' && /rate limit/i.test(result?.error || '')) {
-                        await new Promise(r => setTimeout(r, 13000));
-                    }
-                }
-            } catch (err) {
-                failed++;
-                CoreAPI.debugLog?.('[MultiSearch] Batch import failed:', item.providerId, item.name, err?.message || err);
-            }
-
-            if (i + 1 < items.length && !state.batchCancelled) {
-                const delayMs = getInterCardDelay(item.providerId);
-                await new Promise(r => setTimeout(r, delayMs));
-            }
-        }
-    } finally {
-        state.batchImporting = false;
-        refreshLibraryLookup();
-        registry?.refreshActiveBrowseBadges?.();
-        renderGrid();
-        syncBatchBar();
-        if (progEl) progEl.textContent = '';
-
-        const statusMsg = state.batchCancelled
-            ? `Batch import cancelled: ${imported} imported${failed ? `, ${failed} failed` : ''}`
-            : `Batch import complete: ${imported} imported${failed ? `, ${failed} failed` : ''}`;
-        CoreAPI.showToast?.(statusMsg, failed > 0 ? 'warning' : 'success');
+    if (queued > 0) {
+        CoreAPI.showToast?.(
+            `Queued ${queued} card${queued === 1 ? '' : 's'} in background — keep searching while they download`,
+            'info',
+            4000,
+        );
+    } else {
+        CoreAPI.showToast?.('Selected cards are already in the background download queue', 'info');
     }
 }
 

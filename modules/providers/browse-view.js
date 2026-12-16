@@ -3,6 +3,7 @@
 import CoreAPI from '../core-api.js';
 import { ProviderBase } from './provider-interface.js';
 import { normalizeBrowseName, isMobileMode, scrollBrowseListTop, fetchWithProxy, slugify } from './provider-utils.js';
+import { enqueueBackgroundImport } from './background-import-queue.js';
 import { CHUB_API_BASE, getChubHeaders, extractNodes } from './chub/chub-api.js';
 import { BOTBOORU_BASE, fetchBotbooruUser } from './botbooru/botbooru-api.js';
 import { fetchCharactersByOwner, getCharacterPageUrl } from './pygmalion/pygmalion-api.js';
@@ -653,6 +654,9 @@ export class BrowseView {
         this._selectLastCard = null;
         this._selectClickHandler = null;
         this._selectContainer = null;
+        // Background quick-download state
+        this._bgQuickClickHandler = null;
+        this._lastClickedCardDesc = null;
     }
 
     // ── HTML Rendering ──────────────────────────────────────
@@ -724,6 +728,7 @@ export class BrowseView {
         this._selectContainer = container || document.getElementById('onlineView');
         if (this.supportsBatchSelect) {
             this._injectSelectToggleButton();
+            this._attachBgQuickDownloadHandler(this._selectContainer);
         }
     }
 
@@ -781,6 +786,7 @@ export class BrowseView {
      */
     deactivate() {
         this._exitSelectMode();
+        this._detachBgQuickDownloadHandler();
         this._removeDropdownDismiss();
         this._detachScrollListener();
         // Reset manager state for clean re-activation
@@ -1163,6 +1169,9 @@ export class BrowseView {
     observeImages(container) {
         if (!container) return;
         if (!this._imageObserver) this._initImageObserver();
+        if (this.supportsBatchSelect) {
+            this._injectBgQuickDownloadButtons(container);
+        }
         requestAnimationFrame(() => {
             this.eagerLoadVisibleImages(container);
             this.eagerPreloadImages(container);
@@ -2430,78 +2439,111 @@ export class BrowseView {
         return { ok: true, avatarFileName: result.fileName, summaryArgs };
     }
 
+    _injectBgQuickDownloadButtons(container) {
+        if (!container) return;
+        for (const card of container.querySelectorAll('.browse-card')) {
+            const imgWrap = card.querySelector('.browse-card-image');
+            if (!imgWrap || imgWrap.querySelector('.browse-card-bg-dl-btn')) continue;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'browse-card-bg-dl-btn';
+            btn.title = 'Download in background (keep browsing)';
+            btn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i>';
+            imgWrap.appendChild(btn);
+        }
+    }
+
+    _attachBgQuickDownloadHandler(root) {
+        this._detachBgQuickDownloadHandler();
+        if (!root) return;
+        this._bgQuickClickHandler = (e) => {
+            const bgBtn = e.target?.closest?.('.browse-card-bg-dl-btn');
+            if (bgBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                const card = bgBtn.closest('.browse-card');
+                const desc = this._extractCardBatchDescriptor(card);
+                if (desc) {
+                    this.queueCardInBackground(desc, bgBtn);
+                }
+                return;
+            }
+            // Track whichever card was opened into the preview modal so its "Background" button works
+            const card = e.target?.closest?.('.browse-card');
+            if (card && !this._selectMode) {
+                const desc = this._extractCardBatchDescriptor(card);
+                if (desc) this._lastClickedCardDesc = desc;
+            }
+        };
+        root.addEventListener('click', this._bgQuickClickHandler, true);
+    }
+
+    _detachBgQuickDownloadHandler() {
+        const root = this._selectContainer || document.getElementById('onlineView');
+        if (root && this._bgQuickClickHandler) {
+            root.removeEventListener('click', this._bgQuickClickHandler, true);
+        }
+        this._bgQuickClickHandler = null;
+    }
+
+    queueCardInBackground(cardDesc, triggerBtn = null, { silentToast = false } = {}) {
+        if (!cardDesc) return null;
+        const pid = this.provider?.id || '';
+        const providerName = this.provider?.name || 'Online';
+        const viewRef = this;
+
+        const res = enqueueBackgroundImport({
+            id: cardDesc.key,
+            name: cardDesc.name || 'Character',
+            providerId: pid,
+            providerName,
+            kind: 'card',
+            run: async () => {
+                const result = await viewRef._importOneBatchCard(cardDesc);
+                if (result?.ok) {
+                    if (triggerBtn && triggerBtn.isConnected) {
+                        triggerBtn.classList.remove('queued');
+                        triggerBtn.classList.add('done');
+                        triggerBtn.innerHTML = '<i class="fa-solid fa-check"></i>';
+                        triggerBtn.title = 'Imported to library';
+                    }
+                    CoreAPI.showToast?.(`Imported "${cardDesc.name}" in background`, 'success');
+                } else if (triggerBtn && triggerBtn.isConnected) {
+                    triggerBtn.classList.remove('queued');
+                    triggerBtn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i>';
+                }
+                return result;
+            },
+        }, { silentToast });
+
+        if (res.queued && triggerBtn) {
+            triggerBtn.classList.add('queued');
+            triggerBtn.innerHTML = '<i class="fa-solid fa-clock"></i>';
+            triggerBtn.title = 'Queued in background downloads';
+        }
+        return res;
+    }
+
     async runBatchImportSelected() {
         const cards = Array.from(this._selectedCards.values());
         if (cards.length === 0) return;
-        if (_cdActiveView) {
-            CoreAPI.showToast?.('A batch import or creator download is already running', 'warning');
-            return;
+
+        let queued = 0;
+        for (const card of cards) {
+            const res = this.queueCardInBackground(card, null, { silentToast: true });
+            if (res?.queued) queued++;
         }
 
-        _cdActiveView = this;
-        this._cdRunning = true;
-        this._cdCancelled = false;
-        const pid = this.provider?.id || '';
-        const providerName = this.provider?.name || 'Online';
-        const esc = (s) => CoreAPI.escapeHtml?.(s) ?? s;
-
-        try {
-            this._cdShowProgress(providerName, cards.length, {
-                headingHtml: '<i class="fa-solid fa-layer-group"></i> Batch Import',
-                leadHtml: `Importing <strong>${cards.length}</strong> selected character${cards.length === 1 ? '' : 's'} from <strong>${esc(providerName)}</strong>`,
-            });
-
-            let imported = 0;
-            let failed = 0;
-            const failures = [];
-
-            for (let i = 0; i < cards.length; i++) {
-                if (this._cdCancelled) break;
-                const card = cards[i];
-                this._cdUpdateProgress(i, cards.length, card.name || '', imported, failed);
-
-                try {
-                    const res = await this._importOneBatchCard(card);
-                    if (res?.ok) {
-                        imported++;
-                        if (res.avatarFileName) {
-                            const added = await CoreAPI.fetchAndAddCharacter(res.avatarFileName);
-                            if (added) this.addCharToLookup(added);
-                        }
-                        if (res.summaryArgs && CoreAPI.getSetting('importMediaAction') !== 'none') {
-                            CoreAPI.queueImportMediaJobs(res.summaryArgs);
-                        }
-                    } else {
-                        failed++;
-                        failures.push(card.name || '?');
-                        CoreAPI.debugLog?.('[BatchImport] Import failed:', card.name, res?.error);
-                    }
-                } catch (e) {
-                    failed++;
-                    failures.push(card.name || '?');
-                    CoreAPI.debugLog?.('[BatchImport] Import threw:', card.name, e?.message || e);
-                }
-
-                if (i + 1 < cards.length && !this._cdCancelled) {
-                    const interCardDelay = pid === 'botbooru' ? 2500 : (pid === 'janitorai' ? 2000 : 400);
-                    await new Promise(r => setTimeout(r, interCardDelay));
-                }
-            }
-
-            this.refreshInLibraryBadges();
-            this._exitSelectMode();
-            this._cdShowDone({
-                creatorName: providerName,
-                imported,
-                failed,
-                failures,
-                skipped: 0,
-                cancelled: this._cdCancelled,
-                label: 'Batch import',
-            });
-        } finally {
-            this._cdRunning = false;
-            _cdActiveView = null;
+        this._exitSelectMode();
+        if (queued > 0) {
+            CoreAPI.showToast?.(
+                `Queued ${queued} card${queued === 1 ? '' : 's'} in background — keep browsing while they download`,
+                'info',
+                4000,
+            );
+        } else {
+            CoreAPI.showToast?.('Selected cards are already in the background download queue', 'info');
         }
     }
 
@@ -2570,6 +2612,29 @@ export class BrowseView {
             document.body.insertAdjacentHTML('beforeend', html);
         }
         this._modalsInjected = true;
+        // Inject a universal "Background" queue button into the provider's preview modal
+        const modalId = this.previewModalId;
+        if (modalId && this.supportsBatchSelect) {
+            const modalEl = document.getElementById(modalId);
+            const controls = modalEl?.querySelector('.modal-controls');
+            const primaryBtn = controls?.querySelector('.action-btn.primary');
+            if (controls && primaryBtn && !controls.querySelector('.browse-modal-bg-queue-btn')) {
+                const bgBtn = document.createElement('button');
+                bgBtn.type = 'button';
+                bgBtn.className = 'action-btn secondary browse-modal-bg-queue-btn';
+                bgBtn.title = 'Queue download in background and keep searching';
+                bgBtn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Background';
+                bgBtn.addEventListener('click', () => {
+                    if (!this._lastClickedCardDesc) {
+                        CoreAPI.showToast?.('Click Import to download this card', 'info');
+                        return;
+                    }
+                    this.queueCardInBackground(this._lastClickedCardDesc);
+                    this.closePreview();
+                });
+                controls.insertBefore(bgBtn, primaryBtn);
+            }
+        }
     }
 
     // ── Avatar Quick-View ───────────────────────────────────

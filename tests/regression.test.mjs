@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -657,4 +657,129 @@ test('repo integrity: JSON valid, app/library.js classic script valid, CSS balan
             }
         }
     }
+});
+
+// ---------------------------------------------------------------------------
+// v7.6.0: Background download queue, BotBooru lorebooks, icons & CharaVault proxy
+// ---------------------------------------------------------------------------
+
+test('BackgroundImportQueue dedupes, paces, retries, cancels, and clears finished jobs', async () => {
+    const { BackgroundImportQueue } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/background-import-queue.js')).href
+    );
+
+    const sleeps = [];
+    const executed = [];
+    let attempt = 0;
+
+    const queue = new BackgroundImportQueue({
+        delayFor: (pid) => (pid === 'botbooru' ? 50 : 10),
+        sleep: async (ms) => { sleeps.push(ms); },
+    });
+
+    const r1 = queue.enqueue({
+        id: '101',
+        name: 'Card One',
+        providerId: 'chub',
+        providerName: 'ChubAI',
+        kind: 'card',
+        run: async () => {
+            executed.push('101');
+            return { ok: true };
+        },
+    });
+    assert.equal(r1.queued, true);
+
+    // Duplicate while active is rejected
+    const dup = queue.enqueue({
+        id: '101',
+        name: 'Card One',
+        providerId: 'chub',
+        providerName: 'ChubAI',
+        kind: 'card',
+        run: async () => ({ ok: true }),
+    });
+    assert.equal(dup.queued, false);
+    assert.equal(dup.duplicate, true);
+
+    // Job that fails first time then succeeds on retry
+    const r2 = queue.enqueue({
+        id: '202',
+        name: 'Flaky Card',
+        providerId: 'chub',
+        providerName: 'ChubAI',
+        kind: 'card',
+        run: async () => {
+            attempt++;
+            if (attempt === 1) return { ok: false, error: 'temporary error' };
+            executed.push('202');
+            return { ok: true };
+        },
+    });
+    assert.equal(r2.queued, true);
+
+    // Job we cancel before it starts
+    const r3 = queue.enqueue({
+        id: '303',
+        name: 'Cancelled Card',
+        providerId: 'botbooru',
+        providerName: 'Botbooru',
+        kind: 'card',
+        run: async () => {
+            executed.push('303');
+            return { ok: true };
+        },
+    });
+    assert.equal(queue.cancelItem(r3.item.uid), true);
+
+    // Wait for pump to finish
+    for (let i = 0; i < 30 && queue.getSnapshot().active > 0; i++) {
+        await new Promise(r => setTimeout(r, 10));
+    }
+
+    let snap = queue.getSnapshot();
+    assert.equal(snap.done, 1);
+    assert.equal(snap.failed, 1);
+    assert.equal(snap.cancelled, 1);
+    assert.deepEqual(executed, ['101']);
+
+    // Retry failed job
+    assert.equal(queue.retryItem(r2.item.uid), true);
+    for (let i = 0; i < 30 && queue.getSnapshot().active > 0; i++) {
+        await new Promise(r => setTimeout(r, 10));
+    }
+    snap = queue.getSnapshot();
+    assert.equal(snap.done, 2);
+    assert.equal(snap.failed, 0);
+    assert.deepEqual(executed, ['101', '202']);
+
+    queue.clearFinished();
+    assert.equal(queue.getSnapshot().total, 0);
+});
+
+test('Online Lorebooks includes all 5 providers including BotBooru', async () => {
+    const { hasOnlineLorebooks, LOREBOOK_ADAPTERS } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/online-lorebooks.js')).href
+    );
+    for (const pid of ['chub', 'wyvern', 'botbooru', 'charavault', 'saucepan']) {
+        assert.equal(hasOnlineLorebooks(pid), true, `Expected lorebooks adapter for ${pid}`);
+        assert.equal(typeof LOREBOOK_ADAPTERS[pid].search, 'function');
+        assert.equal(typeof LOREBOOK_ADAPTERS[pid].fetchDetail, 'function');
+    }
+});
+
+test('SpicyChat and CharaVault providers use inline SVG data URI icons', () => {
+    const spicySrc = fs.readFileSync(path.join(ROOT, 'modules/providers/spicychat/spicychat-provider.js'), 'utf8');
+    const cvSrc = fs.readFileSync(path.join(ROOT, 'modules/providers/charavault/charavault-provider.js'), 'utf8');
+    assert.match(spicySrc, /data:image\/svg\+xml/);
+    assert.match(cvSrc, /data:image\/svg\+xml/);
+    assert.doesNotMatch(spicySrc, /spicychat\.ai\/favicon\.ico/);
+});
+
+test('cl-helper exposes charavault-proxy and botbooru lorebooks allowlist', () => {
+    const helperSrc = fs.readFileSync(path.join(ROOT, 'extras/cl-helper/index.js'), 'utf8');
+    assert.match(helperSrc, /router\.get\(['"]\/charavault-proxy\/\*['"]/);
+    assert.match(helperSrc, /api\\\/lorebooks/);
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'extras/cl-helper/package.json'), 'utf8'));
+    assert.equal(pkg.version, '1.13.3');
 });

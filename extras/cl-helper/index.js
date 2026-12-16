@@ -624,6 +624,7 @@ const BOTBOORU_ALLOWED_PATHS = [
     /^\/post\/\d+/,
     /^\/tags\//,
     /^\/api\/users\//,
+    /^\/api\/lorebooks(\/|$)/,
     /^\/auth\/me(\/|$)/,
     /^\/interactions\//,
     /^\/download\/(png|json)\//,
@@ -731,6 +732,81 @@ function registerBotbooruRoutes(router) {
     router.post('/botbooru-proxy/*', handleBotbooruProxy);
     router.patch('/botbooru-proxy/*', handleBotbooruProxy);
     router.delete('/botbooru-proxy/*', handleBotbooruProxy);
+}
+
+// =============================================================================
+// CharaVault: read-only API + thumbnail proxy (bypasses CORS, CORP & bot-UA 403)
+// =============================================================================
+
+const CHARAVAULT_BASE = 'https://charavault.net';
+const CHARAVAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const CHARAVAULT_ALLOWED_PATHS = [
+    /^\/api\/cards(\/|$)/,
+    /^\/api\/tags(\/|$)/,
+    /^\/api\/lorebooks(\/|$)/,
+    /^\/cards\/thumb\//,
+    /^\/cards\/download\//,
+];
+
+async function handleCharaVaultProxy(req, res) {
+    const appPw = req.headers['x-app-password'];
+    if (appPw !== undefined && (typeof appPw !== 'string' || appPw.length > 1024)) {
+        return res.status(400).json({ error: 'Invalid X-App-Password header' });
+    }
+
+    const targetPath = '/' + (req.params[0] || '');
+    let normalizedPath;
+    try {
+        normalizedPath = new URL(targetPath, CHARAVAULT_BASE).pathname;
+    } catch {
+        return res.status(400).json({ error: 'Invalid proxy path' });
+    }
+    if (!CHARAVAULT_ALLOWED_PATHS.some(re => re.test(normalizedPath))) {
+        console.warn(`[cl-helper] CharaVault proxy blocked: ${normalizedPath}`);
+        return res.status(403).json({ error: 'Proxy path not allowed' });
+    }
+
+    const targetUrl = new URL(targetPath, CHARAVAULT_BASE);
+    targetUrl.search = new URL(req.url, 'http://localhost').search;
+    if (targetUrl.hostname !== 'charavault.net') {
+        return res.status(403).json({ error: 'Proxy target must be charavault.net' });
+    }
+
+    const isBinaryPath = /^\/(cards\/thumb|cards\/download|api\/cards\/download)\//.test(normalizedPath);
+    const headers = {
+        'User-Agent': CHARAVAULT_UA,
+        'Accept': isBinaryPath ? 'image/webp,image/png,image/*,*/*;q=0.8' : 'application/json',
+        'Referer': 'https://charavault.net/',
+    };
+    if (appPw) headers['X-App-Password'] = appPw;
+
+    try {
+        const response = await fetch(targetUrl.toString(), {
+            method: 'GET',
+            headers,
+            redirect: 'follow',
+        });
+
+        res.status(response.status);
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType) res.set('Content-Type', contentType);
+        if (isBinaryPath && response.ok) {
+            res.set('Cache-Control', 'public, max-age=86400');
+        }
+        if (response.status === 204) return res.end();
+        if (contentType.includes('application/json') || contentType.startsWith('text/')) {
+            res.send(await response.text());
+        } else {
+            res.send(Buffer.from(await response.arrayBuffer()));
+        }
+    } catch (err) {
+        console.error('[cl-helper] CharaVault proxy error:', err.message);
+        res.status(502).json({ error: 'Failed to reach CharaVault' });
+    }
+}
+
+function registerCharaVaultRoutes(router) {
+    router.get('/charavault-proxy/*', handleCharaVaultProxy);
 }
 
 // =============================================================================
@@ -4843,6 +4919,7 @@ export async function init(router) {
     registerThumbnailRoutes(router);
     registerPygmalionRoutes(router);
     registerBotbooruRoutes(router);
+    registerCharaVaultRoutes(router);
     registerCharacterTavernRoutes(router);
     registerDataCatRoutes(router);
     registerImgchestRoutes(router);

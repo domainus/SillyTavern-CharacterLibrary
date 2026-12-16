@@ -1,11 +1,22 @@
 // CharaVault API utilities
 
+import CoreAPI from '../../core-api.js';
+import { fetchWithProxy, proxyEncode, CL_HELPER_PLUGIN_BASE } from '../provider-utils.js';
+
 // ========================================
 // CONSTANTS & RUNTIME HELPERS
 // ========================================
 
 const CV_DEFAULT_API = 'https://charavault.net/api';
 const CV_DEFAULT_CDN = 'https://charavault.net';
+const CV_HELPER_PROXY_BASE = `${CL_HELPER_PLUGIN_BASE}/charavault-proxy`;
+
+// Tracks whether cl-helper's /charavault-proxy route is available (null = untested)
+let _cvHelperProxyAvailable = null;
+
+function hasCustomCvGateway() {
+    return Boolean((_getSetting?.('charavaultGatewayUrl') || '').trim());
+}
 
 export function getCvApiBase() {
     const gw = (_getSetting?.('charavaultGatewayUrl') || '').trim().replace(/\/+$/, '');
@@ -15,6 +26,53 @@ export function getCvApiBase() {
 export function getCvCdnBase() {
     const gw = (_getSetting?.('charavaultGatewayCdnUrl') || '').trim().replace(/\/+$/, '');
     return gw || CV_DEFAULT_CDN;
+}
+
+/**
+ * Fetch a CharaVault path (e.g. `/api/cards?...` or `/cards/thumb/...`).
+ * Routes through cl-helper's `/charavault-proxy` (which adds browser UA and avoids
+ * charavault.net's missing CORS headers & same-site CORP policy), falling back to
+ * SillyTavern's `/proxy/` via `fetchWithProxy`, or directly to a user-configured gateway.
+ * @param {string} path - path starting with `/api/...` or `/cards/...`
+ * @returns {Promise<Response>}
+ */
+export async function cvFetch(path) {
+    const headers = getCvHeaders();
+
+    if (hasCustomCvGateway()) {
+        const rel = path.startsWith('/api/') ? path.slice(4) : path;
+        const base = path.startsWith('/api') ? getCvApiBase() : getCvCdnBase();
+        return await fetchWithProxy(`${base}${rel}`, { headers });
+    }
+
+    if (_cvHelperProxyAvailable !== false) {
+        try {
+            let resp;
+            if (typeof CoreAPI.apiRequest === 'function') {
+                resp = await CoreAPI.apiRequest(`${CV_HELPER_PROXY_BASE}${path}`, 'GET', null, headers);
+            } else {
+                resp = await fetch(`/api${CV_HELPER_PROXY_BASE}${path}`, { headers });
+            }
+            if (resp && resp.status !== 404) {
+                _cvHelperProxyAvailable = true;
+                return resp;
+            }
+            // Distinguish cl-helper missing (Express "Cannot GET ...") vs upstream 404 JSON
+            if (resp && resp.status === 404) {
+                const ct = resp.headers?.get?.('content-type') || '';
+                if (ct.includes('application/json')) {
+                    _cvHelperProxyAvailable = true;
+                    return resp;
+                }
+                _cvHelperProxyAvailable = false;
+            }
+        } catch (e) {
+            debugLog('[CharaVault] Helper proxy unavailable, falling back to /proxy/:', e.message);
+            _cvHelperProxyAvailable = false;
+        }
+    }
+
+    return await fetchWithProxy(`${CV_DEFAULT_CDN}${path}`, { headers });
 }
 
 // ========================================
@@ -62,7 +120,13 @@ export function getCvHeaders() {
  * @returns {string}
  */
 export function cvThumbUrl(folder, file) {
-    return `${getCvCdnBase()}/cards/thumb/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
+    const rel = `/cards/thumb/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
+    const customCdn = (_getSetting?.('charavaultGatewayCdnUrl') || '').trim().replace(/\/+$/, '');
+    if (customCdn) return `${customCdn}${rel}`;
+    if (_cvHelperProxyAvailable !== false) {
+        return `/api${CV_HELPER_PROXY_BASE}${rel}`;
+    }
+    return `/proxy/${proxyEncode(`${CV_DEFAULT_CDN}${rel}`)}`;
 }
 
 /**
@@ -73,6 +137,14 @@ export function cvThumbUrl(folder, file) {
  */
 export function cvDownloadUrl(folder, file) {
     return `${getCvApiBase()}/cards/download/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
+}
+
+export function cvDownloadPath(folder, file) {
+    return `/api/cards/download/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
+}
+
+export function cvThumbPath(folder, file) {
+    return `/cards/thumb/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
 }
 
 /**
@@ -142,9 +214,7 @@ export async function fetchCvCards({
     p.set('limit', String(limit));
     p.set('offset', String(offset));
 
-    const url = `${getCvApiBase()}/cards?${p}`;
-
-    const resp = await fetch(url, { headers: getCvHeaders() });
+    const resp = await cvFetch(`/api/cards?${p}`);
     if (!resp.ok) throw new Error(`CharaVault API error: ${resp.status}`);
     return await resp.json();
 }
@@ -167,10 +237,10 @@ export async function fetchCvCardDetail(fullPath) {
     }
 
     const { folder, file } = splitCvPath(fullPath);
-    const url = `${getCvApiBase()}/cards/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
+    const path = `/api/cards/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
 
     try {
-        const resp = await fetch(url, { headers: getCvHeaders() });
+        const resp = await cvFetch(path);
         if (!resp.ok) {
             return null;
         }
@@ -204,9 +274,8 @@ export async function fetchCvCardDetail(fullPath) {
  * @returns {Promise<{avg_rating:number, rating_count:number, user_rating:number|null}|null>}
  */
 export async function fetchCvRating(fullPath) {
-    const url = `${getCvApiBase()}/cards/rating?path=${encodeURIComponent(fullPath)}`;
     try {
-        const resp = await fetch(url, { headers: getCvHeaders() });
+        const resp = await cvFetch(`/api/cards/rating?path=${encodeURIComponent(fullPath)}`);
         if (!resp.ok) return null;
         return await resp.json();
     } catch (e) {
@@ -227,9 +296,8 @@ export async function fetchCvRating(fullPath) {
  */
 export async function fetchCvLinkedLorebooks(fullPath) {
     const { folder, file } = splitCvPath(fullPath);
-    const url = `${getCvApiBase()}/cards/${encodeURIComponent(folder)}/${encodeURIComponent(file)}/lorebooks`;
     try {
-        const resp = await fetch(url, { headers: getCvHeaders() });
+        const resp = await cvFetch(`/api/cards/${encodeURIComponent(folder)}/${encodeURIComponent(file)}/lorebooks`);
         if (!resp.ok) return null;
         return await resp.json();
     } catch (e) {
@@ -271,9 +339,8 @@ export async function fetchCvSimilar(diskPath, threshold = 20) {
         path: diskPath,
         threshold: String(threshold),
     });
-    const url = `${getCvApiBase()}/cards/similar?${p}`;
     try {
-        const resp = await fetch(url, { headers: getCvHeaders() });
+        const resp = await cvFetch(`/api/cards/similar?${p}`);
         if (resp.status === 404) {
             return { ok: false, reason: 'no_hash', results: [] };
         }
@@ -303,7 +370,7 @@ export async function fetchCvSimilar(diskPath, threshold = 20) {
  */
 export async function fetchCvTags() {
     try {
-        const resp = await fetch(`${getCvApiBase()}/tags`, { headers: getCvHeaders() });
+        const resp = await cvFetch('/api/tags');
         if (!resp.ok) return [];
         const data = await resp.json();
         return Array.isArray(data.tags) ? data.tags : [];

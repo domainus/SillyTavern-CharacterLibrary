@@ -1404,7 +1404,7 @@ class SpicyChatProvider extends ProviderBase {
     get id() { return 'spicychat'; }
     get name() { return 'SpicyChat'; }
     get icon() { return 'fa-solid fa-pepper-hot'; }
-    get iconUrl() { return 'https://spicychat.ai/favicon.ico'; }
+    get iconUrl() { return "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23dc2626'/%3E%3Cpath d='M19.5 6.5c.8 2.2.2 4-1.2 5.2 2.4.7 4.2 3.2 4.2 6.3 0 4.3-3.1 7.5-7.2 7.5-3.3 0-5.8-2.2-5.8-5.3 0-2.5 1.4-4.7 3.7-6.3-.3 1.4.2 2.5 1.2 3 .3-2.5 1.8-4.7 4.1-6.2.1-1.6.4-3 1-4.2z' fill='%23fff'/%3E%3C/svg%3E"; }
     get beta() { return true; }
     get disabledByDefault() { return false; }
     get browseView() { return this.view; }

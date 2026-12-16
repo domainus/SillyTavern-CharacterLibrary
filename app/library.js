@@ -6785,25 +6785,35 @@ let providerSelectorInitialized = false;
  * have a browsable view. Remembers the last active provider across tab switches.
  * @param {string} [requestedId] — provider ID to activate (defaults to last-used or first)
  */
+function refreshOnlineProviderSelector() {
+    const registry = window.ProviderRegistry;
+    if (!registry) return;
+    const viewProviders = registry.getViewProviders();
+    if (viewProviders.length < 2) return;
+    const selectorArea = document.getElementById('providerSelectorArea');
+    if (!selectorArea) return;
+    const existingCount = selectorArea.querySelectorAll('#providerSelect option').length;
+    if (existingCount === viewProviders.length) return;
+    const activeId = registry.getActiveProviderId?.() || lastOnlineProviderId || viewProviders[0].id;
+    const cs = selectorArea.querySelector('select')?._customSelect;
+    if (cs?.menu) cs.menu.remove();
+    selectorArea.innerHTML = registry.renderProviderSelector(activeId);
+    registry.initProviderSelector((id) => activateOnlineProvider(id));
+    providerSelectorInitialized = true;
+}
+
 function activateOnlineProvider(requestedId) {
     const container = document.getElementById('onlineView');
     const filterContent = document.getElementById('onlineFilterContent');
     const registry = window.ProviderRegistry;
-    if (!registry) {
+    const viewProviders = registry?.getViewProviders?.() || [];
+    if (!registry || viewProviders.length === 0) {
         if (container && !container.innerHTML.trim()) {
             container.innerHTML = '<div class="browse-empty-state" style="padding: 48px 16px; text-align: center; opacity: 0.75;"><i class="fa-solid fa-spinner fa-spin" style="font-size: 1.5rem; margin-bottom: 10px; display: block;"></i>Loading online providers...</div>';
         }
         window.addEventListener('cl-providers-ready', () => {
             if (currentView === 'online') activateOnlineProvider(requestedId);
         }, { once: true });
-        return;
-    }
-
-    const viewProviders = registry.getViewProviders();
-    if (viewProviders.length === 0) {
-        if (container) {
-            container.innerHTML = '<div class="browse-empty-state" style="padding: 48px 16px; text-align: center; opacity: 0.8;"><i class="fa-solid fa-globe" style="font-size: 1.8rem; margin-bottom: 10px; display: block;"></i><p>All online providers are currently disabled.</p><p style="font-size: 0.85rem; opacity: 0.75;">Enable one or more providers under <strong>Settings → Online</strong>.</p></div>';
-        }
         return;
     }
 
@@ -6817,10 +6827,18 @@ function activateOnlineProvider(requestedId) {
             ? lastOnlineProviderId
             : viewProviders[0].id;
 
-    // Inject provider selector pills (once)
-    if (!providerSelectorInitialized && viewProviders.length >= 2) {
+    // Skip redundant re-activation if already active and rendered
+    if (!requestedId && registry.getActiveProviderId?.() === targetId && container.dataset.renderedProvider === targetId) {
+        refreshOnlineProviderSelector();
+        return;
+    }
+
+    // Inject or refresh provider selector dropdown
+    if (viewProviders.length >= 2) {
         const selectorArea = document.getElementById('providerSelectorArea');
-        if (selectorArea) {
+        if (selectorArea && (!providerSelectorInitialized || selectorArea.querySelectorAll('#providerSelect option').length !== viewProviders.length)) {
+            const cs = selectorArea.querySelector('select')?._customSelect;
+            if (cs?.menu) cs.menu.remove();
             selectorArea.innerHTML = registry.renderProviderSelector(targetId);
             registry.initProviderSelector((id) => activateOnlineProvider(id));
             providerSelectorInitialized = true;
@@ -6882,6 +6900,7 @@ function switchView(view) {
     hide('smartCollectionsBar');
     hide('chatsView');
     hide('onlineActionsBar');
+    hide('onlineLorebooksInline');
     hide('onlineView');
 
     // When leaving online view, notify provider to clean up

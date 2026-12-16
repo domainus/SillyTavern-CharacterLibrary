@@ -12,7 +12,8 @@
 
 const TIMEOUT_MS = 10_000;
 const STRICT = process.argv.includes('--strict');
-const USER_AGENT = 'SillyTavern-CharacterLibrary-Probe/7.5.0';
+const USER_AGENT = 'SillyTavern-CharacterLibrary-Probe/7.6.0';
+const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const JANNY_FALLBACK_TOKEN = '88a6463b66e04fb07ba87ee3db06af337f492ce511d93df6e2d2968cb2ff2b30';
 
 function isCloudflareBlock(status, headers, body) {
@@ -280,6 +281,12 @@ const PROBES = [
         url: 'https://botbooru.com/posts/?limit=1',
     },
     {
+        provider: 'BotBooru',
+        endpoint: 'Lorebooks (/api/lorebooks)',
+        url: 'https://botbooru.com/api/lorebooks?limit=1&offset=0',
+        inspect: (data) => Array.isArray(data?.items) ? `${data.items.length} items (total ${data.total ?? '?'})` : summarizeJsonCount(data),
+    },
+    {
         provider: 'JannyAI',
         endpoint: 'MeiliSearch (/multi-search)',
         url: 'https://search.jannyai.com/multi-search',
@@ -309,11 +316,13 @@ const PROBES = [
         provider: 'CharaVault',
         endpoint: 'Cards (/api/cards)',
         url: 'https://charavault.net/api/cards?limit=1&offset=0',
+        init: { headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://charavault.net/' } },
     },
     {
         provider: 'CharaVault',
         endpoint: 'Lorebooks (/api/lorebooks)',
         url: 'https://charavault.net/api/lorebooks?limit=1&offset=0',
+        init: { headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://charavault.net/' } },
     },
 ];
 
