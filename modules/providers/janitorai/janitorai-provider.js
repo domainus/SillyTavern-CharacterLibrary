@@ -3,6 +3,7 @@ import { ProviderBase } from '../provider-interface.js';
 import CoreAPI from '../../core-api.js';
 import { assignGalleryId, importFromPng, fetchWithProxy, slugify } from '../provider-utils.js';
 import { initJanitorSession } from '../janitor-session.js';
+import { initJanitorBridge } from '../janitor-bridge.js';
 import janitoraiBrowseView from './janitorai-browse.js';
 import {
     JANITORAI_SITE_BASE,
@@ -69,6 +70,7 @@ class JanitoraiProvider extends ProviderBase {
         super.init(coreAPI);
         api = coreAPI;
         initJanitorSession();
+        if (typeof window !== 'undefined') initJanitorBridge();
         // Window bridge: library.js is a classic script and cannot import from a module.
         window.janitoraiTestBrowserEndpoint = testBrowserEndpoint;
         window.janitoraiBrowserLogin = browserLogin;

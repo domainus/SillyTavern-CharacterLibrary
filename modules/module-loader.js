@@ -14,7 +14,7 @@ import CoreAPI from './core-api.js';
 // CSS LOADER
 // ========================================
 
-const MODULE_CSS_VERSION = 88;
+const MODULE_CSS_VERSION = 89;
 
 function loadModuleCSS(path) {
     return new Promise((resolve) => {
@@ -207,6 +207,8 @@ async function initModuleSystem() {
         { name: 'botbooru', load: () => import('./providers/botbooru/botbooru-provider.js') },
         { name: 'spicychat', load: () => import('./providers/spicychat/spicychat-provider.js') },
         { name: 'charavault', load: () => import('./providers/charavault/charavault-provider.js') },
+        { name: 'risurealm', load: () => import('./providers/risurealm/risurealm-provider.js') },
+        { name: 'aicharactercards', load: () => import('./providers/aicharactercards/aicc-provider.js') },
     ];
 
     // Expose ProviderRegistry right away & notify as soon as the first enabled provider lands
@@ -503,6 +505,20 @@ function setupLazyChats() {
 
     window.fetchCharacterChats = chatStub('fetchCharacterChats');
     window.createNewChat = chatStub('createNewChat');
+
+    // Lazy-loaded power tool entrypoints (zero boot cost)
+    window.openFollowedCreatorsFeedModal = async (...args) => {
+        const mod = await import('./providers/followed-feed.js');
+        return mod.openFollowedCreatorsFeedModal(...args);
+    };
+    window.openUpdateDashboardModal = async (...args) => {
+        const mod = await import('./update-dashboard.js');
+        return mod.openUpdateDashboardModal(...args);
+    };
+    window.openTagNormalizerModal = async (...args) => {
+        const mod = await import('./tag-normalizer.js');
+        return mod.openTagNormalizerModal(...args);
+    };
 }
 
 

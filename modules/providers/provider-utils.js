@@ -4,6 +4,7 @@
 // and the import pipeline shared by all provider implementations.
 
 import CoreAPI from '../core-api.js';
+import { getTagNormalizerConfig, normalizeImportedTags } from '../tag-normalizer.js';
 
 // ========================================
 // CONSTANTS
@@ -797,6 +798,14 @@ export async function importFromPng({
 }) {
     if (characterCard?.data?.name && characterCard.data.name.length > 128) {
         characterCard.data.name = characterCard.data.name.substring(0, 128).trimEnd();
+    }
+
+    // Smart Tag Auto-Normalizer (built-in aliases, case cleanup, noise stripping, dedupe)
+    if (characterCard?.data?.tags) {
+        const tagNormalizerConfig = getTagNormalizerConfig();
+        if (tagNormalizerConfig.enabled) {
+            characterCard.data.tags = normalizeImportedTags(characterCard.data.tags, tagNormalizerConfig);
+        }
     }
 
     // Import Rules ruleset fires here so every provider path gets it (browse, URL paste, CD)

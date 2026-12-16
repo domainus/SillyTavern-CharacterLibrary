@@ -7,9 +7,9 @@
     <meta name="referrer" content="no-referrer">
     <meta name="character-library" content="1"><!-- marker for the optional JanitorAI bridge userscript -->
     <title>SillyTavern Character Library</title>
-    <link rel="stylesheet" href="library.css?v=114">
+    <link rel="stylesheet" href="library.css?v=115">
     <link rel="stylesheet" href="library-mobile.css?v=39">
-    <link rel="modulepreload" href="../modules/module-loader.js?v=57">
+    <link rel="modulepreload" href="../modules/module-loader.js?v=58">
     <link rel="modulepreload" href="../modules/providers/provider-registry.js">
     <!-- Noto Sans from SillyTavern's bundled webfonts -->
     <link rel="stylesheet" href="/webfonts/NotoSans/stylesheet.css">
@@ -251,6 +251,15 @@
                         </button>
                         <button id="menuBackupExportBtn" class="dropdown-item">
                             <i class="fa-solid fa-file-zipper"></i> Export Backup (.zip)
+                        </button>
+                        <button id="menuUpdateDashboardBtn" class="dropdown-item">
+                            <i class="fa-solid fa-arrows-rotate"></i> Update All Cards &amp; Lorebooks
+                        </button>
+                        <button id="menuTagNormalizerBtn" class="dropdown-item">
+                            <i class="fa-solid fa-wand-sparkles"></i> Tag Auto-Normalizer
+                        </button>
+                        <button id="menuFollowedFeedBtn" class="dropdown-item">
+                            <i class="fa-solid fa-heart-pulse"></i> Followed Creators Feed
                         </button>
                         <button id="bulkAutoLinkBtn" class="dropdown-item">
                             <i class="fa-solid fa-link"></i> Auto-Link Characters
@@ -1076,7 +1085,7 @@ https://jannyai.com/characters/uuid_slug
                 <div id="importSourceLocal" class="import-source-panel hidden">
                     <p>Select or drag &amp; drop character card PNG files, or a Character Library bundle (.zip):</p>
                     <div id="importDropZone" class="import-drop-zone">
-                        <input type="file" id="importFileInput" multiple accept=".png,.zip" class="import-file-input">
+                        <input type="file" id="importFileInput" multiple accept=".png,.zip,.charx" class="import-file-input">
                         <div class="import-drop-placeholder" id="importDropPlaceholder">
                             <i class="fa-solid fa-cloud-arrow-up"></i>
                             <span>Drag &amp; drop PNG or bundle files here</span>
@@ -2859,6 +2868,7 @@ https://jannyai.com/characters/uuid_slug
                                         <label>Browser:</label>
                                         <select id="settingsJanitoraiBrowserMode" class="glass-select" title="Browser source">
                                             <option value="managed">Run one for me (recommended)</option>
+                                            <option value="bridge">Userscript Bridge (No Headless Chrome)</option>
                                             <option value="endpoint">Use my own browser endpoint</option>
                                         </select>
                                     </div>
@@ -3880,8 +3890,8 @@ https://jannyai.com/characters/uuid_slug
     <div id="toastContainer" class="toast-container"></div>
 
     <!-- Scripts -->
-    <script src="library.js?v=207"></script>
-    <script type="module" src="../modules/module-loader.js?v=57"></script>
+    <script src="library.js?v=208"></script>
+    <script type="module" src="../modules/module-loader.js?v=58"></script>
     <script src="library-mobile.js?v=27"></script>
 </body>
 </html>

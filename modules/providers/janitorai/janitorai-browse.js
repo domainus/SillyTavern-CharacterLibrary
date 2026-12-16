@@ -2,6 +2,7 @@
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
 import { janitoraiSessionStatus } from '../janitor-session.js';
+import { initJanitorBridge, isJanitorBridgeAvailable } from '../janitor-bridge.js';
 import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, renderBrowseError, buildProviderNotice, copyTextToClipboard } from '../provider-utils.js';
 import {
     HAMPTER_MODES,
@@ -22,6 +23,7 @@ import {
     extractCharacterBookFromScripts,
     hasBrowserEndpoint,
     getBrowserMode,
+    isUsingBridgeMode,
     getBrowserEndpoint,
     extractViaBrowser,
     recoverViaBrowser,
@@ -329,7 +331,7 @@ function renderQueueBanner(grid, err, waitMinutes, { expired = false } = {}) {
             ? `JanitorAI's waiting room is still up after ${elapsedMin} minutes, so automatic checking stopped. Press Retry to check again (it re-enters the queue).`
             : `JanitorAI put visitors in a waiting room (high load or maintenance). Character Library is holding your place in the queue and checks every 20 seconds; the grid loads by itself the moment you are through.${est}${waited}${stalled}`,
         view: jaMode,
-        flags: { mode: jaContentMode, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', hasEndpoint: !!getBrowserEndpoint() },
+        flags: { mode: jaContentMode, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', bridgeMode: isUsingBridgeMode(), hasEndpoint: !!getBrowserEndpoint() },
         retry: () => loadCharacters(false),
     });
 }
@@ -532,9 +534,15 @@ function handleLoadError(err, append, grid) {
     }
     if (code === 'HAMPTER_BLOCKED' && append) {
         jaCurrentPage = Math.max(1, jaCurrentPage - 1);
-        showToast(err?.browserError
-            ? 'The browser endpoint did not answer, so this page could not load. Check it under Settings > Online > JanitorAI and press Test.'
-            : 'Cloudflare blocked this page load. Check the browser under Settings > Online > JanitorAI: press Test there to see what is failing.', 'warning', 6000);
+        if (isUsingBridgeMode()) {
+            showToast(isJanitorBridgeAvailable()
+                ? 'Cloudflare blocked this page load through the userscript bridge. Open janitorai.com in a tab to refresh clearance, then try again.'
+                : 'JanitorAI Userscript Bridge is not connected. Install/enable extras/cl-janitor-bridge.user.js in Tampermonkey or Violentmonkey and reload.', 'warning', 7000);
+        } else {
+            showToast(err?.browserError
+                ? 'The browser endpoint did not answer, so this page could not load. Check it under Settings > Online > JanitorAI and press Test.'
+                : 'Cloudflare blocked this page load. Check the browser under Settings > Online > JanitorAI: press Test there to see what is failing.', 'warning', 6000);
+        }
         return;
     }
 
@@ -558,19 +566,30 @@ function handleLoadError(err, append, grid) {
         }
         // Surface the browser-endpoint failure, not the direct-leg fallback's Cloudflare 403.
         const endpointDown = !!err?.browserError;
-        const noBrowser = code === 'HAMPTER_BLOCKED' && !hasBrowserEndpoint();
+        const bridgeMode = isUsingBridgeMode();
+        const bridgeReady = isJanitorBridgeAvailable();
+        const bridgeBlocked = code === 'HAMPTER_BLOCKED' && bridgeMode;
+        const noBrowser = code === 'HAMPTER_BLOCKED' && !hasBrowserEndpoint() && !bridgeMode;
         renderBrowseError(grid, {
             provider: 'janitorai',
             error: err,
-            title: endpointDown ? 'Could not reach the browser' : (noBrowser ? 'JanitorAI needs a browser' : undefined),
+            title: endpointDown
+                ? 'Could not reach the browser'
+                : bridgeBlocked
+                    ? (bridgeReady ? 'Cloudflare challenged the userscript bridge' : 'JanitorAI userscript bridge not connected')
+                    : (noBrowser ? 'JanitorAI needs a browser' : undefined),
             message: endpointDown
                 ? `The browser endpoint in Settings did not answer (${err.browserError}), so this fell back to a direct request, which Cloudflare refused. Start the built-in browser or fix the endpoint, then press Test.`
-                : noBrowser
-                    ? 'Cloudflare refuses every request that is not a real browser. Start the built-in browser under Settings > Online > JanitorAI, or point Character Library at one you run yourself.'
-                    : `Load failed: ${err.message}`,
+                : bridgeBlocked
+                    ? (bridgeReady
+                        ? 'Cloudflare challenged this request through the Userscript Bridge. Open janitorai.com in another browser tab to refresh your clearance cookie, then press Retry.'
+                        : 'Userscript Bridge mode is active (no headless Chrome required), but the companion userscript (extras/cl-janitor-bridge.user.js) did not respond. Install or enable it in Tampermonkey/Violentmonkey and reload this page.')
+                    : noBrowser
+                        ? 'Cloudflare refuses every request that is not a real browser. Start the built-in browser under Settings > Online > JanitorAI, switch to Userscript Bridge mode, or point Character Library at one you run yourself.'
+                        : `Load failed: ${err.message}`,
             view: jaMode,
-            flags: { mode: jaContentMode, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', hasEndpoint: !!getBrowserEndpoint() },
-            help: (endpointDown || noBrowser)
+            flags: { mode: jaContentMode, following: jaMode === 'following', managedBrowser: getBrowserMode() === 'managed', bridgeMode, bridgeReady, hasEndpoint: !!getBrowserEndpoint() },
+            help: (endpointDown || noBrowser || bridgeBlocked)
                 ? { label: 'How the JanitorAI browser works', section: 'providers', anchor: 'helpJanitorai' }
                 : undefined,
             retry: () => loadCharacters(false),
@@ -766,6 +785,7 @@ function setHiddenNotice(tokens, noProxy = false) {
     }
     const size = tokens ? ` (~${formatNumber(tokens)} tokens)` : '';
     const configured = hasBrowserEndpoint();
+    const bridgeMode = isUsingBridgeMode();
     el.style.display = '';
     // No proxy means the prompt capture has nothing to read: asking the site's own model to repeat
     // its context is all that is left (model output), so it reads as an error rather than the amber
@@ -776,7 +796,9 @@ function setHiddenNotice(tokens, noProxy = false) {
             title: `Locked definition, no proxy${size}.`,
             message: configured
                 ? 'The creator turned off proxy access, so it cannot be extracted normally. Character Library can ask the JanitorAI model to repeat it, which usually works but is not guaranteed to be exact.'
-                : 'The creator turned off proxy access. Set up a browser in Settings to try recovering it anyway.',
+                : bridgeMode
+                    ? 'The creator turned off proxy access. Userscript Bridge mode only fetches public definitions — switch to a browser endpoint in Settings to try recovering this hidden definition.'
+                    : 'The creator turned off proxy access. Set up a browser in Settings to try recovering it anyway.',
             actions: configured ? [{ key: 'tryanyway', label: 'Try anyway', icon: 'fa-solid fa-wand-magic-sparkles' }] : [],
         });
         return;
@@ -787,7 +809,9 @@ function setHiddenNotice(tokens, noProxy = false) {
         title: `Hidden definition${size}.`,
         message: configured
             ? 'Importing extracts it first, so it takes longer than usual. Or use the button to preview it now.'
-            : 'Set up a browser in Settings to extract it. Importing now gets you no definition and no greetings.',
+            : bridgeMode
+                ? 'Userscript Bridge mode handles public cards without headless Chrome, but recovering hidden definitions requires Managed or External Browser mode in Settings. Importing now gets you no definition and no greetings.'
+                : 'Set up a browser in Settings to extract it. Importing now gets you no definition and no greetings.',
         actions: configured ? [{ key: 'recover', label: 'Extract now', icon: 'fa-solid fa-unlock' }] : [],
     });
 }
@@ -991,7 +1015,11 @@ async function fetchAndPopulateDetails(hit, token) {
                             ? `${escapeHtml(failClassified)}.`
                             : failBrowserError
                                 ? 'The browser endpoint did not answer, so the definition could not be fetched. Check it under Settings > Online > JanitorAI and press Test.'
-                                : 'Cloudflare blocked the definition fetch. Check the browser under Settings > Online > JanitorAI: press Test there to see what is failing.';
+                                : isUsingBridgeMode()
+                                    ? (isJanitorBridgeAvailable()
+                                        ? 'Cloudflare blocked the definition fetch through the Userscript Bridge. Open janitorai.com in a browser tab to refresh clearance, then reopen this character.'
+                                        : 'Userscript Bridge is not connected. Install/enable extras/cl-janitor-bridge.user.js in Tampermonkey or Violentmonkey and reload.')
+                                    : 'Cloudflare blocked the definition fetch. Check the browser under Settings > Online > JanitorAI: press Test there to see what is failing.';
                 descEl.innerHTML = `<em style="color: var(--text-secondary, #888)">${msg}${limited ? '' : ' Importing uses the same request, so it will not work until this does.'}</em>`;
             }
             hideSections(['janitoraiCharScenarioSection', 'janitoraiCharFirstMsgSection', 'janitoraiCharExamplesSection', 'janitoraiCharLorebookSection']);
@@ -1824,7 +1852,9 @@ async function toggleCreatorFollow() {
             showToast('Add your JanitorAI session in Settings to follow creators.', 'warning', 7000);
         } else if (code === 'HAMPTER_BLOCKED' && !hasBrowserEndpoint()) {
             // Without a browser the write hits the Cloudflare-blocked direct leg; name the fix.
-            showToast('Following needs the browser under Settings > Online > JanitorAI. Start it there, or follow on janitorai.com.', 'warning', 9000);
+            showToast(isUsingBridgeMode()
+                ? 'Userscript Bridge mode is read-only for follows. Follow this creator directly on janitorai.com, or use a browser endpoint in Settings.'
+                : 'Following needs the browser under Settings > Online > JanitorAI. Start it there, or follow on janitorai.com.', 'warning', 9000);
         } else {
             showToast(`Could not update follow: ${e.message}`, 'error', 7000);
         }
@@ -2877,6 +2907,7 @@ class JanitoraiBrowseView extends BrowseView {
     }
 
     activate(container, options = {}) {
+        initJanitorBridge();
         if (options.domRecreated) {
             jaCurrentSearch = '';
             jaCreatorFilter = null;

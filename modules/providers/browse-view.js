@@ -9,7 +9,14 @@ import {
     discoverCompanionLorebooks,
     importCompanionLorebookAndLink,
 } from './online-lorebooks.js';
-import { applyAntiSlopToContainer } from './anti-slop-filter.js';
+import {
+    applyAntiSlopToContainer,
+    assessCardDeepQuality,
+    renderDeepQualityBannerHtml,
+    blockCreator,
+    isCreatorBlocked,
+    unblockCreator,
+} from './anti-slop-filter.js';
 import { CHUB_API_BASE, getChubHeaders, extractNodes } from './chub/chub-api.js';
 import { BOTBOORU_BASE, fetchBotbooruUser } from './botbooru/botbooru-api.js';
 import { fetchCharactersByOwner, getCharacterPageUrl } from './pygmalion/pygmalion-api.js';
@@ -2280,6 +2287,16 @@ export class BrowseView {
                 identifier = key;
                 raw = { fullPath: key, name };
                 break;
+            case 'risurealm':
+                key = ds.risuId || ds.id || '';
+                identifier = key;
+                raw = { id: key, name };
+                break;
+            case 'aicharactercards':
+                key = ds.aiccId || ds.id || '';
+                identifier = key;
+                raw = { id: key, name };
+                break;
             case 'datacat': {
                 key = ds.datacatId || '';
                 identifier = key;
@@ -2689,6 +2706,75 @@ export class BrowseView {
                     });
                     controls.insertBefore(loreBtn, primaryBtn);
                 }
+
+                // 1-click Block Creator button inside preview modals (feeds directly into Anti-Slop)
+                if (!controls.querySelector('.browse-modal-block-creator-btn')) {
+                    const blockBtn = document.createElement('button');
+                    blockBtn.type = 'button';
+                    blockBtn.className = 'action-btn secondary browse-modal-block-creator-btn';
+                    blockBtn.title = 'Block or unblock this creator in Anti-Slop filter';
+                    blockBtn.innerHTML = '<i class="fa-solid fa-user-slash"></i>';
+                    blockBtn.addEventListener('click', () => {
+                        const creatorEl = modalEl.querySelector('.browse-char-meta a, .browse-char-meta strong, [id$="Creator"]');
+                        const creatorName = (creatorEl?.textContent || this._lastClickedCardDesc?.creator || '').trim().replace(/^@/, '');
+                        if (!creatorName || /^creator$/i.test(creatorName)) {
+                            CoreAPI.showToast?.('Could not determine creator name for this card', 'info');
+                            return;
+                        }
+                        if (isCreatorBlocked(creatorName)) {
+                            unblockCreator(creatorName);
+                            blockBtn.classList.remove('active');
+                            CoreAPI.showToast?.(`Unblocked creator "${creatorName}"`, 'info');
+                        } else {
+                            blockCreator(creatorName);
+                            blockBtn.classList.add('active');
+                            CoreAPI.showToast?.(`Blocked creator "${creatorName}" in Anti-Slop`, 'warning');
+                        }
+                    });
+                    controls.insertBefore(blockBtn, bgBtn);
+                }
+            }
+
+            // Deep Card Quality Assessment banner (auto-updates whenever a preview modal opens)
+            const bodyEl = modalEl?.querySelector('.browse-char-body');
+            if (modalEl && bodyEl && !modalEl.dataset.deepQualityWired) {
+                modalEl.dataset.deepQualityWired = '1';
+                const updateDeepQuality = () => {
+                    if (modalEl.classList.contains('hidden')) return;
+                    const readText = (sel) => (modalEl.querySelector(sel)?.textContent || '').trim();
+                    const descText = readText('[id$="Description"], [id$="Personality"], [id$="Definition"]');
+                    const firstMesText = readText('[id$="FirstMsg"], [id$="FirstMessage"], .first-message-preview');
+                    const notesText = readText('[id$="CreatorNotes"]');
+                    const scenarioText = readText('[id$="Scenario"]');
+                    const creatorText = (modalEl.querySelector('.browse-char-meta a, [id$="Creator"]')?.textContent || '').trim();
+                    const blockBtn = modalEl.querySelector('.browse-modal-block-creator-btn');
+                    if (blockBtn && creatorText) {
+                        blockBtn.classList.toggle('active', isCreatorBlocked(creatorText.replace(/^@/, '')));
+                    }
+                    // Only render once real definition or first_mes has loaded
+                    if (!descText && !firstMesText && !notesText) return;
+                    const res = assessCardDeepQuality({
+                        name: readText('[id$="CharName"], h2'),
+                        description: descText,
+                        first_mes: firstMesText,
+                        scenario: scenarioText,
+                        creator_notes: notesText,
+                    });
+                    let slot = bodyEl.querySelector('.cl-deep-quality-slot');
+                    if (!slot) {
+                        slot = document.createElement('div');
+                        slot.className = 'cl-deep-quality-slot';
+                        bodyEl.insertBefore(slot, bodyEl.firstChild);
+                    }
+                    slot.innerHTML = renderDeepQualityBannerHtml(res);
+                };
+                let dqTimer = null;
+                const scheduleDq = () => {
+                    clearTimeout(dqTimer);
+                    dqTimer = setTimeout(updateDeepQuality, 320);
+                };
+                new MutationObserver(scheduleDq).observe(modalEl, { attributes: true, attributeFilter: ['class'] });
+                new MutationObserver(scheduleDq).observe(bodyEl, { childList: true, subtree: true, characterData: true });
             }
         }
     }

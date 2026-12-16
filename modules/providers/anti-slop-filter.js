@@ -35,6 +35,7 @@ export const DEFAULT_ANTI_SLOP_CONFIG = {
     hideLocked: false,
     showBadges: false,
     customBlocklist: '',
+    blockedCreators: '',
 };
 
 // Low-effort / placeholder titles
@@ -100,6 +101,79 @@ function parseBlocklist(raw) {
         .filter(s => s.length >= 2);
 }
 
+function normalizeCreatorHandle(raw) {
+    return String(raw || '').trim().replace(/^@+/, '').trim();
+}
+
+function parseBlockedCreatorsList(raw) {
+    if (!raw) return [];
+    const list = Array.isArray(raw) ? raw : String(raw).split(/[,\n]+/);
+    const seen = new Set();
+    const out = [];
+    for (const entry of list) {
+        const clean = normalizeCreatorHandle(entry);
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+    }
+    return out;
+}
+
+/**
+ * Return the list of blocked creator handles from config (or persisted Anti-Slop settings).
+ * @param {Object} [config]
+ * @returns {string[]}
+ */
+export function getBlockedCreators(config) {
+    const raw = config !== undefined ? config?.blockedCreators : getAntiSlopConfig().blockedCreators;
+    return parseBlockedCreatorsList(raw);
+}
+
+/**
+ * Check whether a creator handle is on the blocked creators list (case-insensitive exact match).
+ * @param {string} name
+ * @param {Object} [config]
+ * @returns {boolean}
+ */
+export function isCreatorBlocked(name, config) {
+    const key = normalizeCreatorHandle(name).toLowerCase();
+    if (!key) return false;
+    return getBlockedCreators(config).some(c => c.toLowerCase() === key);
+}
+
+/**
+ * Add a creator handle to the persistent Anti-Slop creator blocklist.
+ * @param {string} name
+ * @returns {boolean} true if added, false if empty or already blocked
+ */
+export function blockCreator(name) {
+    const clean = normalizeCreatorHandle(name);
+    if (!clean) return false;
+    const current = getBlockedCreators();
+    const key = clean.toLowerCase();
+    if (current.some(c => c.toLowerCase() === key)) return false;
+    const updated = [...current, clean];
+    setAntiSlopConfig({ blockedCreators: updated.join(', ') });
+    return true;
+}
+
+/**
+ * Remove a creator handle from the persistent Anti-Slop creator blocklist.
+ * @param {string} name
+ * @returns {boolean} true if removed
+ */
+export function unblockCreator(name) {
+    const key = normalizeCreatorHandle(name).toLowerCase();
+    if (!key) return false;
+    const current = getBlockedCreators();
+    const next = current.filter(c => c.toLowerCase() !== key);
+    if (next.length === current.length) return false;
+    setAntiSlopConfig({ blockedCreators: next.join(', ') });
+    return true;
+}
+
 /**
  * Assess a character card's quality on a 0–100 scale and return whether it should
  * be flagged as low-quality / slop along with human-readable reasons.
@@ -150,6 +224,12 @@ export function assessCardQuality(card = {}, config = DEFAULT_ANTI_SLOP_CONFIG) 
     const ratingCount = Number(card.ratingCount) || 0;
     const downloads = Number(card.downloads) || 0;
     const likes = Number(card.likes) || 0;
+
+    // 0. Blocked creator exact match (case-insensitive)
+    if (creator && isCreatorBlocked(creator, cfg)) {
+        score -= 70;
+        reasons.push(`Blocked creator: "${creator}"`);
+    }
 
     // 1. Custom blocklist (always flags immediately)
     const blockTerms = parseBlocklist(cfg.customBlocklist);
@@ -303,6 +383,304 @@ export function assessCardQuality(card = {}, config = DEFAULT_ANTI_SLOP_CONFIG) 
         bonuses,
         exempt: false,
     };
+}
+
+// ========================================
+// DEEP CARD DEFINITION QUALITY CHECK (ZERO-DOM)
+// ========================================
+
+const PROMPT_INJECTION_PATTERNS = [
+    /\bignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?\b/i,
+    /\bdisregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|prompts?|rules?)\b/i,
+    /\b(?:override|bypass)\s+(?:all\s+)?(?:safety|system)\s+(?:instructions?|prompts?|filters?)\b/i,
+    /\bsystem\s+override\s*:/i,
+    /\byou\s+are\s+now\s+(?:in\s+)?(?:developer|dan|jailbreak|unrestricted)\s+mode\b/i,
+];
+
+const AD_SPAM_PATTERNS = [
+    /\bjoin\s+my\s+discord\b/i,
+    /discord\.gg\/[a-z0-9-]+/i,
+    /patreon\.com\/[^\s]+/i,
+    /ko-fi\.com\/[^\s]+/i,
+    /buymeacoffee\.com\/[^\s]+/i,
+    /subscribestar\.[a-z]+\/[^\s]+/i,
+];
+
+const DEEP_SLOP_PHRASE_PATTERNS = [
+    ...SLOP_PHRASE_PATTERNS,
+    /\bcouldn'?t\s+help\s+but\b/i,
+    /\beyes?\s+darkened\s+with\b/i,
+    /\ba\s+mix\s+of\s+\w+\s+and\s+\w+\b/i,
+    /\btowering\s+over\s+(?:you|\{\{user\}\})\b/i,
+    /\bpins?\s+(?:you|\{\{user\}\})\s+against\s+(?:the\s+)?wall\b/i,
+    /\bbarely\s+above\s+a\s+whisper\b/i,
+    /\bdangerous\s+glint\b/i,
+    /\bozone\s+and\b/i,
+    /\bunspoken\s+promise\b/i,
+    /\bbreath\s+hitch(?:ed|es|ing)?\b/i,
+    /\bsending\s+(?:a\s+)?(?:jolt|shiver|wave)\b/i,
+    /\bclaim\s+what'?s\s+(?:his|hers|mine)\b/i,
+    /\bmine\.\s*all\s+mine\b/i,
+    /\bpossessive\s+(?:grip|growl|smirk)\b/i,
+    /\bhusky\s+voice\b/i,
+    /\bchuckl(?:ed|es|ing)\s+darkly\b/i,
+    /\bpang\s+of\s+(?:guilt|jealousy|regret|longing)\b/i,
+];
+
+function detectRepetitiveSentenceLoop(text) {
+    if (!text || text.length < 90) return false;
+    const chunks = String(text)
+        .split(/(?:[.!?]+|\n+)/)
+        .map(s => s.replace(/\s+/g, ' ').trim().toLowerCase())
+        .filter(s => s.length >= 20);
+
+    if (chunks.length >= 3) {
+        const counts = new Map();
+        for (const chunk of chunks) {
+            const next = (counts.get(chunk) || 0) + 1;
+            if (next >= 3) return true;
+            counts.set(chunk, next);
+        }
+        if (chunks.length >= 4) {
+            const dupRatio = (chunks.length - counts.size) / chunks.length;
+            if (dupRatio >= 0.4) return true;
+        }
+    }
+
+    // Also catch repeated 6-word loops inside a single run-on paragraph
+    const words = String(text).toLowerCase().replace(/[^\p{L}\p{N}\s']/gu, ' ').split(/\s+/).filter(Boolean);
+    if (words.length >= 24) {
+        const ngramCounts = new Map();
+        for (let i = 0; i <= words.length - 6; i++) {
+            const gram = words.slice(i, i + 6).join(' ');
+            const next = (ngramCounts.get(gram) || 0) + 1;
+            if (next >= 3) return true;
+            ngramCounts.set(gram, next);
+        }
+    }
+    return false;
+}
+
+function countCharacterBookEntries(book) {
+    if (!book || typeof book !== 'object') return 0;
+    const entries = book.entries;
+    if (Array.isArray(entries)) return entries.filter(Boolean).length;
+    if (entries && typeof entries === 'object') return Object.keys(entries).length;
+    return 0;
+}
+
+/**
+ * Inspect a full V2/V3 character card definition (on preview or pre-import)
+ * and return deep structural quality diagnostics.
+ *
+ * @param {Object} cardData - V2 wrapper `{ spec, data }` or flat card fields object
+ * @param {Object} [config]
+ * @returns {{ score: number, grade: 'high'|'ok'|'low'|'slop', verdict: string, issues: string[], strengths: string[] }}
+ */
+export function assessCardDeepQuality(cardData = {}, config = DEFAULT_ANTI_SLOP_CONFIG) {
+    const cfg = { ...DEFAULT_ANTI_SLOP_CONFIG, ...(config || {}) };
+    const d = (cardData && typeof cardData === 'object' && cardData.data && typeof cardData.data === 'object')
+        ? cardData.data
+        : (cardData && typeof cardData === 'object' ? cardData : {});
+
+    const description = String(d.description || '').trim();
+    const personality = String(d.personality || '').trim();
+    const scenario = String(d.scenario || '').trim();
+    const firstMes = String(d.first_mes || '').trim();
+    const mesExample = String(d.mes_example || '').trim();
+    const creatorNotes = String(d.creator_notes || '').trim();
+    const creator = String(d.creator || '').trim();
+    const altGreetings = Array.isArray(d.alternate_greetings)
+        ? d.alternate_greetings.map(g => String(g || '').trim()).filter(Boolean)
+        : [];
+    const loreEntryCount = countCharacterBookEntries(d.character_book);
+
+    let score = 74;
+    const issues = [];
+    const strengths = [];
+
+    // 1. Blocked creator
+    if (creator && isCreatorBlocked(creator, cfg)) {
+        score -= 50;
+        issues.push(`Blocked creator: "${creator}"`);
+    }
+
+    // 2. First message (greeting)
+    if (!firstMes) {
+        score -= 28;
+        issues.push('Empty first message (missing greeting)');
+    } else if (firstMes.length < 80) {
+        score -= 18;
+        issues.push(`Very short first message (${firstMes.length} chars)`);
+    } else if (firstMes.length >= 250) {
+        score += 8;
+        strengths.push('Substantial opening greeting');
+    }
+
+    // 3. Description / core definition
+    const defLength = description.length + personality.length;
+    if (!description) {
+        if (personality.length >= 100) {
+            score -= 10;
+            issues.push('Empty description field (definition only in personality)');
+        } else {
+            score -= 30;
+            issues.push('Empty character description');
+        }
+    } else if (description.length < 100) {
+        score -= 20;
+        issues.push(`Very short description (${description.length} chars)`);
+    } else if (description.length >= 400 || defLength >= 500) {
+        score += 8;
+        strengths.push('Detailed character description');
+    }
+
+    // 4. {{char}} / {{user}} formatting in long definitions
+    const combinedDef = [description, personality, scenario].filter(Boolean).join('\n');
+    const allPromptText = [description, personality, scenario, firstMes, mesExample].filter(Boolean).join('\n');
+    const hasMacros = /\{\{(?:char|user)\}\}/i.test(allPromptText);
+    if (combinedDef.length >= 500 && !hasMacros) {
+        score -= 8;
+        issues.push('Missing {{char}}/{{user}} placeholders in long definition');
+    } else if (hasMacros) {
+        score += 4;
+        strengths.push('Uses {{char}}/{{user}} formatting');
+    }
+
+    // 5. Repetitive / copy-paste sentence loops in first_mes or description
+    const firstMesLoop = detectRepetitiveSentenceLoop(firstMes);
+    const descLoop = detectRepetitiveSentenceLoop(description);
+    if (firstMesLoop || descLoop) {
+        score -= 24;
+        const where = firstMesLoop && descLoop
+            ? 'first message and description'
+            : (firstMesLoop ? 'first message' : 'description');
+        issues.push(`Repetitive / copy-paste sentence loop in ${where}`);
+    }
+
+    // 6. Suspicious prompt-injection and ad/spam patterns
+    const fullScanText = [description, personality, scenario, firstMes, mesExample, creatorNotes].filter(Boolean).join('\n');
+    const hasInjection = PROMPT_INJECTION_PATTERNS.some(re => re.test(fullScanText));
+    if (hasInjection) {
+        score -= 32;
+        issues.push('Suspicious prompt-injection pattern detected');
+    }
+
+    const promptAdSpam = AD_SPAM_PATTERNS.some(re => re.test(`${description}\n${firstMes}`));
+    const anyAdSpam = promptAdSpam || AD_SPAM_PATTERNS.some(re => re.test(creatorNotes));
+    if (anyAdSpam && defLength < 250) {
+        score -= 30;
+        issues.push('Promotional / ad-only card with minimal definition');
+    } else if (promptAdSpam) {
+        score -= 14;
+        issues.push('Promotional / spam link inside character prompt');
+    }
+
+    // 7. Classic AI-slop phrase density in first_mes
+    if (firstMes) {
+        let slopHits = 0;
+        for (const re of DEEP_SLOP_PHRASE_PATTERNS) {
+            if (re.test(firstMes)) slopHits++;
+        }
+        if (slopHits >= 3 || (slopHits >= 2 && firstMes.length < 1200)) {
+            score -= Math.min(26, 10 + slopHits * 5);
+            issues.push(`High AI-slop cliché density in first message (${slopHits} hits)`);
+        } else if (slopHits === 2) {
+            score -= 10;
+            issues.push('AI-slop cliché phrasing in first message');
+        }
+    }
+
+    // 8. Rich structural strengths
+    if (scenario.length >= 60) {
+        score += 5;
+        strengths.push('Defined scenario');
+    }
+    if (mesExample.length >= 80) {
+        score += 6;
+        strengths.push('Includes example dialogue');
+    }
+    if (altGreetings.length > 0) {
+        score += 6;
+        strengths.push(`${altGreetings.length} alternate greeting${altGreetings.length === 1 ? '' : 's'}`);
+    }
+    if (loreEntryCount > 0) {
+        score += 8;
+        strengths.push(`Embedded lorebook (${loreEntryCount} ${loreEntryCount === 1 ? 'entry' : 'entries'})`);
+    }
+    if (creatorNotes.length >= 40 && !(anyAdSpam && defLength < 250)) {
+        score += 3;
+        strengths.push('Includes creator notes');
+    }
+
+    const clamped = Math.max(0, Math.min(100, Math.round(score)));
+    const preset = ANTI_SLOP_PRESETS[cfg.strictness] || ANTI_SLOP_PRESETS.balanced;
+    const threshold = preset.threshold;
+    const grade = clamped >= 75 ? 'high' : (clamped >= threshold ? 'ok' : (clamped >= 30 ? 'low' : 'slop'));
+    const verdict = grade === 'high'
+        ? 'High Quality'
+        : grade === 'ok'
+            ? 'Looks Good'
+            : grade === 'low'
+                ? 'Needs Review'
+                : 'Low Quality / Potential Slop';
+
+    return {
+        score: clamped,
+        grade,
+        verdict,
+        issues,
+        strengths,
+    };
+}
+
+/**
+ * Render a clean, self-contained quality diagnostics banner suitable for
+ * injection inside any online character preview modal.
+ *
+ * @param {{ score: number, grade: string, verdict: string, issues?: string[], strengths?: string[] }|null} deepResult
+ * @returns {string}
+ */
+export function renderDeepQualityBannerHtml(deepResult) {
+    if (!deepResult || typeof deepResult !== 'object') return '';
+    const score = Number.isFinite(Number(deepResult.score)) ? Math.round(Number(deepResult.score)) : 0;
+    const grade = ['high', 'ok', 'low', 'slop'].includes(deepResult.grade) ? deepResult.grade : 'ok';
+    const verdict = String(deepResult.verdict || '');
+    const issues = Array.isArray(deepResult.issues) ? deepResult.issues : [];
+    const strengths = Array.isArray(deepResult.strengths) ? deepResult.strengths : [];
+
+    const palette = {
+        high: { border: 'rgba(74, 222, 128, 0.42)', bg: 'rgba(22, 163, 74, 0.14)', accent: '#4ade80', icon: 'fa-solid fa-circle-check' },
+        ok:   { border: 'rgba(96, 165, 250, 0.38)', bg: 'rgba(59, 130, 246, 0.12)', accent: '#60a5fa', icon: 'fa-solid fa-shield-halved' },
+        low:  { border: 'rgba(251, 191, 36, 0.48)', bg: 'rgba(245, 158, 11, 0.14)', accent: '#fbbf24', icon: 'fa-solid fa-triangle-exclamation' },
+        slop: { border: 'rgba(248, 113, 113, 0.5)', bg: 'rgba(239, 68, 68, 0.15)', accent: '#f87171', icon: 'fa-solid fa-shield-virus' },
+    }[grade];
+
+    const issuesHtml = issues.length
+        ? `<div class="cl-dq-chips cl-dq-issues" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:7px;">${
+            issues.map(i => `<span class="cl-dq-chip issue" style="display:inline-flex;align-items:center;gap:4px;font-size:0.75rem;padding:2px 8px;border-radius:999px;background:rgba(239,68,68,0.16);border:1px solid rgba(248,113,113,0.35);color:#fecaca;"><i class="fa-solid fa-exclamation-circle"></i>${esc(i)}</span>`).join('')
+        }</div>`
+        : '';
+
+    const strengthsHtml = strengths.length
+        ? `<div class="cl-dq-chips cl-dq-strengths" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">${
+            strengths.slice(0, 5).map(s => `<span class="cl-dq-chip strength" style="display:inline-flex;align-items:center;gap:4px;font-size:0.75rem;padding:2px 8px;border-radius:999px;background:rgba(34,197,94,0.14);border:1px solid rgba(74,222,128,0.3);color:#bbf7d0;"><i class="fa-solid fa-check"></i>${esc(s)}</span>`).join('')
+        }</div>`
+        : '';
+
+    return `
+        <div class="cl-deep-quality-banner grade-${esc(grade)}" style="margin:10px 0;padding:10px 12px;border-radius:10px;border:1px solid ${palette.border};background:${palette.bg};">
+            <div class="cl-dq-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <span style="display:inline-flex;align-items:center;gap:7px;font-weight:600;font-size:0.86rem;color:${palette.accent};">
+                    <i class="${palette.icon}"></i>
+                    <span>Deep Quality Check: ${esc(verdict)}</span>
+                </span>
+                <span class="cl-dq-score" style="font-size:0.78rem;font-weight:700;padding:2px 9px;border-radius:999px;background:rgba(0,0,0,0.32);border:1px solid ${palette.border};color:${palette.accent};">${score}/100</span>
+            </div>
+            ${issuesHtml}
+            ${strengthsHtml}
+        </div>
+    `.trim();
 }
 
 // ========================================
@@ -601,6 +979,10 @@ export function toggleAntiSlopPopover(anchorBtn) {
             <label class="antislop-pop-label" for="antiSlopCustomBlockInput">Extra blocked words (comma-separated)</label>
             <input type="text" id="antiSlopCustomBlockInput" class="cl-input antislop-pop-input" placeholder="e.g. mafia, shitpost, test..." value="${esc(cfg.customBlocklist || '')}">
         </div>
+        <div class="antislop-pop-section">
+            <label class="antislop-pop-label" for="antiSlopBlockedCreatorsInput">Blocked creators (comma-separated)</label>
+            <input type="text" id="antiSlopBlockedCreatorsInput" class="cl-input antislop-pop-input" placeholder="e.g. spammer1, badbotmaker..." value="${esc(cfg.blockedCreators || '')}">
+        </div>
         <div class="antislop-pop-footer">
             <span class="antislop-pop-stats" id="antiSlopPopStats">
                 ${_lastStats.total > 0 ? `${_lastStats.flagged} of ${_lastStats.total} cards flagged` : 'Active on all 11 online sites + Search All'}
@@ -660,6 +1042,15 @@ export function toggleAntiSlopPopover(anchorBtn) {
             refreshPop();
         }, 250);
     });
+    let creatorBlockTimer = null;
+    document.getElementById('antiSlopBlockedCreatorsInput')?.addEventListener('input', (e) => {
+        clearTimeout(creatorBlockTimer);
+        const val = e.target.value;
+        creatorBlockTimer = setTimeout(() => {
+            setAntiSlopConfig({ blockedCreators: val });
+            refreshPop();
+        }, 250);
+    });
     document.getElementById('antiSlopRevealBtn')?.addEventListener('click', () => {
         const revealed = toggleAntiSlopRevealTemp();
         const rBtn = document.getElementById('antiSlopRevealBtn');
@@ -690,6 +1081,12 @@ if (typeof window !== 'undefined') {
         getConfig: getAntiSlopConfig,
         setConfig: setAntiSlopConfig,
         assessCardQuality,
+        assessCardDeepQuality,
+        renderDeepQualityBannerHtml,
+        blockCreator,
+        unblockCreator,
+        isCreatorBlocked,
+        getBlockedCreators,
         reapply: reapplyAntiSlopActiveGrids,
     };
 }

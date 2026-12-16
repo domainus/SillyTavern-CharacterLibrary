@@ -2,6 +2,7 @@
 
 import { slugify, stripHtml, decodeHtmlEntities, CL_HELPER_PLUGIN_BASE, classifyErrorPage } from '../provider-utils.js';
 import { getValidJanitoraiToken, janitoraiForceRefresh } from '../janitor-session.js';
+import { initJanitorBridge, isJanitorBridgeAvailable, janitorBridgeFetch } from '../janitor-bridge.js';
 import CoreAPI from '../../core-api.js';
 
 export { slugify, stripHtml, decodeHtmlEntities };
@@ -154,23 +155,70 @@ function finishHampter(res, token) {
     }
 }
 
+async function waitForJanitorBridgeReady(signal, timeoutMs = 250) {
+    if (isJanitorBridgeAvailable()) return true;
+    if (typeof window === 'undefined') return false;
+    initJanitorBridge();
+    const deadline = Date.now() + timeoutMs;
+    while (!isJanitorBridgeAvailable() && Date.now() < deadline) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await sleep(25, signal);
+    }
+    return isJanitorBridgeAvailable();
+}
+
 async function hampterAttempt(path, token, signal, wire = {}) {
     const url = `${HAMPTER_API_BASE}${path}`;
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-    // Browser first: it carries the cf_clearance cookie. browserError is kept for the fall-through message.
+    if (typeof window !== 'undefined') initJanitorBridge();
+
+    const method = String(wire.method || 'GET').toUpperCase();
+    const isGetWithoutBody = method === 'GET' && wire.jsonBody === undefined;
+    const bridgeMode = isUsingBridgeMode();
+
+    // Browser endpoint first (when not in Userscript Bridge mode): it carries the cf_clearance cookie.
+    // browserError is kept for the fall-through message.
     let browserError = '';
-    if (hasBrowserEndpoint()) {
+    if (!bridgeMode && hasBrowserEndpoint()) {
         let res = null;
         try { res = await browserFetch(path, token, undefined, wire); } catch (e) { browserError = e?.message || 'unreachable'; res = null; }
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         if (res) return { ok: res.status >= 200 && res.status < 300, status: res.status, body: res.body, retryAfter: res.retryAfter || '' };
     }
 
+    // Userscript Bridge (no headless Chrome): used explicitly in 'bridge' mode, or as an automatic
+    // fallback when the browser endpoint is unavailable/failed, for GET requests without a body.
+    if (isGetWithoutBody) {
+        const bridgeReady = bridgeMode
+            ? await waitForJanitorBridgeReady(signal, 250)
+            : isJanitorBridgeAvailable();
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        if (bridgeReady) {
+            let bridgeRes = null;
+            try {
+                bridgeRes = await janitorBridgeFetch(url, token || '', { allowClearance: true });
+            } catch {
+                bridgeRes = null;
+            }
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            if (bridgeRes) {
+                return {
+                    ok: !!bridgeRes.ok && bridgeRes.status >= 200 && bridgeRes.status < 300,
+                    status: bridgeRes.status || 0,
+                    body: typeof bridgeRes.body === 'string' ? bridgeRes.body : '',
+                    retryAfter: '',
+                    browserError,
+                    viaBridge: true,
+                };
+            }
+        }
+    }
+
     // Deliberately not fetchWithProxy: the /proxy/ leg is server-side and never passes this gate.
     const headers = { 'Accept': 'application/json' };
     if (token) headers['Authorization'] = `Bearer ${token}`;
-    const init = { headers, signal, method: wire.method || 'GET' };
+    const init = { headers, signal, method };
     if (wire.jsonBody !== undefined) {
         headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(wire.jsonBody);
@@ -429,17 +477,29 @@ export async function setJanitoraiFollow(userId, follow) {
 // BROWSER ENDPOINT (hidden-definition recovery)
 // ========================================
 
+export const JANITORAI_BROWSER_MODES = ['managed', 'external', 'bridge'];
+
 export function getBrowserMode() {
-    return CoreAPI.getSetting('janitoraiBrowserMode') || 'managed';
+    const mode = CoreAPI.getSetting('janitoraiBrowserMode') || 'managed';
+    if (mode === 'bridge' || mode === 'external' || mode === 'endpoint' || mode === 'managed') {
+        return mode;
+    }
+    return 'managed';
+}
+
+export function isUsingBridgeMode() {
+    return getBrowserMode() === 'bridge';
 }
 
 export function getBrowserEndpoint() {
     return (CoreAPI.getSetting('janitoraiBrowserEndpoint') || '').trim();
 }
 
-/** Whether a browser is configurable, not whether one is up: managed mode starts it lazily. */
+/** Whether a headless/CDP browser endpoint is configured. Userscript bridge mode intentionally returns false so cl-helper headless Chrome is not invoked. */
 export function hasBrowserEndpoint() {
-    return getBrowserMode() === 'managed' ? true : !!getBrowserEndpoint();
+    const mode = getBrowserMode();
+    if (mode === 'bridge') return false;
+    return mode === 'managed' ? true : !!getBrowserEndpoint();
 }
 
 /** managed:true lets cl-helper own the lazy browser start. */

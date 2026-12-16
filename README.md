@@ -1,19 +1,17 @@
 # SillyTavern Character Library
 
-> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v7.8.0)**
+> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v8.0.0)**
 >
 > Upstream (`Sillyanonymous/SillyTavern-CharacterLibrary`) paused development to build standalone *Project Σ*. This fork continues active development, bug fixes, and feature additions directly for SillyTavern!
 >
-> ### What's New in This Fork (v7.3.0 – v7.8.0)
-> - **Anti-Slop / Low-Quality Bot Filter** — Scores every online card (0–100) across all 11 providers and Multi-Site Search using token counts, placeholder/clickbait titles, lazy/AI-slop taglines, tag spam, community ratings, locked definitions, rich card bonuses (lorebook/alt greetings/gallery), and custom blocklists. Supports **Hide / Dim / Off** modes, **Relaxed / Balanced / Strict** presets, optional `Q:0–100` score badges, and **Peek Hidden** inspection.
-> - **11 Online Character Providers + Proactive Setup Prompts** — ChubAI, CharacterTavern (updated for SvelteKit `/search/cards/__data.json`), Wyvern, Pygmalion, BotBooru, JannyAI, JanitorAI, Saucepan, DataCat, plus **SpicyChat** (Typesense) and **CharaVault** (routed cleanly through `cl-helper` to bypass CORS/CORP/bot-UA restrictions). Providers requiring sign-in, userscript bridge, headless browser, or `cl-helper` (Saucepan, JanitorAI, DataCat, CharaVault) now prompt with direct one-click **Configure in Settings** links when unconfigured.
-> - **Unified Multi-Site Search ("Search All") & Unified Multi-Site Lorebook Search ("All Sites")** — Search characters across all enabled providers or search lorebooks across all 5 lorebook catalogs (**ChubAI, Wyvern, BotBooru, CharaVault, Saucepan**) simultaneously with deduplication, "Also on" badges, inline view mode, native preview modals, and background batch importing.
-> - **Persistent Background Download Queue with Auto-Retry** — Queue individual cards (hover button or modal **Background** / **+ Lore** buttons), multi-selected batches, Multi-Site Search picks, or lorebooks and keep searching/browsing while they download in the background. Automatically retries transient `429`/5xx/network failures with exponential backoff and persists pending/failed jobs across page reloads via `localStorage`.
-> - **One-Click Import Card + Companion Lorebooks** — Automatically discovers attached/linked companion lorebooks on ChubAI, Wyvern, CharaVault, and Saucepan, imports them into SillyTavern World Info in the background, and links them directly to the newly imported character (`extensions.world` + auxiliary `charLore`).
-> - **Fast Parallel Boot & Responsive Wrapping Header** — Online providers load in parallel immediately on startup (~125 ms) with incremental selector hydration and a wrapping topbar that never clips wide provider filter bars like Saucepan.
-> - **Local Library Power Tools** — Card Duplication, Update Card via File, Wildcard Tag Search (`*`, `?`, `tag:*`), ST Native Tag Sync, Smart Collections & Chat Stats, Local Duplicate Cleaner, Card Hygiene / Token Breakdown / Linter / PKZIP Backup.
-> - **Updated `cl-helper` Server Plugin (`v1.13.3`)** — Adds `/charavault-proxy/*`, BotBooru `/api/lorebooks` allowlist, updated CharacterTavern SvelteKit proxy allowlist, and Saucepan lorebooks support.
-> - **Automated Tests & Live Provider Probe** — Run `node --test tests/regression.test.mjs` and `node scripts/probe-providers.mjs` (plus GitHub Actions CI).
+> ### What's New in This Fork (v7.3.0 – v8.0.0)
+> - **13 Online Character Providers + Proactive Setup Prompts** — ChubAI, CharacterTavern (SvelteKit), Wyvern, Pygmalion, BotBooru, JannyAI, JanitorAI (now with **Userscript Bridge / No Headless Chrome** mode!), Saucepan, DataCat, **SpicyChat**, **CharaVault** (via `cl-helper` proxy), **RisuRealm** (PNG-V3), and **AICharacterCards**.
+> - **Unified Multi-Site Search ("Search All") & 6-Site Lorebooks Browser ("All Sites")** — Search across all 13 character providers or all 6 lorebook catalogs (**ChubAI, Wyvern, BotBooru, CharaVault, Saucepan, AICharacterCards**) simultaneously with inline view mode, deduplication, and background batch importing.
+> - **Anti-Slop / Low-Quality Bot Filter + Deep Preview Analysis + Creator Blocklist** — Scores cards (0–100) across all 13 sites & Search All, hides/dims low-quality slop, runs deeper definition/greeting checks inside preview modals, and supports 1-click creator blocking.
+> - **Unified Followed Creators Feed & Unified Update Dashboard** — Track new releases from creators you follow across Chub/Wyvern/BotBooru/Saucepan/Pygmalion in one feed, and sweep all linked local cards + tracked lorebooks for upstream updates from one dashboard.
+> - **Smart Tag Auto-Normalizer & `.charx` (Character Card V3) Support** — Automatically cleans, deduplicates, and maps noisy provider tags on import; imports `.charx` V3 ZIP packages directly via drag-and-drop or file picker.
+> - **Persistent Background Download Queue + Companion Lorebooks Auto-Linking** — Queue cards & lorebooks in the background with exponential-backoff auto-retry, `localStorage` persistence across reloads, and one-click companion lorebook discovery + auto-linking.
+> - **Fast Parallel Boot, Responsive Wrapping Header & Local Library Power Tools** — Parallel provider startup (~130 ms), Card Duplication, Update via File, Wildcard Tags, ST Native Tag Sync, Smart Collections, Duplicate Cleaner, Card Hygiene/Linter/PKZIP Backup, `cl-helper v1.13.3`, and automated regression + live probe CI.
 >
 > *Original extension by [Sillyanonymous](https://github.com/Sillyanonymous/SillyTavern-CharacterLibrary). Upstream standalone project announcements live in their [Discord](https://discord.gg/YpWrpqT4DF).*
 

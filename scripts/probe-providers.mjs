@@ -12,7 +12,7 @@
 
 const TIMEOUT_MS = 10_000;
 const STRICT = process.argv.includes('--strict');
-const USER_AGENT = 'SillyTavern-CharacterLibrary-Probe/7.6.0';
+const USER_AGENT = 'SillyTavern-CharacterLibrary-Probe/8.0.0';
 const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const JANNY_FALLBACK_TOKEN = '88a6463b66e04fb07ba87ee3db06af337f492ce511d93df6e2d2968cb2ff2b30';
 
@@ -323,6 +323,24 @@ const PROBES = [
         endpoint: 'Lorebooks (/api/lorebooks)',
         url: 'https://charavault.net/api/lorebooks?limit=1&offset=0',
         init: { headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://charavault.net/' } },
+    },
+    {
+        provider: 'RisuRealm',
+        endpoint: 'Characters (/__data.json)',
+        url: 'https://realm.risuai.net/__data.json?page=1&sort=recommend',
+        inspect: (data) => Array.isArray(data?.nodes) ? `${data.nodes.length} SvelteKit nodes` : summarizeJsonCount(data),
+    },
+    {
+        provider: 'AICharacterCards',
+        endpoint: 'Cards (/api/cards)',
+        url: 'https://api.aicharactercards.com/api/cards?page=1&limit=1',
+        inspect: (data) => Array.isArray(data?.data) ? `${data.data.length} cards (total ${data.pagination?.total ?? '?'})` : summarizeJsonCount(data),
+    },
+    {
+        provider: 'AICharacterCards',
+        endpoint: 'Lorebooks (/api/lorebooks)',
+        url: 'https://api.aicharactercards.com/api/lorebooks?page=1&limit=1',
+        inspect: (data) => Array.isArray(data?.data) ? `${data.data.length} lorebooks (total ${data.pagination?.total ?? '?'})` : summarizeJsonCount(data),
     },
 ];
 

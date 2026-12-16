@@ -3735,3 +3735,38 @@ html.cl-mobile .bg-import-widget {
 .antislop-reveal-btn:hover {
     background: rgba(251, 191, 36, 0.26);
 }
+
+/* ── Preview Modal Deep Quality Banner & Block Creator Button ── */
+.cl-deep-quality-slot {
+    margin-bottom: 10px;
+}
+
+.cl-deep-quality-banner {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    font-size: 0.8rem;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary, #cbd5e1);
+}
+
+.cl-deep-quality-banner.grade-high {
+    border-color: rgba(74, 222, 128, 0.35);
+    background: rgba(34, 197, 94, 0.09);
+}
+
+.cl-deep-quality-banner.grade-low,
+.cl-deep-quality-banner.grade-slop {
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.1);
+}
+
+.browse-modal-block-creator-btn.active {
+    background: rgba(239, 68, 68, 0.24) !important;
+    border-color: rgba(239, 68, 68, 0.6) !important;
+    color: #fca5a5 !important;
+}

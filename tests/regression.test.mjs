@@ -1005,3 +1005,144 @@ test('Anti-Slop assessCardQuality flags low-effort slop and rewards well-crafted
     assert.equal(blocked.isSlop, true);
     assert.ok(blocked.reasons.some(r => r.includes('mafia')));
 });
+
+// ---------------------------------------------------------------------------
+// v8.0.0: RisuRealm, AICharacterCards, Tag Normalizer, .charx V3,
+//         JanitorAI Bridge mode, Deep Quality + Creator Blocklist,
+//         Followed Creators Feed & Update Dashboard
+// ---------------------------------------------------------------------------
+
+test('RisuRealm SvelteKit decoder and AICharacterCards normalizer + 6th lorebook catalog', async () => {
+    const { decodeRisuSvelteKit, normalizeRisuHit } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/risurealm/risurealm-api.js')).href
+    );
+    const { normalizeAiccCard } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/aicharactercards/aicc-api.js')).href
+    );
+    const { hasOnlineLorebooks } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/online-lorebooks.js')).href
+    );
+
+    const decoded = decodeRisuSvelteKit({
+        type: 'data',
+        nodes: [null, { type: 'data', data: [{ cards: 1 }, [2], { id: 3, name: 4, img: 5, download: 6 }, 'uuid-1', 'Knight', 'hash123', '420'] }],
+    });
+    assert.equal(decoded.cards.length, 1);
+    const normRisu = normalizeRisuHit(decoded.cards[0]);
+    assert.equal(normRisu.id, 'uuid-1');
+    assert.equal(normRisu.downloads, 420);
+    assert.match(normRisu.avatarUrl, /sv\.risuai\.xyz\/resource\/hash123/);
+
+    const normAicc = normalizeAiccCard({
+        id: 5218,
+        title: 'Heroine',
+        author: 'Maker',
+        imageUrl: '/uploads/card.webp',
+        tags: [{ id: 1, name: 'Fantasy' }],
+        downloadCount: 99,
+        tokenCount: 1400,
+        isNsfw: false,
+    });
+    assert.equal(normAicc.id, '5218');
+    assert.equal(normAicc.name, 'Heroine');
+    assert.equal(normAicc.avatarUrl, 'https://api.aicharactercards.com/uploads/card.webp');
+    assert.deepEqual(normAicc.tags, ['Fantasy']);
+    assert.equal(hasOnlineLorebooks('aicharactercards'), true);
+});
+
+test('Tag Auto-Normalizer cleans, aliases, strips noise, and deduplicates tags', async () => {
+    const { normalizeImportedTags } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/tag-normalizer.js')).href
+    );
+    const out = normalizeImportedTags(
+        ['#malepov', 'Male-POV', 'scifi', 'Character Archive', 'English', 'nsfw', 'slowburn', 'mycustom'],
+        {
+            enabled: true,
+            trimAndDedupe: true,
+            normalizeCase: true,
+            applyDefaultAliases: true,
+            stripNoiseTags: true,
+            customAliases: 'mycustom => Custom Hero',
+            customStripTags: '',
+        },
+    );
+    assert.deepEqual(out, ['MalePOV', 'Sci-Fi', 'NSFW', 'Slow Burn', 'Custom Hero']);
+});
+
+test('CHARX V3 ZIP roundtrip creates and parses card.json, avatar, and assets', async () => {
+    const { createCharxZip, parseCharxBuffer, isZipBuffer } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/charx-parser.js')).href
+    );
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const cardV3 = {
+        spec: 'chara_card_v3',
+        spec_version: '3.0',
+        data: {
+            name: 'V3 Explorer',
+            description: 'A detailed V3 character.',
+            first_mes: 'Hello {{user}}!',
+            tags: ['Sci-Fi'],
+            assets: [{ type: 'icon', uri: 'embeded://assets/icon/main.png', name: 'main', ext: 'png' }],
+            character_book: { name: 'Ship Lore', entries: [{ keys: ['ship'], content: 'Starship hull details.' }] },
+        },
+    };
+    const zipBytes = createCharxZip(cardV3, fakePng, [
+        { path: 'assets/emotion/happy.png', bytes: fakePng },
+    ]);
+    assert.equal(isZipBuffer(zipBytes), true);
+    const parsed = await parseCharxBuffer(zipBytes);
+    assert.equal(parsed.spec, 'chara_card_v3');
+    assert.equal(parsed.card.data.name, 'V3 Explorer');
+    assert.equal(parsed.avatarBytes.length, fakePng.length);
+    assert.ok(parsed.lorebook);
+    assert.ok(parsed.assets.some(a => a.path === 'assets/emotion/happy.png'));
+});
+
+test('Deep Card Quality, Creator Blocklist, Followed Feed merge, and Update Dashboard summary', async () => {
+    const { assessCardQuality, assessCardDeepQuality } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/anti-slop-filter.js')).href
+    );
+    const { mergeFollowedFeedItems } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/followed-feed.js')).href
+    );
+    const { summarizeUpdateSweep } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/update-dashboard.js')).href
+    );
+
+    const blockedCreatorRes = assessCardQuality(
+        { name: 'Great Card', creator: 'SpamAuthor', tokens: 1200, description: 'Long detailed story description spanning multiple lines.' },
+        { blockedCreators: 'spamauthor' },
+    );
+    assert.equal(blockedCreatorRes.isSlop, true);
+    assert.ok(blockedCreatorRes.reasons.some(r => r.includes('Blocked creator')));
+
+    const badDeep = assessCardDeepQuality({
+        description: 'short',
+        first_mes: 'hi',
+    });
+    assert.ok(badDeep.issues.length >= 2);
+    assert.ok(badDeep.score < 50);
+
+    const goodDeep = assessCardDeepQuality({
+        description: '{{char}} is a veteran navigator who charted the eastern archipelago alongside {{user}} after the monsoon treaty collapsed, keeping meticulous logs of tides, reefs, and harbor politics.',
+        first_mes: '*{{char}} taps the brass compass against the chart table as rain rattles the cabin glass.* "If {{user}} still wants passage before dawn, we leave before the harbor master wakes."',
+        alternate_greetings: ['Alt greeting 1'],
+        character_book: { entries: [{ keys: ['reef'], content: 'details' }] },
+    });
+    assert.ok(goodDeep.score >= 75);
+
+    const feed = mergeFollowedFeedItems([
+        { providerId: 'chub', items: [{ id: 'a', name: 'Older', createdAt: '2026-01-01T00:00:00Z' }] },
+        { providerId: 'wyvern', items: [{ id: 'b', name: 'Newer', createdAt: '2026-06-01T00:00:00Z' }] },
+    ]);
+    assert.equal(feed[0].id, 'b');
+
+    const summary = summarizeUpdateSweep(
+        [{ hasUpdates: true }, { hasUpdates: false }, { error: 'timeout' }],
+        [{ hasUpdates: true }],
+    );
+    assert.equal(summary.totalChecked, 4);
+    assert.equal(summary.cardsWithUpdates, 1);
+    assert.equal(summary.lorebooksWithUpdates, 1);
+    assert.equal(summary.errors, 1);
+});

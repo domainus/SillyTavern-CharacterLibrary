@@ -811,6 +811,73 @@ export const LOREBOOK_ADAPTERS = {
             return book;
         },
     },
+
+    aicharactercards: {
+        id: 'aicharactercards',
+        name: 'AICharacterCards',
+        icon: 'fa-solid fa-id-card',
+        sorts: [
+            { value: 'newest', label: 'Newest' },
+            { value: 'downloads', label: 'Most Downloaded' },
+            { value: 'rating', label: 'Top Rated' },
+        ],
+        async search({ query, sort, page, nsfw }) {
+            const limit = 36;
+            const params = new URLSearchParams({
+                page: String(page || 1),
+                limit: String(limit),
+            });
+            if (query) params.set('search', query);
+            if (sort) params.set('sort', sort);
+            if (!nsfw) params.set('nsfw', 'false');
+            const resp = await fetchWithProxy(`https://api.aicharactercards.com/api/lorebooks?${params.toString()}`, {
+                headers: { Accept: 'application/json' },
+            });
+            const data = await readJsonClassified(resp);
+            const list = Array.isArray(data?.data) ? data.data : [];
+            const items = list
+                .filter(lb => nsfw || !lb.isNsfw)
+                .map(lb => {
+                    const img = lb.imageUrl
+                        ? (String(lb.imageUrl).startsWith('http') ? lb.imageUrl : `https://api.aicharactercards.com${lb.imageUrl}`)
+                        : '';
+                    return {
+                        id: lb.id,
+                        name: lb.title || lb.name || 'Untitled Lorebook',
+                        creator: lb.author || '',
+                        description: lb.excerpt || lb.description || '',
+                        avatarUrl: img,
+                        tags: Array.isArray(lb.tags)
+                            ? lb.tags.map(t => (typeof t === 'string' ? t : (t?.name || ''))).filter(Boolean)
+                            : [],
+                        entryCount: lb.entryCount ?? null,
+                        tokenCount: lb.tokenCount ?? null,
+                        stars: lb.ratingCount ?? 0,
+                        downloads: lb.downloadCount ?? null,
+                        nsfw: Boolean(lb.isNsfw),
+                        url: `https://aicharactercards.com/lorebooks/${encodeURIComponent(lb.id)}`,
+                        raw: lb,
+                    };
+                });
+            const total = data?.pagination?.total ?? null;
+            const hasMore = total != null ? (page * limit < total) : list.length >= limit;
+            return { items, hasMore, total };
+        },
+        async fetchDetail(item) {
+            const resp = await fetchWithProxy(`https://api.aicharactercards.com/api/lorebooks/${encodeURIComponent(item.id)}/download`, {
+                headers: { Accept: 'application/json' },
+            });
+            const raw = await readJsonClassified(resp);
+            return normalizeLorebookToSillyTavern(raw, {
+                name: item.name,
+                description: item.description,
+                creator: item.creator,
+                sourceProvider: 'aicharactercards',
+                sourceId: item.id,
+                sourceUrl: item.url,
+            });
+        },
+    },
 };
 
 export function hasOnlineLorebooks(providerId) {
@@ -988,7 +1055,7 @@ function esc(str) {
 
 function getDefaultNsfw(providerId) {
     if (providerId === 'all') {
-        return ['chubNsfw', 'wyvernNsfw', 'botbooruNsfw', 'charavaultNsfw', 'saucepanNsfw']
+        return ['chubNsfw', 'wyvernNsfw', 'botbooruNsfw', 'charavaultNsfw', 'saucepanNsfw', 'aiccNsfw']
             .some(k => CoreAPI.getSetting?.(k) === true);
     }
     if (providerId === 'chub') return CoreAPI.getSetting?.('chubNsfw') === true;
@@ -996,6 +1063,7 @@ function getDefaultNsfw(providerId) {
     if (providerId === 'botbooru') return CoreAPI.getSetting?.('botbooruNsfw') === true;
     if (providerId === 'charavault') return CoreAPI.getSetting?.('charavaultNsfw') === true;
     if (providerId === 'saucepan') return CoreAPI.getSetting?.('saucepanNsfw') === true;
+    if (providerId === 'aicharactercards') return CoreAPI.getSetting?.('aiccNsfw') === true;
     return false;
 }
 
@@ -2668,7 +2736,7 @@ export function closeOnlineLorebooksModal() {
 // COMPANION LOREBOOK DISCOVERY & AUTO-LINKING
 // ========================================
 
-const COMPANION_LOREBOOK_PROVIDERS = new Set(['charavault', 'saucepan', 'wyvern', 'chub']);
+const COMPANION_LOREBOOK_PROVIDERS = new Set(['charavault', 'saucepan', 'wyvern', 'chub', 'aicharactercards']);
 
 export function supportsCompanionLorebooks(providerId) {
     return COMPANION_LOREBOOK_PROVIDERS.has(String(providerId || ''));
@@ -2746,6 +2814,24 @@ export async function discoverCompanionLorebooks(providerId, cardDesc) {
                     name: lb.name || `${cardDesc.name || 'Character'} Lorebook`,
                     url: `https://app.wyvern.chat/lorebooks/${encodeURIComponent(lbId)}`,
                     rawBook: Array.isArray(lb.entries) && lb.entries.length > 0 ? lb : null,
+                });
+            }
+        } else if (providerId === 'aicharactercards') {
+            let lbId = cardDesc.raw?.attachedLorebookId || cardDesc.raw?.attachedLorebook?.id || null;
+            let lbName = cardDesc.raw?.attachedLorebook?.title || cardDesc.raw?.attachedLorebook?.name || '';
+            const cardId = cardDesc.identifier || cardDesc.key || cardDesc.raw?.id;
+            if (!lbId && cardId) {
+                const { fetchAiccDetail } = await import('./aicharactercards/aicc-api.js');
+                const det = await fetchAiccDetail(cardId).catch(() => null);
+                lbId = det?.attachedLorebookId || det?.attachedLorebook?.id || null;
+                lbName = det?.attachedLorebook?.title || det?.attachedLorebook?.name || lbName;
+            }
+            if (lbId) {
+                pushBook({
+                    providerId: 'aicharactercards',
+                    id: lbId,
+                    name: lbName || `${cardDesc.name || 'Card'} Lorebook`,
+                    url: `https://aicharactercards.com/lorebooks/${encodeURIComponent(lbId)}`,
                 });
             }
         } else if (providerId === 'chub') {

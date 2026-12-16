@@ -1,11 +1,13 @@
 // Card File Operations:
-// - parseLocalCardFile: parse .png (V2/V3) or .json (V1/V2/V3) character cards
+// - parseLocalCardFile: parse .png (V2/V3), .json (V1/V2/V3), or .charx (V3 ZIP) character cards
 // - diffCardFields: compute structured field diffs between an existing character and an incoming card
 // - openDuplicateCardModal: Fork / Duplicate Card modal (Issue #65)
 // - openUpdateFromFileModal: Update Character In-Place from Local File modal (Issue #44)
 //
 // Pure helpers (`parseLocalCardFile`, `diffCardFields`) avoid top-level DOM/window access
 // so they can be imported directly under Node (`node --test`) as well as in the browser.
+
+import { isZipBuffer, parseCharxBuffer } from './charx-parser.js';
 
 // ========================================
 // CONSTANTS
@@ -352,30 +354,86 @@ function normalizeParsedCard(raw) {
 // ========================================
 
 /**
- * Parse a local `.png` or `.json` character card file.
- * Supports V1 flat JSON, V2 (`chara_card_v2`), and V3 (`chara_card_v3`) cards.
+ * Parse a local `.png`, `.json`, or `.charx` character card file.
+ * Supports V1 flat JSON, V2 (`chara_card_v2`), V3 (`chara_card_v3`), and `.charx` V3 ZIP archives.
  *
- * @param {File|Blob|{ name?: string, type?: string, arrayBuffer?: Function, text?: Function }} file
- * @returns {Promise<{ cardData: Object, pngBuffer: ArrayBuffer|null, isPng: boolean, fileName: string }>}
+ * Accepts either a File/Blob-like object `parseLocalCardFile(file)` OR
+ * `parseLocalCardFile(fileName, arrayBufferOrUint8)`.
+ *
+ * @param {File|Blob|string|{ name?: string, type?: string, arrayBuffer?: Function, text?: Function }} fileOrName
+ * @param {ArrayBuffer|Uint8Array|ArrayBufferView|string} [maybeBuffer]
+ * @returns {Promise<Object>}
  */
-export async function parseLocalCardFile(file) {
-    if (!file) {
+export async function parseLocalCardFile(fileOrName, maybeBuffer) {
+    if (!fileOrName) {
         throw new Error('No file provided.');
     }
 
-    const fileName = String(file.name || '').trim();
-    const lowerName = fileName.toLowerCase();
-    const mime = String(file.type || '').toLowerCase();
+    let file = null;
+    let fileName = '';
+    let mime = '';
+    let buffer = null;
 
-    const buffer = typeof file.arrayBuffer === 'function'
-        ? await file.arrayBuffer()
-        : (typeof file.text === 'function' ? new TextEncoder().encode(await file.text()).buffer : null);
+    if (typeof fileOrName === 'string') {
+        fileName = fileOrName.trim();
+        if (maybeBuffer instanceof ArrayBuffer) {
+            buffer = maybeBuffer;
+        } else if (ArrayBuffer.isView(maybeBuffer)) {
+            buffer = maybeBuffer.buffer.slice(maybeBuffer.byteOffset, maybeBuffer.byteOffset + maybeBuffer.byteLength);
+        } else if (typeof maybeBuffer === 'string') {
+            buffer = new TextEncoder().encode(maybeBuffer).buffer;
+        }
+    } else {
+        file = fileOrName;
+        fileName = String(file.name || '').trim();
+        mime = String(file.type || '').toLowerCase();
+        buffer = typeof file.arrayBuffer === 'function'
+            ? await file.arrayBuffer()
+            : (typeof file.text === 'function' ? new TextEncoder().encode(await file.text()).buffer : null);
+    }
+
+    const lowerName = fileName.toLowerCase();
 
     if (!buffer || buffer.byteLength === 0) {
         throw new Error('Selected file is empty.');
     }
 
     const bytes = new Uint8Array(buffer);
+    const detectedZip = isZipBuffer(bytes);
+    const wantsCharx = detectedZip
+        || lowerName.endsWith('.charx')
+        || mime === 'application/zip'
+        || mime === 'application/x-charx';
+
+    if (wantsCharx) {
+        if (!detectedZip) {
+            throw new Error('Invalid or corrupt .charx file (missing ZIP header).');
+        }
+        const parsedCharx = await parseCharxBuffer(bytes);
+        const cardData = normalizeParsedCard(parsedCharx.card);
+        const avatarArrayBuffer = parsedCharx.avatarBytes
+            ? parsedCharx.avatarBytes.buffer.slice(
+                parsedCharx.avatarBytes.byteOffset,
+                parsedCharx.avatarBytes.byteOffset + parsedCharx.avatarBytes.byteLength
+            )
+            : null;
+        return {
+            format: 'charx',
+            spec: parsedCharx.spec,
+            card: parsedCharx.card,
+            cardData,
+            avatarBytes: parsedCharx.avatarBytes,
+            avatarMime: parsedCharx.avatarMime,
+            assets: parsedCharx.assets,
+            lorebook: parsedCharx.lorebook,
+            warnings: parsedCharx.warnings,
+            pngBuffer: avatarArrayBuffer,
+            isPng: Boolean(avatarArrayBuffer),
+            isCharx: true,
+            fileName: fileName || 'character.charx',
+        };
+    }
+
     const detectedPng = hasPngSignature(bytes);
     const wantsPng = detectedPng || lowerName.endsWith('.png') || mime === 'image/png';
     const wantsJson = !detectedPng && (lowerName.endsWith('.json') || mime === 'application/json' || mime === 'text/json');
@@ -394,6 +452,7 @@ export async function parseLocalCardFile(file) {
         }
         const cardData = normalizeParsedCard(raw);
         return {
+            format: 'png',
             cardData,
             pngBuffer: buffer,
             isPng: true,
@@ -402,7 +461,7 @@ export async function parseLocalCardFile(file) {
     }
 
     if (wantsJson || bytes[0] === 0x7b || bytes[0] === 0xef || bytes[0] === 0x20 || bytes[0] === 0x0a || bytes[0] === 0x0d || bytes[0] === 0x09) {
-        const text = typeof file.text === 'function'
+        const text = typeof file?.text === 'function'
             ? await file.text()
             : new TextDecoder('utf-8').decode(bytes);
         let parsed;
@@ -413,6 +472,7 @@ export async function parseLocalCardFile(file) {
         }
         const cardData = normalizeParsedCard(parsed);
         return {
+            format: 'json',
             cardData,
             pngBuffer: null,
             isPng: false,
@@ -420,7 +480,7 @@ export async function parseLocalCardFile(file) {
         };
     }
 
-    throw new Error('Unsupported file format. Please select a .png or .json character card file.');
+    throw new Error('Unsupported file format. Please select a .png, .json, or .charx character card file.');
 }
 
 function getLorebookEntryCount(book) {
@@ -1279,10 +1339,10 @@ export async function openUpdateFromFileModal(char, deps = {}) {
                     </div>
                 </div>
 
-                <div class="cfo-dropzone" id="uffDropzone" tabindex="0" role="button" aria-label="Drop a character card PNG or JSON file, or click to browse">
-                    <input type="file" id="uffFileInput" accept=".png,.json,image/png,application/json" hidden />
+                <div class="cfo-dropzone" id="uffDropzone" tabindex="0" role="button" aria-label="Drop a character card PNG, JSON, or CHARX file, or click to browse">
+                    <input type="file" id="uffFileInput" accept=".png,.json,.charx,image/png,application/json,application/zip" hidden />
                     <i class="fa-solid fa-cloud-arrow-up cfo-dropzone-icon"></i>
-                    <div class="cfo-dropzone-title">Drop a .png or .json character card here</div>
+                    <div class="cfo-dropzone-title">Drop a .png, .json, or .charx character card here</div>
                     <div class="cfo-dropzone-sub">or click to choose a file from your device</div>
                 </div>
 
@@ -1499,13 +1559,13 @@ export async function openUpdateFromFileModal(char, deps = {}) {
             parsedFile = parsed;
             currentDiffs = diffCardFields(hydratedChar, parsed.cardData);
 
-            fileTypeBadge.textContent = parsed.isPng ? 'PNG' : 'JSON';
-            fileTypeBadge.className = `cfo-file-badge ${parsed.isPng ? 'is-png' : 'is-json'}`;
+            fileTypeBadge.textContent = parsed.isCharx ? 'CHARX' : (parsed.isPng ? 'PNG' : 'JSON');
+            fileTypeBadge.className = `cfo-file-badge ${parsed.isPng ? 'is-png' : 'is-json'}${parsed.isCharx ? ' is-charx' : ''}`;
             fileNameEl.textContent = parsed.fileName;
 
             revokeIncomingPreview();
             if (parsed.isPng && parsed.pngBuffer) {
-                incomingAvatarObjectUrl = URL.createObjectURL(new Blob([parsed.pngBuffer], { type: 'image/png' }));
+                incomingAvatarObjectUrl = URL.createObjectURL(new Blob([parsed.pngBuffer], { type: parsed.avatarMime || 'image/png' }));
                 incomingAvatarImg.src = incomingAvatarObjectUrl;
                 updateAvatarCb.checked = true;
                 avatarRow.classList.remove('hidden');

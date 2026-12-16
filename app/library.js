@@ -20962,9 +20962,10 @@ function addImportLocalFiles(files) {
         return;
     }
     for (const file of files) {
-        // Only accept PNG files
-        if (!file.name.toLowerCase().endsWith('.png')) {
-            showToast(`Skipped "${file.name}" — only PNG files are supported`, 'warning');
+        // Accept PNG and Character Card V3 (.charx) files
+        const lower = file.name.toLowerCase();
+        if (!lower.endsWith('.png') && !lower.endsWith('.charx')) {
+            showToast(`Skipped "${file.name}" — only PNG and .charx files are supported`, 'warning');
             continue;
         }
         // Deduplicate by name + size
@@ -21138,7 +21139,29 @@ function ensurePngExt(name) {
 async function importLocalCharacter(file) {
     try {
         const arrayBuffer = await file.arrayBuffer();
-        
+
+        // Support Character Card V3 (.charx) ZIP packages cleanly
+        if (file.name.toLowerCase().endsWith('.charx')) {
+            const [{ parseCharxBuffer }, { importFromPng, slugify }] = await Promise.all([
+                import('../modules/charx-parser.js'),
+                import('../modules/providers/provider-utils.js'),
+            ]);
+            const parsed = await parseCharxBuffer(arrayBuffer);
+            const charName = parsed.card?.data?.name || file.name.replace(/\.charx$/i, '');
+            const imageBuffer = parsed.avatarBytes
+                ? parsed.avatarBytes.buffer.slice(parsed.avatarBytes.byteOffset, parsed.avatarBytes.byteOffset + parsed.avatarBytes.byteLength)
+                : null;
+            const res = await importFromPng({
+                characterCard: parsed.card,
+                imageBuffer,
+                fileName: `${slugify(charName) || 'charx_card'}.png`,
+                characterName: charName,
+                hasGallery: false,
+                api: window.CoreAPI,
+            });
+            return res;
+        }
+
         // Extract character data to validate it's a proper card and get metadata
         let cardData = extractCharacterDataFromPng(arrayBuffer);
         if (!cardData) {
@@ -24188,6 +24211,18 @@ window.openBulkAutoLinkModal = openBulkAutoLinkModal;
 document.getElementById('bulkAutoLinkBtn')?.addEventListener('click', openBulkAutoLinkModal);
 document.getElementById('menuDuplicateCleanerBtn')?.addEventListener('click', openDuplicateCleanerTool);
 document.getElementById('menuBackupExportBtn')?.addEventListener('click', openBackupExportTool);
+document.getElementById('menuUpdateDashboardBtn')?.addEventListener('click', () => {
+    document.getElementById('moreOptionsMenu')?.classList.add('hidden');
+    window.openUpdateDashboardModal?.();
+});
+document.getElementById('menuTagNormalizerBtn')?.addEventListener('click', () => {
+    document.getElementById('moreOptionsMenu')?.classList.add('hidden');
+    window.openTagNormalizerModal?.();
+});
+document.getElementById('menuFollowedFeedBtn')?.addEventListener('click', () => {
+    document.getElementById('moreOptionsMenu')?.classList.add('hidden');
+    window.openFollowedCreatorsFeedModal?.();
+});
 document.getElementById('recommenderBtn')?.addEventListener('click', () => window.openRecommender?.());
 document.getElementById('creatorBtn')?.addEventListener('click', () => window.openCharacterCreator?.());
 document.getElementById('lorebooksBtn')?.addEventListener('click', () => window.openLorebookManager?.());

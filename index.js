@@ -222,7 +222,7 @@ function setActivePaneHighlight(active) {
 function buildIframeUrl() {
     const baseUrl = getExtensionUrl();
     const token = _csrfToken || '';
-    let url = `${baseUrl}/app/library.html?v=7.8.0&csrf=${encodeURIComponent(token)}&embedded=1`;
+    let url = `${baseUrl}/app/library.html?v=8.0.0&csrf=${encodeURIComponent(token)}&embedded=1`;
     if (getShowTopBar()) url += '&showTopBar=1';
     return url;
 }
@@ -451,7 +451,7 @@ function openGallery() {
     // Default: new tab
     const baseUrl = getExtensionUrl();
     if (_csrfToken) {
-        const url = `${baseUrl}/app/library.html?v=7.8.0&csrf=${encodeURIComponent(_csrfToken)}`;
+        const url = `${baseUrl}/app/library.html?v=8.0.0&csrf=${encodeURIComponent(_csrfToken)}`;
         if (!window.open(url, '_blank')) showOpenBlockedToast(url);
         return;
     }
@@ -475,7 +475,7 @@ function openGallery() {
         } catch { /* cross-origin write blocked */ }
     }
     fetchCsrfToken().then(token => {
-        const url = `${baseUrl}/app/library.html?v=7.8.0&csrf=${encodeURIComponent(token)}`;
+        const url = `${baseUrl}/app/library.html?v=8.0.0&csrf=${encodeURIComponent(token)}`;
         if (tab) {
             tab.location.href = url;
         } else {

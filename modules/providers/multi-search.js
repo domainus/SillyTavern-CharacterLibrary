@@ -80,6 +80,8 @@ import {
     resolveDatacatAvatarUrl,
     resolveTagNames as resolveDatacatTags,
 } from './datacat/datacat-api.js';
+import { searchRisuCharacters, getRisuCharacterUrl } from './risurealm/risurealm-api.js';
+import { searchAiccCards, getAiccCharacterUrl } from './aicharactercards/aicc-api.js';
 
 // ========================================
 // PURE TESTABLE MERGE & DEDUP UTILITIES
@@ -741,6 +743,64 @@ export const MULTI_SEARCH_ADAPTERS = {
             const character = item.raw?._fullCharacter || await fetchDatacatCharacter(id, sourceKind).catch(() => null);
             if (!character) throw new Error('Full DataCat character not yet cached');
             return { identifier: id, hitData: character, options: {} };
+        },
+    },
+
+    risurealm: {
+        id: 'risurealm',
+        name: 'RisuRealm',
+        icon: 'fa-solid fa-gem',
+        async search({ query = '', sort = 'relevance', nsfw = false, limit = DEFAULT_PER_PROVIDER_LIMIT } = {}) {
+            const rrSort = sort === 'newest' ? 'latest' : (sort === 'popular' ? 'download' : 'recommend');
+            const res = await searchRisuCharacters({ page: 1, sort: rrSort, query, nsfw });
+            const cards = Array.isArray(res?.cards) ? res.cards.slice(0, limit) : [];
+            return cards.map(c => ({
+                id: String(c.id || ''),
+                name: c.name || 'Unnamed',
+                creator: c.authorname || '',
+                description: stripHtml(c.desc || ''),
+                avatarUrl: c.avatarUrl || '',
+                tags: Array.isArray(c.tags) ? c.tags : [],
+                tokens: 0,
+                likes: 0,
+                downloads: Number(c.downloads ?? c.download ?? 0) || 0,
+                nsfw: Boolean(c.nsfw),
+                createdAt: c.date ? c.date * 1000 : null,
+                url: getRisuCharacterUrl(c.id),
+                raw: c,
+            }));
+        },
+        getImportArgs(item) {
+            return { identifier: String(item.raw?.id || item.id), hitData: item.raw, options: {} };
+        },
+    },
+
+    aicharactercards: {
+        id: 'aicharactercards',
+        name: 'AICharacterCards',
+        icon: 'fa-solid fa-id-card',
+        async search({ query = '', sort = 'relevance', nsfw = false, limit = DEFAULT_PER_PROVIDER_LIMIT } = {}) {
+            const aiccSort = sort === 'newest' ? 'newest' : (sort === 'popular' ? 'downloads' : 'newest');
+            const res = await searchAiccCards({ page: 1, limit, query, sort: aiccSort, nsfw });
+            const cards = Array.isArray(res?.cards) ? res.cards : [];
+            return cards.map(c => ({
+                id: String(c.id || ''),
+                name: c.name || c.title || 'Unnamed',
+                creator: c.creator || c.author || '',
+                description: stripHtml(c.excerpt || c.description || ''),
+                avatarUrl: c.avatarUrl || '',
+                tags: Array.isArray(c.tags) ? c.tags : [],
+                tokens: Number(c.tokenCount ?? 0) || 0,
+                likes: Number(c.ratingCount ?? 0) || 0,
+                downloads: Number(c.downloadCount ?? 0) || 0,
+                nsfw: Boolean(c.isNsfw),
+                createdAt: c.createdAt || null,
+                url: getAiccCharacterUrl(c.id),
+                raw: c,
+            }));
+        },
+        getImportArgs(item) {
+            return { identifier: String(item.raw?.id || item.id), hitData: item.raw, options: {} };
         },
     },
 };

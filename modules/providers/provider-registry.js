@@ -420,8 +420,8 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
                 ? `<button type="button" class="online-section-pill online-lorebooks-pill has-native${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="Browse, search, inspect, and import standalone ${esc(provider.name)} Lorebooks inline">
                         <i class="fa-solid fa-book-atlas"></i> ${esc(provider.name)} Lorebooks
                    </button>`
-                : `<button type="button" class="online-section-pill online-lorebooks-pill${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="${esc(provider.name)} does not host a standalone lorebooks catalog. Search all 5 Lorebook catalogs at once.">
-                        <i class="fa-solid fa-book-atlas"></i> All Lorebooks <span class="online-pill-sub">(5 Sites)</span>
+                : `<button type="button" class="online-section-pill online-lorebooks-pill${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="${esc(provider.name)} does not host a standalone lorebooks catalog. Search all 6 Lorebook catalogs at once.">
+                        <i class="fa-solid fa-book-atlas"></i> All Lorebooks <span class="online-pill-sub">(6 Sites)</span>
                    </button>`}
         </div>
         <div class="online-actions-group online-tools-group">
@@ -429,6 +429,9 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
                 <button type="button" class="online-tool-btn online-antislop-btn" id="onlineBarAntiSlopBtn" title="Assess and hide or dim low-quality / slop bots across all providers">
                     <i class="fa-solid fa-shield-virus"></i> Anti-Slop
                 </button>` : ''}
+            <button type="button" class="online-tool-btn" id="onlineBarFollowedBtn" title="Unified feed of new releases from creators you follow across sites">
+                <i class="fa-solid fa-heart-pulse"></i> Following Feed
+            </button>
             <span id="onlineSelectSlot" class="online-select-slot"${inLorebooks ? ' style="display:none;"' : ''}></span>
             <button type="button" class="online-tool-btn primary" id="onlineBarSearchAllBtn" title="Search characters across all enabled sites at once">
                 <i class="fa-solid fa-magnifying-glass-plus"></i> Search All Sites
@@ -444,6 +447,9 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
     });
     document.getElementById('onlineBarAntiSlopBtn')?.addEventListener('click', (e) => {
         toggleAntiSlopPopover(e.currentTarget);
+    });
+    document.getElementById('onlineBarFollowedBtn')?.addEventListener('click', () => {
+        window.openFollowedCreatorsFeedModal?.();
     });
     document.getElementById('onlineBarSearchAllBtn')?.addEventListener('click', () => {
         launchMultiSiteSearch();
@@ -585,7 +591,9 @@ export function getProviderSetupPrompt(providerId, ctx = {}) {
         const hasEmail = Boolean(String(getSetting('janitoraiEmail') || '').trim());
         const browserMode = String(getSetting('janitoraiBrowserMode') || 'managed');
         const hasEndpoint = Boolean(String(getSetting('janitoraiBrowserEndpoint') || '').trim());
-        const hasBrowserCfg = browserMode === 'managed' ? helperAvailable === true : hasEndpoint;
+        const hasBrowserCfg = browserMode === 'bridge'
+            ? janitorBridge
+            : (browserMode === 'managed' ? helperAvailable === true : hasEndpoint);
 
         if (!janitorBridge && !hasToken && !hasEmail && !hasBrowserCfg) {
             return {
@@ -593,7 +601,7 @@ export function getProviderSetupPrompt(providerId, ctx = {}) {
                 severity: 'info',
                 icon: 'fa-solid fa-wand-magic-sparkles',
                 title: 'JanitorAI Requires Additional Setup',
-                message: 'Install the Tampermonkey bridge userscript (cl-janitor-bridge.user.js) or configure JanitorAI login / headless browser (cl-helper) in Settings to browse past Cloudflare and unlock full definitions.',
+                message: 'Choose "Userscript Bridge (No Headless Chrome)" in Settings + install cl-janitor-bridge.user.js in Tampermonkey, or configure Managed/External Browser mode for hidden definitions.',
                 actionLabel: 'Configure JanitorAI',
                 settingsSectionId: 'settingsJanitoraiSection',
                 focusInputId: 'settingsJanitoraiBrowserMode',
