@@ -2090,25 +2090,27 @@ export class BrowseView {
     }
 
     _injectSelectToggleButton() {
-        const filterContainer = document.getElementById('onlineFilterContent');
-        if (!filterContainer) return;
+        const slot = document.getElementById('onlineSelectSlot') || document.getElementById('onlineFilterContent');
+        if (!slot) return;
         const pid = this.provider?.id || '';
-        let btn = filterContainer.querySelector('.browse-select-toggle-btn');
-        if (btn && btn.dataset.selectOwner !== pid) {
-            btn.remove();
-            btn = null;
+        // Remove any stale select toggle from the other container
+        for (const old of document.querySelectorAll('.browse-select-toggle-btn')) {
+            if (old.parentElement !== slot || old.dataset.selectOwner !== pid) old.remove();
         }
+        let btn = slot.querySelector('.browse-select-toggle-btn');
         if (!btn) {
             btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = 'glass-btn browse-select-toggle-btn';
+            btn.className = 'online-tool-btn browse-select-toggle-btn';
             btn.dataset.selectOwner = pid;
-            btn.title = 'Select multiple characters to batch import';
-            btn.innerHTML = '<i class="fa-solid fa-square-check"></i><span>Select</span>';
+            btn.title = 'Select multiple cards to batch import (supports Shift+click range)';
+            btn.innerHTML = '<i class="fa-solid fa-square-check"></i> <span>Select Cards</span>';
             btn.addEventListener('click', () => this.toggleSelectMode());
-            filterContainer.appendChild(btn);
+            slot.appendChild(btn);
         }
         btn.classList.toggle('active', this._selectMode);
+        const label = btn.querySelector('span');
+        if (label) label.textContent = this._selectMode ? 'Exit Select' : 'Select Cards';
     }
 
     _getActiveBrowseGrids() {
@@ -2144,8 +2146,10 @@ export class BrowseView {
             grid.classList.add('browse-select-mode');
         }
 
-        const toggleBtn = document.querySelector('#onlineFilterContent .browse-select-toggle-btn');
+        const toggleBtn = document.querySelector('.browse-select-toggle-btn');
         toggleBtn?.classList.add('active');
+        const label = toggleBtn?.querySelector('span');
+        if (label) label.textContent = 'Exit Select';
 
         const root = this._selectContainer || document.getElementById('onlineView');
         if (root) {
@@ -2187,8 +2191,10 @@ export class BrowseView {
                 card.classList.remove('browse-selected');
             }
         }
-        const toggleBtn = document.querySelector('#onlineFilterContent .browse-select-toggle-btn');
+        const toggleBtn = document.querySelector('.browse-select-toggle-btn');
         toggleBtn?.classList.remove('active');
+        const label = toggleBtn?.querySelector('span');
+        if (label) label.textContent = 'Select Cards';
         document.getElementById('browseBatchImportBar')?.remove();
     }
 

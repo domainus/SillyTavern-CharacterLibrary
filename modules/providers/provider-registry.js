@@ -2,7 +2,11 @@
 
 import { invalidateSharedBaseLookup } from './browse-view.js';
 import { hasOnlineLorebooks, openOnlineLorebooksModal } from './online-lorebooks.js';
-import { openMultiSiteSearchModal } from './multi-search.js';
+
+async function launchMultiSiteSearch() {
+    const mod = await import('./multi-search.js');
+    mod.openMultiSiteSearchModal();
+}
 
 /** @type {Map<string, import('./provider-interface.js').ProviderBase>} */
 const providers = new Map();
@@ -182,18 +186,10 @@ export async function activateProvider(providerId, container, filterContainer) {
             filterContainer.innerHTML = filterHtml || '';
             filterContainer.dataset.renderedProvider = providerId;
         }
-        // Inject Online Lorebooks button for providers with a standalone Lorebooks catalog
-        if (hasOnlineLorebooks(providerId) && !filterContainer.querySelector('#providerLorebooksBtn')) {
-            const lbBtn = document.createElement('button');
-            lbBtn.type = 'button';
-            lbBtn.id = 'providerLorebooksBtn';
-            lbBtn.className = 'glass-btn browse-lorebooks-btn';
-            lbBtn.title = `Browse & import ${provider.name} Lorebooks`;
-            lbBtn.innerHTML = '<i class="fa-solid fa-book-atlas"></i><span>Lorebooks</span>';
-            lbBtn.addEventListener('click', () => openOnlineLorebooksModal(providerId));
-            filterContainer.appendChild(lbBtn);
-        }
     }
+
+    // Render dedicated Online Actions Bar right above #onlineView (visible on desktop, embedded, and mobile)
+    renderOnlineActionsBar(provider);
 
     // Render view - re-render when switching to a different provider
     const renderedId = container.dataset.renderedProvider;
@@ -317,6 +313,48 @@ export function getProviderForUrl(url, { accept } = {}) {
 // ========================================
 
 /**
+ * Render the dedicated Online Actions Bar above #onlineView so Characters vs Lorebooks,
+ * Search All Sites, and Select Cards are always clearly visible on desktop, embedded panel, and mobile.
+ * @param {import('./provider-interface.js').ProviderBase} provider
+ */
+function renderOnlineActionsBar(provider) {
+    const bar = document.getElementById('onlineActionsBar');
+    if (!bar || !provider) return;
+
+    const pid = provider.id;
+    const esc = (s) => coreAPI?.escapeHtml ? coreAPI.escapeHtml(String(s ?? '')) : String(s ?? '');
+    const providerHasLorebooks = hasOnlineLorebooks(pid);
+
+    bar.innerHTML = `
+        <div class="online-actions-group online-section-switch" role="group" aria-label="Browse section">
+            <span class="online-section-pill active" title="Currently browsing ${esc(provider.name)} characters">
+                <i class="fa-solid fa-users"></i> ${esc(provider.name)} Characters
+            </span>
+            ${providerHasLorebooks
+                ? `<button type="button" class="online-section-pill online-lorebooks-pill has-native" id="onlineBarLorebooksBtn" title="Browse, search, inspect, and import standalone ${esc(provider.name)} Lorebooks">
+                        <i class="fa-solid fa-book-atlas"></i> ${esc(provider.name)} Lorebooks
+                   </button>`
+                : `<button type="button" class="online-section-pill online-lorebooks-pill" id="onlineBarLorebooksBtn" title="${esc(provider.name)} does not host a standalone lorebooks catalog. Browse Lorebooks on ChubAI, Wyvern, CharaVault &amp; Saucepan.">
+                        <i class="fa-solid fa-book-atlas"></i> Browse Lorebooks <span class="online-pill-sub">(Chub · Wyvern · Vault · Saucepan)</span>
+                   </button>`}
+        </div>
+        <div class="online-actions-group online-tools-group">
+            <span id="onlineSelectSlot" class="online-select-slot"></span>
+            <button type="button" class="online-tool-btn primary" id="onlineBarSearchAllBtn" title="Search characters across all enabled sites at once">
+                <i class="fa-solid fa-magnifying-glass-plus"></i> Search All Sites
+            </button>
+        </div>
+    `;
+
+    document.getElementById('onlineBarLorebooksBtn')?.addEventListener('click', () => {
+        openOnlineLorebooksModal(providerHasLorebooks ? pid : 'chub');
+    });
+    document.getElementById('onlineBarSearchAllBtn')?.addEventListener('click', () => {
+        launchMultiSiteSearch();
+    });
+}
+
+/**
  * Build the provider selector dropdown HTML. Only shown when 2+ providers
  * have a browsable view. Renders a native `<select>` that library.js will
  * convert into a styled custom dropdown via `initCustomSelect()`.
@@ -357,7 +395,7 @@ function ensureSearchAllButton() {
     }
     if (!btn.dataset.wired) {
         btn.dataset.wired = '1';
-        btn.addEventListener('click', () => openMultiSiteSearchModal());
+        btn.addEventListener('click', () => launchMultiSiteSearch());
     }
 }
 

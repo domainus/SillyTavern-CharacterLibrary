@@ -14,7 +14,7 @@ import CoreAPI from './core-api.js';
 // CSS LOADER
 // ========================================
 
-const MODULE_CSS_VERSION = 84;
+const MODULE_CSS_VERSION = 85;
 
 function loadModuleCSS(path) {
     return new Promise((resolve) => {
@@ -411,6 +411,10 @@ async function initModuleSystem() {
         window.ProviderRegistry = ProviderRegistry;
         window.closeActiveBrowseDropdowns = ProviderRegistry.closeActiveBrowseDropdowns;
         window.debugLog?.(`[ModuleLoader] Providers registered and initialized (${ProviderRegistry.getAllProviders().length}/${providerImports.length})`);
+        window.dispatchEvent(new CustomEvent('cl-providers-ready'));
+        if (window.getCurrentView?.() === 'online') {
+            window.activateOnlineProvider?.();
+        }
     }
 
     // ============================

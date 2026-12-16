@@ -1217,6 +1217,11 @@ function switchProvider(providerId, { skipLoad = false } = {}) {
         sortSel.value = state.sort;
     }
 
+    const searchInput = document.getElementById('olbSearchInput');
+    if (searchInput) {
+        searchInput.placeholder = `Search ${adapter.name} lorebooks by name, keyword, or tag...`;
+    }
+
     syncNsfwBtn();
     syncSelectModeUI();
     closeDetailView();

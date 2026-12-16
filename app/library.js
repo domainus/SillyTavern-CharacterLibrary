@@ -6786,20 +6786,36 @@ let providerSelectorInitialized = false;
  * @param {string} [requestedId] — provider ID to activate (defaults to last-used or first)
  */
 function activateOnlineProvider(requestedId) {
-    const registry = window.ProviderRegistry;
-    if (!registry) return;
-
-    const viewProviders = registry.getViewProviders();
-    if (viewProviders.length === 0) return;
-
     const container = document.getElementById('onlineView');
     const filterContent = document.getElementById('onlineFilterContent');
+    const registry = window.ProviderRegistry;
+    if (!registry) {
+        if (container && !container.innerHTML.trim()) {
+            container.innerHTML = '<div class="browse-empty-state" style="padding: 48px 16px; text-align: center; opacity: 0.75;"><i class="fa-solid fa-spinner fa-spin" style="font-size: 1.5rem; margin-bottom: 10px; display: block;"></i>Loading online providers...</div>';
+        }
+        window.addEventListener('cl-providers-ready', () => {
+            if (currentView === 'online') activateOnlineProvider(requestedId);
+        }, { once: true });
+        return;
+    }
+
+    const viewProviders = registry.getViewProviders();
+    if (viewProviders.length === 0) {
+        if (container) {
+            container.innerHTML = '<div class="browse-empty-state" style="padding: 48px 16px; text-align: center; opacity: 0.8;"><i class="fa-solid fa-globe" style="font-size: 1.8rem; margin-bottom: 10px; display: block;"></i><p>All online providers are currently disabled.</p><p style="font-size: 0.85rem; opacity: 0.75;">Enable one or more providers under <strong>Settings → Online</strong>.</p></div>';
+        }
+        return;
+    }
+
     if (!container) return;
 
-    // Pick which provider to show
-    const targetId = requestedId
-        || lastOnlineProviderId
-        || viewProviders[0].id;
+    // Pick which provider to show (validate requested/remembered ID is still enabled)
+    const enabledIds = new Set(viewProviders.map(p => p.id));
+    const targetId = (requestedId && enabledIds.has(requestedId))
+        ? requestedId
+        : (lastOnlineProviderId && enabledIds.has(lastOnlineProviderId))
+            ? lastOnlineProviderId
+            : viewProviders[0].id;
 
     // Inject provider selector pills (once)
     if (!providerSelectorInitialized && viewProviders.length >= 2) {
@@ -6865,6 +6881,7 @@ function switchView(view) {
     hide('characterGrid');
     hide('smartCollectionsBar');
     hide('chatsView');
+    hide('onlineActionsBar');
     hide('onlineView');
 
     // When leaving online view, notify provider to clean up
@@ -6930,6 +6947,7 @@ function switchView(view) {
         if (mainSearch) {
             mainSearch.style.display = 'none';
         }
+        show('onlineActionsBar');
         show('onlineView');
         requestAnimationFrame(() => activateOnlineProvider());
     }
