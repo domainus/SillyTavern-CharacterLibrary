@@ -261,6 +261,8 @@ export async function activateProvider(providerId, container, filterContainer) {
 
     // Show recovery banner if extensions are still being recovered (ST lazy loading)
     updateRecoveryBanner();
+    // Prompt user when a provider requires authentication / bridge / cl-helper setup
+    updateProviderSetupBanner(providerId);
 }
 
 /**
@@ -274,6 +276,7 @@ export function deactivateCurrentProvider() {
         const filterContent = document.getElementById('onlineFilterContent');
         if (filterContent) filterContent.style.display = '';
     }
+    hideProviderSetupBanner();
     const provider = getActiveProvider();
     if (provider) {
         try { provider.deactivate(); } catch (e) { console.error('[ProviderRegistry] deactivate error:', e); }
@@ -371,7 +374,7 @@ function setOnlineSectionMode(mode, provider = getActiveProvider()) {
         onlineView?.classList.add('hidden');
         if (filterContent) filterContent.style.display = 'none';
         inlineHost.classList.remove('hidden');
-        const targetPid = (provider && hasOnlineLorebooks(provider.id)) ? provider.id : 'chub';
+        const targetPid = (provider && hasOnlineLorebooks(provider.id)) ? provider.id : 'all';
         mountOnlineLorebooksInline(inlineHost, targetPid);
         renderOnlineActionsBar(provider, 'lorebooks');
     } else {
@@ -411,8 +414,8 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
                 ? `<button type="button" class="online-section-pill online-lorebooks-pill has-native${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="Browse, search, inspect, and import standalone ${esc(provider.name)} Lorebooks inline">
                         <i class="fa-solid fa-book-atlas"></i> ${esc(provider.name)} Lorebooks
                    </button>`
-                : `<button type="button" class="online-section-pill online-lorebooks-pill${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="${esc(provider.name)} does not host a standalone lorebooks catalog. Browse Lorebooks on ChubAI, Wyvern, BotBooru, CharaVault &amp; Saucepan.">
-                        <i class="fa-solid fa-book-atlas"></i> Browse Lorebooks <span class="online-pill-sub">(Chub · Wyvern · BotBooru · Vault · Saucepan)</span>
+                : `<button type="button" class="online-section-pill online-lorebooks-pill${inLorebooks ? ' active' : ''}" id="onlineBarLorebooksBtn" title="${esc(provider.name)} does not host a standalone lorebooks catalog. Search all 5 Lorebook catalogs at once.">
+                        <i class="fa-solid fa-book-atlas"></i> All Lorebooks <span class="online-pill-sub">(5 Sites)</span>
                    </button>`}
         </div>
         <div class="online-actions-group online-tools-group">
@@ -453,30 +456,7 @@ export function renderProviderSelector(activeId) {
         return `<option value="${p.id}"${selected} data-icon-url="${iconUrl}"${status}>${p.name}</option>`;
     }).join('');
 
-    return `<select id="providerSelect" class="glass-select">${options}</select>` +
-        `<button type="button" id="onlineSearchAllBtn" class="provider-pill multi-search-pill" title="Search across all enabled sites at once"><i class="fa-solid fa-magnifying-glass-plus"></i> Search All</button>`;
-}
-
-/**
- * Ensure the "Search All" button exists inside #providerSelectorArea and is wired.
- */
-function ensureSearchAllButton() {
-    let btn = document.getElementById('onlineSearchAllBtn');
-    if (!btn) {
-        const selectorArea = document.getElementById('providerSelectorArea');
-        if (!selectorArea) return;
-        btn = document.createElement('button');
-        btn.type = 'button';
-        btn.id = 'onlineSearchAllBtn';
-        btn.className = 'provider-pill multi-search-pill';
-        btn.title = 'Search across all enabled sites at once';
-        btn.innerHTML = '<i class="fa-solid fa-magnifying-glass-plus"></i> Search All';
-        selectorArea.appendChild(btn);
-    }
-    if (!btn.dataset.wired) {
-        btn.dataset.wired = '1';
-        btn.addEventListener('click', () => launchMultiSiteSearch());
-    }
+    return `<select id="providerSelect" class="glass-select">${options}</select>`;
 }
 
 /**
@@ -489,7 +469,6 @@ function updateProviderSelector(activeId) {
         select.value = activeId;
         select.dispatchEvent(new Event('change', { bubbles: true }));
     }
-    ensureSearchAllButton();
 }
 
 /**
@@ -510,7 +489,207 @@ export function initProviderSelector(onSwitch) {
         // Convert to styled dropdown
         coreAPI?.initCustomSelect?.(select);
     }
-    ensureSearchAllButton();
+}
+
+// ========================================
+// PROACTIVE PROVIDER SETUP PROMPTS
+// ========================================
+
+let _helperHealthPromise = null;
+const _dismissedSetupPrompts = new Set();
+
+async function isClHelperReachable() {
+    if (_helperHealthPromise) return _helperHealthPromise;
+    _helperHealthPromise = (async () => {
+        try {
+            const resp = typeof coreAPI?.apiRequest === 'function'
+                ? await coreAPI.apiRequest('/plugins/cl-helper/health', 'GET')
+                : await fetch('/api/plugins/cl-helper/health');
+            if (!resp || !resp.ok) return false;
+            const data = await resp.json().catch(() => null);
+            return Boolean(data?.ok);
+        } catch {
+            return false;
+        }
+    })();
+    return _helperHealthPromise;
+}
+
+function isJanitorBridgeDetected() {
+    if (typeof window === 'undefined') return false;
+    return Boolean(
+        window.__clJanitorBridge
+        || window.__CL_JANITOR_BRIDGE__
+        || document?.documentElement?.dataset?.clJanitorBridge
+    );
+}
+
+/**
+ * Determine whether a provider needs additional setup (auth, userscript bridge,
+ * headless browser, or cl-helper) before browsing works reliably.
+ * Pure enough to unit-test with explicit context.
+ * @param {string} providerId
+ * @param {{ getSetting?: Function, helperAvailable?: boolean|null, janitorBridge?: boolean }} [ctx]
+ * @returns {Object|null}
+ */
+export function getProviderSetupPrompt(providerId, ctx = {}) {
+    const getSetting = ctx.getSetting || ((k) => coreAPI?.getSetting?.(k));
+    const helperAvailable = ctx.helperAvailable;
+    const janitorBridge = ctx.janitorBridge ?? isJanitorBridgeDetected();
+
+    if (providerId === 'saucepan') {
+        const hasToken = Boolean(String(getSetting('saucepanToken') || '').trim());
+        if (!hasToken) {
+            return {
+                providerId: 'saucepan',
+                severity: 'warning',
+                icon: 'fa-solid fa-key',
+                title: 'Saucepan Sign-In Required',
+                message: 'Saucepan returns HTTP 403 for anonymous searches. Sign in with your Saucepan account (via cl-helper) in Settings to browse characters — or browse Saucepan Lorebooks without signing in.',
+                actionLabel: 'Sign in to Saucepan',
+                settingsSectionId: 'settingsSaucepanSection',
+                focusInputId: 'settingsSaucepanHandle',
+                secondaryAction: { label: 'Browse Saucepan Lorebooks', mode: 'lorebooks' },
+            };
+        }
+        if (helperAvailable === false) {
+            return {
+                providerId: 'saucepan',
+                severity: 'warning',
+                icon: 'fa-solid fa-plug-circle-exclamation',
+                title: 'cl-helper Plugin Not Detected',
+                message: 'Saucepan routes API and image requests through the cl-helper SillyTavern server plugin.',
+                actionLabel: 'Open Saucepan Settings',
+                settingsSectionId: 'settingsSaucepanSection',
+            };
+        }
+        return null;
+    }
+
+    if (providerId === 'janitorai') {
+        const hasToken = Boolean(String(getSetting('janitoraiToken') || '').trim());
+        const hasEmail = Boolean(String(getSetting('janitoraiEmail') || '').trim());
+        const browserMode = String(getSetting('janitoraiBrowserMode') || 'managed');
+        const hasEndpoint = Boolean(String(getSetting('janitoraiBrowserEndpoint') || '').trim());
+        const hasBrowserCfg = browserMode === 'managed' ? helperAvailable === true : hasEndpoint;
+
+        if (!janitorBridge && !hasToken && !hasEmail && !hasBrowserCfg) {
+            return {
+                providerId: 'janitorai',
+                severity: 'info',
+                icon: 'fa-solid fa-wand-magic-sparkles',
+                title: 'JanitorAI Requires Additional Setup',
+                message: 'Install the Tampermonkey bridge userscript (cl-janitor-bridge.user.js) or configure JanitorAI login / headless browser (cl-helper) in Settings to browse past Cloudflare and unlock full definitions.',
+                actionLabel: 'Configure JanitorAI',
+                settingsSectionId: 'settingsJanitoraiSection',
+                focusInputId: 'settingsJanitoraiBrowserMode',
+            };
+        }
+        return null;
+    }
+
+    if (providerId === 'datacat' && helperAvailable === false) {
+        return {
+            providerId: 'datacat',
+            severity: 'warning',
+            icon: 'fa-solid fa-plug-circle-exclamation',
+            title: 'cl-helper Plugin Required for DataCat',
+            message: 'DataCat requires the cl-helper SillyTavern server plugin to proxy catalog searches and card extractions.',
+            actionLabel: 'Open DataCat Settings',
+            settingsSectionId: 'settingsDatacatSection',
+        };
+    }
+
+    if (providerId === 'charavault') {
+        const hasGateway = Boolean(String(getSetting('charavaultGatewayUrl') || '').trim());
+        if (!hasGateway && helperAvailable === false) {
+            return {
+                providerId: 'charavault',
+                severity: 'info',
+                icon: 'fa-solid fa-shield-halved',
+                title: 'CharaVault Proxy Recommended',
+                message: 'CharaVault blocks direct browser requests (CORS/CORP). Install cl-helper v1.13.3+ or set a custom Gateway URL in Settings.',
+                actionLabel: 'Open CharaVault Settings',
+                settingsSectionId: 'settingsCharavaultSection',
+            };
+        }
+    }
+
+    return null;
+}
+
+function hideProviderSetupBanner() {
+    const el = document.getElementById('onlineSetupBanner');
+    if (el) {
+        el.classList.add('hidden');
+        el.innerHTML = '';
+    }
+}
+
+function openProviderSettingsSection(sectionId, focusInputId = null) {
+    const opened = coreAPI?.openSettingsToSection?.('online', () => {
+        const section = sectionId ? document.getElementById(sectionId) : null;
+        if (section) {
+            section.open = true;
+            section.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        if (focusInputId) {
+            document.getElementById(focusInputId)?.focus?.();
+        }
+    });
+    if (!opened) {
+        coreAPI?.showToast?.('Open Settings → Online Providers to configure this source.', 'info');
+    }
+}
+
+async function updateProviderSetupBanner(providerId) {
+    const el = document.getElementById('onlineSetupBanner');
+    if (!el || !providerId || _dismissedSetupPrompts.has(providerId)) {
+        hideProviderSetupBanner();
+        return;
+    }
+
+    const helperAvailable = await isClHelperReachable();
+    if (activeProviderId !== providerId) return;
+
+    const prompt = getProviderSetupPrompt(providerId, { helperAvailable });
+    if (!prompt) {
+        hideProviderSetupBanner();
+        return;
+    }
+
+    const esc = (s) => coreAPI?.escapeHtml ? coreAPI.escapeHtml(String(s ?? '')) : String(s ?? '');
+    el.className = `online-setup-banner severity-${prompt.severity || 'info'}`;
+    el.innerHTML = `
+        <div class="online-setup-banner-icon"><i class="${esc(prompt.icon)}"></i></div>
+        <div class="online-setup-banner-body">
+            <strong>${esc(prompt.title)}</strong>
+            <span>${esc(prompt.message)}</span>
+        </div>
+        <div class="online-setup-banner-actions">
+            <button type="button" class="online-tool-btn primary" id="onlineSetupPrimaryBtn">
+                <i class="fa-solid fa-gear"></i> ${esc(prompt.actionLabel)}
+            </button>
+            ${prompt.secondaryAction ? `
+                <button type="button" class="online-tool-btn" id="onlineSetupSecondaryBtn">
+                    <i class="fa-solid fa-book-atlas"></i> ${esc(prompt.secondaryAction.label)}
+                </button>` : ''}
+            <button type="button" class="online-setup-dismiss-btn" id="onlineSetupDismissBtn" title="Dismiss">&times;</button>
+        </div>
+    `;
+
+    document.getElementById('onlineSetupPrimaryBtn')?.addEventListener('click', () => {
+        openProviderSettingsSection(prompt.settingsSectionId, prompt.focusInputId);
+    });
+    document.getElementById('onlineSetupSecondaryBtn')?.addEventListener('click', () => {
+        if (prompt.secondaryAction?.mode === 'lorebooks') {
+            setOnlineSectionMode('lorebooks', getActiveProvider());
+        }
+    });
+    document.getElementById('onlineSetupDismissBtn')?.addEventListener('click', () => {
+        _dismissedSetupPrompts.add(providerId);
+        hideProviderSetupBanner();
+    });
 }
 
 // ========================================

@@ -1055,3 +1055,91 @@
 .olb-modal-shell.olb-inline-mode .olb-detail {
     overflow: visible;
 }
+
+/* ── Unified Multi-Site Lorebook Search ("All Sites") ── */
+.olb-all-pill {
+    border-color: rgba(56, 189, 248, 0.42);
+    background: rgba(56, 189, 248, 0.12);
+    color: #bae6fd;
+}
+
+.olb-all-pill.active {
+    background: rgba(56, 189, 248, 0.28);
+    border-color: rgba(56, 189, 248, 0.78);
+    color: #fff;
+}
+
+.olb-dedupe-btn.hidden {
+    display: none !important;
+}
+
+.olb-dedupe-btn.active {
+    background: rgba(var(--accent-rgb, 139, 92, 246), 0.22);
+    border-color: rgba(var(--accent-rgb, 139, 92, 246), 0.55);
+    color: #fff;
+}
+
+.olb-multi-status {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.olb-multi-status.hidden {
+    display: none !important;
+}
+
+.olb-multi-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary, #cbd5e1);
+}
+
+.olb-multi-chip.done strong {
+    color: #fff;
+}
+
+.olb-multi-chip.loading {
+    color: #93c5fd;
+    border-color: rgba(147, 197, 253, 0.3);
+}
+
+.olb-multi-chip.error {
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.35);
+    background: rgba(248, 113, 113, 0.1);
+}
+
+.olb-provider-badge {
+    flex-shrink: 0;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    color: #bae6fd;
+}
+
+.olb-also-on {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 0.72rem;
+    color: var(--text-muted, #94a3b8);
+}
+
+.olb-also-pill {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0;
+}

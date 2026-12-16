@@ -3028,7 +3028,7 @@ html.cl-mobile .provider-pill.multi-search-pill {
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 10px;
-    padding: 10px 14px;
+    padding: 10px 56px 10px 14px;
     margin: 0 0 12px 0;
     border-radius: 12px;
     background: rgba(255, 255, 255, 0.04);
@@ -3378,4 +3378,150 @@ html.cl-mobile .browse-card-bg-dl-btn {
 html.cl-mobile .bg-import-widget {
     right: 12px;
     bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+}
+
+.bg-import-row.status-retrying {
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.08);
+}
+
+.browse-batch-lore-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 9px;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(56, 189, 248, 0.12);
+    color: #bae6fd;
+    font-size: 0.78rem;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+}
+
+.browse-batch-lore-toggle input {
+    accent-color: var(--accent, #8b5cf6);
+    margin: 0;
+}
+
+/* ── Proactive Provider Setup Banner & Saucepan Auth Prompt ── */
+.online-setup-banner {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 11px 14px;
+    margin: 0 0 12px 0;
+    border-radius: 12px;
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    background: rgba(56, 189, 248, 0.1);
+    color: var(--text-primary, #f1f5f9);
+}
+
+.online-setup-banner.hidden {
+    display: none !important;
+}
+
+.online-setup-banner.severity-warning {
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.1);
+}
+
+.online-setup-banner-icon {
+    font-size: 1.15rem;
+    color: #38bdf8;
+    flex-shrink: 0;
+}
+
+.online-setup-banner.severity-warning .online-setup-banner-icon {
+    color: #fbbf24;
+}
+
+.online-setup-banner-body {
+    flex: 1 1 260px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.84rem;
+    line-height: 1.4;
+}
+
+.online-setup-banner-body span {
+    color: var(--text-secondary, #cbd5e1);
+}
+
+.online-setup-banner-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.online-setup-dismiss-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted, #94a3b8);
+    font-size: 1.2rem;
+    line-height: 1;
+    padding: 4px 6px;
+    cursor: pointer;
+}
+
+.online-setup-dismiss-btn:hover {
+    color: #fff;
+}
+
+.saucepan-setup-card {
+    grid-column: 1 / -1;
+    max-width: 560px;
+    margin: 28px auto;
+    padding: 28px 24px;
+    border-radius: 16px;
+    text-align: center;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+}
+
+.saucepan-setup-icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background: rgba(251, 191, 36, 0.16);
+    color: #fbbf24;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.3rem;
+}
+
+.saucepan-setup-card h3 {
+    margin: 0;
+    border: none;
+    color: var(--text-primary, #fff);
+}
+
+.saucepan-setup-card p {
+    margin: 0;
+    color: var(--text-secondary, #cbd5e1);
+    font-size: 0.9rem;
+    line-height: 1.45;
+}
+
+.saucepan-setup-hint {
+    font-size: 0.8rem !important;
+    color: var(--text-muted, #94a3b8) !important;
+}
+
+.saucepan-setup-actions {
+    margin-top: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
 }

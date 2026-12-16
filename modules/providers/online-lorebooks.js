@@ -11,7 +11,7 @@ import {
     proxyEncode,
     CL_HELPER_PLUGIN_BASE,
 } from './provider-utils.js';
-import { enqueueBackgroundImport } from './background-import-queue.js';
+import { enqueueBackgroundImport, registerBackgroundQueueRunner } from './background-import-queue.js';
 
 // ========================================
 // PURE LOREBOOK NORMALIZERS (testable)
@@ -818,6 +818,134 @@ export function hasOnlineLorebooks(providerId) {
 }
 
 // ========================================
+// MULTI-SITE LOREBOOK MERGE & DEDUPE (pure, testable)
+// ========================================
+
+const MULTI_LOREBOOK_SORTS = [
+    { value: 'relevance', label: 'Relevance' },
+    { value: 'stars', label: 'Most Popular' },
+    { value: 'entries', label: 'Most Entries' },
+    { value: 'tokens', label: 'Most Tokens' },
+    { value: 'name', label: 'Name A–Z' },
+];
+
+const MULTI_LOREBOOK_TIMEOUT_MS = 12_000;
+
+export function normalizeLorebookSearchKey(name) {
+    return String(name ?? '')
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+}
+
+function lorebookQualityScore(item, rank) {
+    const entries = Math.max(0, Number(item.entryCount) || 0);
+    const stars = Math.max(0, Number(item.stars) || 0);
+    const tokens = Math.max(0, Number(item.tokenCount) || 0);
+    return (1000 / (rank + 1)) * 0.4
+        + Math.log10(stars + 1) * 24
+        + Math.log10(entries + 1) * 30
+        + Math.log10(tokens + 1) * 8
+        + (item.description ? 5 : 0)
+        + (item.locked ? -40 : 0);
+}
+
+/**
+ * Merge lorebook results from multiple providers into a single sorted list.
+ * When `dedupe: true`, groups books with the same normalized title, keeping the
+ * richest copy as primary and attaching `alsoOn: [{ providerId, providerName, url }]`.
+ * @param {Array<{ providerId: string, providerName: string, items: Array<Object> }>} perProviderResults
+ * @param {{ sort?: 'relevance'|'stars'|'entries'|'tokens'|'name', dedupe?: boolean }} [options]
+ * @returns {Array<Object>}
+ */
+export function mergeMultiLorebookResults(perProviderResults, { sort = 'relevance', dedupe = false } = {}) {
+    if (!Array.isArray(perProviderResults) || perProviderResults.length === 0) return [];
+    const flat = [];
+    for (const group of perProviderResults) {
+        if (!group || !Array.isArray(group.items)) continue;
+        const providerId = String(group.providerId || '');
+        const providerName = String(group.providerName || LOREBOOK_ADAPTERS[providerId]?.name || providerId);
+        group.items.forEach((rawItem, idx) => {
+            if (!rawItem || typeof rawItem !== 'object') return;
+            const stars = Number(rawItem.stars) || 0;
+            const entries = rawItem.entryCount != null ? Number(rawItem.entryCount) : -1;
+            const tokens = rawItem.tokenCount != null ? Number(rawItem.tokenCount) : -1;
+            flat.push({
+                ...rawItem,
+                providerId,
+                providerName,
+                alsoOn: [],
+                _rank: idx,
+                _relevance: (1000 / (idx + 1)) + Math.log10(Math.max(0, stars) + 1) * 18,
+                _quality: lorebookQualityScore(rawItem, idx),
+                _stars: stars,
+                _entries: entries,
+                _tokens: tokens,
+            });
+        });
+    }
+
+    let merged;
+    if (dedupe) {
+        const buckets = new Map();
+        for (const item of flat) {
+            const key = normalizeLorebookSearchKey(item.name) || `__lb_${item.providerId}_${item.id}_${buckets.size}`;
+            let list = buckets.get(key);
+            if (!list) { list = []; buckets.set(key, list); }
+            list.push(item);
+        }
+        merged = [];
+        for (const bucket of buckets.values()) {
+            if (bucket.length === 1) {
+                merged.push(bucket[0]);
+                continue;
+            }
+            bucket.sort((a, b) => (b._quality - a._quality) || (b._stars - a._stars) || (a._rank - b._rank));
+            const primary = { ...bucket[0], alsoOn: [] };
+            const seen = new Set([primary.providerId]);
+            for (let i = 1; i < bucket.length; i++) {
+                const alt = bucket[i];
+                if (seen.has(alt.providerId)) continue;
+                seen.add(alt.providerId);
+                primary.alsoOn.push({
+                    providerId: alt.providerId,
+                    providerName: alt.providerName,
+                    url: alt.url || '',
+                });
+            }
+            primary._relevance = Math.max(...bucket.map(b => b._relevance));
+            merged.push(primary);
+        }
+    } else {
+        merged = flat;
+    }
+
+    const sorted = [...merged];
+    switch (sort) {
+        case 'stars':
+            sorted.sort((a, b) => (b._stars - a._stars) || (b._relevance - a._relevance));
+            break;
+        case 'entries':
+            sorted.sort((a, b) => (b._entries - a._entries) || (b._relevance - a._relevance));
+            break;
+        case 'tokens':
+            sorted.sort((a, b) => (b._tokens - a._tokens) || (b._relevance - a._relevance));
+            break;
+        case 'name':
+            sorted.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' }));
+            break;
+        case 'relevance':
+        default:
+            sorted.sort((a, b) => (b._relevance - a._relevance) || (b._stars - a._stars));
+            break;
+    }
+
+    return sorted.map(({ _rank, _relevance, _quality, _stars, _entries, _tokens, ...clean }) => clean);
+}
+
+// ========================================
 // MODAL UI & IMPORT FLOW
 // ========================================
 
@@ -826,10 +954,13 @@ const state = {
     query: '',
     sort: 'star_count',
     nsfw: false,
+    dedupe: true,
     page: 1,
     hasMore: false,
     total: null,
     items: [],
+    multiResults: new Map(),
+    multiStatuses: new Map(),
     loading: false,
     gen: 0,
     selectedItem: null,
@@ -841,7 +972,13 @@ const state = {
 };
 
 function getItemKey(item, idx = 0) {
-    return `${state.providerId}:${item?.id != null ? String(item.id) : `idx-${idx}`}`;
+    const pid = item?.providerId || state.providerId;
+    return `${pid}:${item?.id != null ? String(item.id) : `idx-${idx}`}`;
+}
+
+function resolveItemAdapter(item) {
+    const pid = item?.providerId || state.providerId;
+    return LOREBOOK_ADAPTERS[pid] || null;
 }
 
 function esc(str) {
@@ -850,6 +987,10 @@ function esc(str) {
 }
 
 function getDefaultNsfw(providerId) {
+    if (providerId === 'all') {
+        return ['chubNsfw', 'wyvernNsfw', 'botbooruNsfw', 'charavaultNsfw', 'saucepanNsfw']
+            .some(k => CoreAPI.getSetting?.(k) === true);
+    }
     if (providerId === 'chub') return CoreAPI.getSetting?.('chubNsfw') === true;
     if (providerId === 'wyvern') return CoreAPI.getSetting?.('wyvernNsfw') === true;
     if (providerId === 'botbooru') return CoreAPI.getSetting?.('botbooruNsfw') === true;
@@ -929,6 +1070,9 @@ function ensureModal() {
                 <div class="olb-title-row">
                     <h3><i class="fa-solid fa-book-atlas"></i> Online Lorebooks</h3>
                     <div class="olb-provider-pills" id="olbProviderPills">
+                        <button type="button" class="olb-provider-pill olb-all-pill" data-provider="all" title="Search across all 5 lorebook catalogs at once">
+                            <i class="fa-solid fa-layer-group"></i> All Sites
+                        </button>
                         ${Object.values(LOREBOOK_ADAPTERS).map(a => `
                             <button type="button" class="olb-provider-pill" data-provider="${a.id}">
                                 <i class="${a.icon}"></i> ${esc(a.name)}
@@ -950,6 +1094,9 @@ function ensureModal() {
                     </button>
                 </div>
                 <select id="olbSortSelect" class="cl-select olb-sort-select"></select>
+                <button type="button" class="glass-btn olb-dedupe-btn hidden" id="olbDedupeBtn" title="Deduplicate identical lorebooks across sites">
+                    <i class="fa-solid fa-clone"></i> <span>Dedupe</span>
+                </button>
                 <button type="button" class="glass-btn olb-select-btn" id="olbSelectModeBtn" title="Select multiple lorebooks for batch import">
                     <i class="fa-solid fa-list-check"></i> <span>Select</span>
                 </button>
@@ -980,6 +1127,7 @@ function ensureModal() {
             </div>
 
             <div class="olb-body" id="olbBody">
+                <div class="olb-multi-status hidden" id="olbMultiStatus"></div>
                 <div class="olb-status-bar" id="olbStatusBar"></div>
                 <div class="olb-grid" id="olbGrid"></div>
                 <div class="olb-load-more-wrap hidden" id="olbLoadMoreWrap">
@@ -1034,8 +1182,17 @@ function ensureModal() {
         const pill = e.target.closest('.olb-provider-pill');
         if (!pill) return;
         const pid = pill.dataset.provider;
-        if (pid && LOREBOOK_ADAPTERS[pid] && pid !== state.providerId) {
+        if (pid && (pid === 'all' || LOREBOOK_ADAPTERS[pid]) && pid !== state.providerId) {
             switchProvider(pid);
+        }
+    });
+
+    // Multi-site dedupe toggle
+    document.getElementById('olbDedupeBtn')?.addEventListener('click', () => {
+        state.dedupe = !state.dedupe;
+        syncDedupeBtn();
+        if (state.providerId === 'all') {
+            rebuildMultiLorebookGrid();
         }
     });
 
@@ -1053,7 +1210,11 @@ function ensureModal() {
     // Sort
     document.getElementById('olbSortSelect')?.addEventListener('change', (e) => {
         state.sort = e.target.value;
-        loadPage(1, false);
+        if (state.providerId === 'all' && state.multiResults.size > 0) {
+            rebuildMultiLorebookGrid();
+        } else {
+            loadPage(1, false);
+        }
     });
 
     // Multi-select mode toggle & batch actions
@@ -1237,10 +1398,46 @@ function toggleCardSelection(item, idx) {
     syncSelectModeUI();
 }
 
-async function handleBatchImport() {
-    const adapter = LOREBOOK_ADAPTERS[state.providerId];
-    if (!adapter) return;
+function syncDedupeBtn() {
+    const btn = document.getElementById('olbDedupeBtn');
+    if (!btn) return;
+    btn.classList.toggle('hidden', state.providerId !== 'all');
+    btn.classList.toggle('active', state.dedupe);
+    btn.innerHTML = state.dedupe
+        ? '<i class="fa-solid fa-clone"></i> <span>Dedupe On</span>'
+        : '<i class="fa-solid fa-clone"></i> <span>Dedupe Off</span>';
+}
 
+function buildLorebookQueueDescriptor(adapterId, item) {
+    return {
+        providerId: adapterId,
+        item: {
+            id: item.id,
+            number: item.number,
+            fullPath: item.fullPath,
+            name: item.name,
+            creator: item.creator,
+            description: item.description,
+            url: item.url,
+        },
+    };
+}
+
+async function runPersistedLorebookImport(descriptor) {
+    const adapter = LOREBOOK_ADAPTERS[descriptor?.providerId];
+    if (!adapter || !descriptor?.item) {
+        return { ok: false, error: 'Lorebook provider unavailable' };
+    }
+    const book = await adapter.fetchDetail(descriptor.item);
+    if (!book._entryCount && book._lockedNotice) {
+        return { ok: false, error: book._lockedNotice };
+    }
+    const savedName = await importToSillyTavern(book.name, book);
+    CoreAPI.showToast?.(`Imported lorebook "${savedName}" (${book._entryCount} entries)`, 'success');
+    return { ok: true, savedName };
+}
+
+async function handleBatchImport() {
     const chosen = [];
     state.items.forEach((item, idx) => {
         const key = getItemKey(item, idx);
@@ -1250,21 +1447,17 @@ async function handleBatchImport() {
 
     let queued = 0;
     for (const { item } of chosen) {
+        const adapter = resolveItemAdapter(item);
+        if (!adapter) continue;
+        const descriptor = buildLorebookQueueDescriptor(adapter.id, item);
         const res = enqueueBackgroundImport({
             id: item.id,
             name: item.name,
             providerId: adapter.id,
             providerName: adapter.name,
             kind: 'lorebook',
-            run: async () => {
-                const book = await adapter.fetchDetail(item);
-                if (!book._entryCount && book._lockedNotice) {
-                    return { ok: false, error: book._lockedNotice };
-                }
-                const savedName = await importToSillyTavern(book.name, book);
-                CoreAPI.showToast?.(`Imported lorebook "${savedName}" (${book._entryCount} entries)`, 'success');
-                return { ok: true, savedName };
-            },
+            descriptor,
+            run: async () => runPersistedLorebookImport(descriptor),
         }, { silentToast: true });
         if (res.queued) queued++;
     }
@@ -1279,37 +1472,155 @@ async function handleBatchImport() {
     }
 }
 
+function renderMultiStatusStrip() {
+    const strip = document.getElementById('olbMultiStatus');
+    if (!strip) return;
+    if (state.providerId !== 'all') {
+        strip.classList.add('hidden');
+        strip.innerHTML = '';
+        return;
+    }
+    strip.classList.remove('hidden');
+    strip.innerHTML = Object.values(LOREBOOK_ADAPTERS).map(a => {
+        const st = state.multiStatuses.get(a.id) || { status: 'idle', count: 0 };
+        if (st.status === 'loading') {
+            return `<span class="olb-multi-chip loading"><i class="fa-solid fa-spinner fa-spin"></i> ${esc(a.name)}</span>`;
+        }
+        if (st.status === 'error') {
+            return `<span class="olb-multi-chip error" title="${esc(st.error || 'Error')}"><i class="fa-solid fa-triangle-exclamation"></i> ${esc(a.name)}</span>`;
+        }
+        return `<span class="olb-multi-chip done"><i class="${a.icon}"></i> ${esc(a.name)} <strong>${st.count}</strong></span>`;
+    }).join('');
+}
+
+function rebuildMultiLorebookGrid() {
+    const groups = [...state.multiResults.values()];
+    state.items = mergeMultiLorebookResults(groups, {
+        sort: state.sort,
+        dedupe: state.dedupe,
+    });
+    const status = document.getElementById('olbStatusBar');
+    if (status) {
+        const doneCount = [...state.multiStatuses.values()].filter(s => s.status === 'done').length;
+        const totalSites = Object.keys(LOREBOOK_ADAPTERS).length;
+        status.textContent = `All Sites (${doneCount}/${totalSites} catalogs) — ${state.items.length} lorebook${state.items.length === 1 ? '' : 's'}${state.dedupe ? ' (deduplicated)' : ''}`;
+    }
+    renderMultiStatusStrip();
+    renderGrid();
+    syncSelectModeUI();
+}
+
 function switchProvider(providerId, { skipLoad = false } = {}) {
-    const adapter = LOREBOOK_ADAPTERS[providerId] || LOREBOOK_ADAPTERS.chub;
-    state.providerId = adapter.id;
-    state.sort = adapter.sorts[0].value;
-    state.nsfw = getDefaultNsfw(adapter.id);
+    const isAll = providerId === 'all';
+    const adapter = isAll ? null : (LOREBOOK_ADAPTERS[providerId] || LOREBOOK_ADAPTERS.chub);
+    state.providerId = isAll ? 'all' : adapter.id;
+    const sorts = isAll ? MULTI_LOREBOOK_SORTS : adapter.sorts;
+    state.sort = sorts[0].value;
+    state.nsfw = getDefaultNsfw(state.providerId);
     state.page = 1;
     state.items = [];
+    state.multiResults.clear();
+    state.multiStatuses.clear();
     state.selectedKeys.clear();
 
     for (const pill of document.querySelectorAll('#olbProviderPills .olb-provider-pill')) {
-        pill.classList.toggle('active', pill.dataset.provider === adapter.id);
+        pill.classList.toggle('active', pill.dataset.provider === state.providerId);
     }
 
     const sortSel = document.getElementById('olbSortSelect');
     if (sortSel) {
-        sortSel.innerHTML = adapter.sorts.map(s => `<option value="${esc(s.value)}">${esc(s.label)}</option>`).join('');
+        sortSel.innerHTML = sorts.map(s => `<option value="${esc(s.value)}">${esc(s.label)}</option>`).join('');
         sortSel.value = state.sort;
     }
 
     const searchInput = document.getElementById('olbSearchInput');
     if (searchInput) {
-        searchInput.placeholder = `Search ${adapter.name} lorebooks by name, keyword, or tag...`;
+        searchInput.placeholder = isAll
+            ? 'Search lorebooks across ChubAI, Wyvern, Botbooru, CharaVault & Saucepan...'
+            : `Search ${adapter.name} lorebooks by name, keyword, or tag...`;
     }
 
     syncNsfwBtn();
+    syncDedupeBtn();
+    renderMultiStatusStrip();
     syncSelectModeUI();
     closeDetailView();
     if (!skipLoad) loadPage(1, false);
 }
 
+async function loadAllSitesPage(gen) {
+    const grid = document.getElementById('olbGrid');
+    const loadMoreWrap = document.getElementById('olbLoadMoreWrap');
+    loadMoreWrap?.classList.add('hidden');
+    state.hasMore = false;
+    state.total = null;
+    state.multiResults.clear();
+    state.multiStatuses.clear();
+    state.selectedKeys.clear();
+    state.items = [];
+
+    const adapters = Object.values(LOREBOOK_ADAPTERS);
+    for (const a of adapters) {
+        state.multiStatuses.set(a.id, { status: 'loading', count: 0 });
+    }
+    renderMultiStatusStrip();
+    if (grid) {
+        grid.innerHTML = `<div class="olb-loading"><i class="fa-solid fa-spinner fa-spin"></i> Searching lorebooks across all ${adapters.length} sites...</div>`;
+    }
+
+    const withTimeout = (promise, ms, label) => Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), ms)),
+    ]);
+
+    try {
+        await Promise.allSettled(adapters.map(async (adapter) => {
+            try {
+                const res = await withTimeout(
+                    adapter.search({
+                        query: state.query,
+                        sort: adapter.sorts[0].value,
+                        page: 1,
+                        nsfw: state.nsfw,
+                    }),
+                    MULTI_LOREBOOK_TIMEOUT_MS,
+                    adapter.name,
+                );
+                if (gen !== state.gen) return;
+                const list = Array.isArray(res?.items) ? res.items : [];
+                state.multiResults.set(adapter.id, {
+                    providerId: adapter.id,
+                    providerName: adapter.name,
+                    items: list,
+                });
+                state.multiStatuses.set(adapter.id, { status: 'done', count: list.length });
+            } catch (err) {
+                if (gen !== state.gen) return;
+                state.multiStatuses.set(adapter.id, {
+                    status: 'error',
+                    count: 0,
+                    error: err?.message || String(err),
+                });
+            }
+            if (gen === state.gen) {
+                rebuildMultiLorebookGrid();
+            }
+        }));
+    } finally {
+        if (gen === state.gen) {
+            state.loading = false;
+            rebuildMultiLorebookGrid();
+        }
+    }
+}
+
 async function loadPage(page, append) {
+    if (state.providerId === 'all') {
+        const gen = ++state.gen;
+        state.loading = true;
+        state.page = 1;
+        return loadAllSitesPage(gen);
+    }
     const adapter = LOREBOOK_ADAPTERS[state.providerId];
     if (!adapter) return;
     const gen = ++state.gen;
@@ -1383,6 +1694,7 @@ function renderGrid() {
     grid.innerHTML = state.items.map((item, idx) => {
         const key = getItemKey(item, idx);
         const isSelected = state.selectedKeys.has(key);
+        const showProviderBadge = state.providerId === 'all' && item.providerName;
         const stats = [];
         if (item.entryCount != null) stats.push(`<span><i class="fa-solid fa-list"></i> ${item.entryCount} entries</span>`);
         if (item.tokenCount != null) stats.push(`<span><i class="fa-solid fa-coins"></i> ${Number(item.tokenCount).toLocaleString()} tok</span>`);
@@ -1390,6 +1702,9 @@ function renderGrid() {
         const tagsHtml = (item.tags || []).slice(0, 5).map(t =>
             `<span class="olb-tag-chip" data-tag="${esc(t)}" title="Search lorebooks for ${esc(t)}">${esc(t)}</span>`
         ).join('');
+        const alsoOnHtml = item.alsoOn?.length
+            ? `<div class="olb-also-on"><span>Also on:</span> ${item.alsoOn.map(a => `<span class="olb-also-pill">${esc(a.providerName)}</span>`).join('')}</div>`
+            : '';
 
         return `
             <div class="olb-card${isSelected ? ' selected' : ''}" data-idx="${idx}">
@@ -1404,10 +1719,12 @@ function renderGrid() {
                         <div class="olb-card-name" title="${esc(item.name)}">${esc(item.name)}</div>
                         ${item.creator ? `<div class="olb-card-creator">by ${esc(item.creator)}</div>` : ''}
                     </div>
+                    ${showProviderBadge ? `<span class="olb-provider-badge">${esc(item.providerName)}</span>` : ''}
                     ${item.nsfw ? '<span class="olb-nsfw-pill">NSFW</span>' : ''}
                     ${item.locked ? '<span class="olb-lock-pill" title="Protected chapters"><i class="fa-solid fa-lock"></i></span>' : ''}
                 </div>
                 ${item.description ? `<div class="olb-card-desc">${esc(item.description.slice(0, 200))}</div>` : ''}
+                ${alsoOnHtml}
                 ${tagsHtml ? `<div class="olb-card-tags">${tagsHtml}</div>` : ''}
                 <div class="olb-card-footer">
                     <div class="olb-card-stats">${stats.join('')}</div>
@@ -1421,26 +1738,23 @@ function renderGrid() {
 }
 
 async function handleQuickImport(item, btn) {
-    const adapter = LOREBOOK_ADAPTERS[state.providerId];
+    const adapter = resolveItemAdapter(item);
     if (!adapter) return;
+    const descriptor = buildLorebookQueueDescriptor(adapter.id, item);
     const res = enqueueBackgroundImport({
         id: item.id,
         name: item.name,
         providerId: adapter.id,
         providerName: adapter.name,
         kind: 'lorebook',
+        descriptor,
         run: async () => {
-            const book = await adapter.fetchDetail(item);
-            if (!book._entryCount && book._lockedNotice) {
-                return { ok: false, error: book._lockedNotice };
-            }
-            const savedName = await importToSillyTavern(book.name, book);
-            CoreAPI.showToast?.(`Imported "${savedName}" (${book._entryCount} entries) into SillyTavern`, 'success');
-            if (btn && btn.isConnected) {
+            const out = await runPersistedLorebookImport(descriptor);
+            if (out.ok && btn && btn.isConnected) {
                 btn.innerHTML = '<i class="fa-solid fa-check"></i>';
                 btn.disabled = false;
             }
-            return { ok: true, savedName };
+            return out;
         },
     });
     if (res.queued && btn) {
@@ -1450,7 +1764,7 @@ async function handleQuickImport(item, btn) {
 }
 
 async function openDetailView(item) {
-    const adapter = LOREBOOK_ADAPTERS[state.providerId];
+    const adapter = resolveItemAdapter(item);
     if (!adapter) return;
     state.selectedItem = item;
     state.selectedBook = null;
@@ -2313,7 +2627,7 @@ export function mountOnlineLorebooksInline(container, providerId = 'chub') {
         }
     }
     modal.classList.add('hidden');
-    const target = LOREBOOK_ADAPTERS[providerId] ? providerId : 'chub';
+    const target = (providerId === 'all' || LOREBOOK_ADAPTERS[providerId]) ? providerId : 'all';
     if (state.providerId !== target || state.items.length === 0) {
         switchProvider(target);
     }
@@ -2330,12 +2644,12 @@ export function unmountOnlineLorebooksInline() {
     }
 }
 
-export function openOnlineLorebooksModal(providerId = 'chub', initialItem = null) {
+export function openOnlineLorebooksModal(providerId = 'all', initialItem = null) {
     const modal = ensureModal();
     unmountOnlineLorebooksInline();
     modal.classList.remove('hidden');
     window.pushOverlayGuard?.();
-    const target = LOREBOOK_ADAPTERS[providerId] ? providerId : 'chub';
+    const target = (providerId === 'all' || LOREBOOK_ADAPTERS[providerId]) ? providerId : 'all';
     if (initialItem) {
         switchProvider(target, { skipLoad: false });
         openDetailView(initialItem);
@@ -2349,6 +2663,177 @@ export function closeOnlineLorebooksModal() {
     closeDetailView();
     document.getElementById('onlineLorebooksModal')?.classList.add('hidden');
 }
+
+// ========================================
+// COMPANION LOREBOOK DISCOVERY & AUTO-LINKING
+// ========================================
+
+const COMPANION_LOREBOOK_PROVIDERS = new Set(['charavault', 'saucepan', 'wyvern', 'chub']);
+
+export function supportsCompanionLorebooks(providerId) {
+    return COMPANION_LOREBOOK_PROVIDERS.has(String(providerId || ''));
+}
+
+/**
+ * Discover standalone/companion lorebooks attached to an online character card.
+ * @param {string} providerId
+ * @param {{ key?: string, identifier?: string, name?: string, raw?: Object }} cardDesc
+ * @returns {Promise<Array<{ providerId: string, id: string|number, name: string, url?: string, rawBook?: Object }>>}
+ */
+export async function discoverCompanionLorebooks(providerId, cardDesc) {
+    if (!providerId || !cardDesc) return [];
+    const books = [];
+    const seen = new Set();
+    const pushBook = (b) => {
+        if (!b || b.id == null || b.id === '') return;
+        const k = `${b.providerId}:${b.id}`;
+        if (seen.has(k)) return;
+        seen.add(k);
+        books.push(b);
+    };
+
+    try {
+        if (providerId === 'charavault') {
+            const { fetchCvLinkedLorebooks } = await import('./charavault/charavault-api.js');
+            const fullPath = cardDesc.identifier || cardDesc.key || cardDesc.raw?.fullPath;
+            if (fullPath) {
+                const res = await fetchCvLinkedLorebooks(fullPath);
+                for (const lb of (res?.lorebooks || [])) {
+                    pushBook({
+                        providerId: 'charavault',
+                        id: lb.id ?? lb.lorebook_id ?? lb.name,
+                        name: lb.name || lb.title || `${cardDesc.name || 'Card'} Lorebook`,
+                        url: lb.id ? `https://charavault.net/lorebooks/${encodeURIComponent(lb.id)}` : '',
+                    });
+                }
+            }
+        } else if (providerId === 'saucepan') {
+            const { fetchSaucepanCompanionLorebooks } = await import('./saucepan/saucepan-api.js');
+            const compId = cardDesc.identifier || cardDesc.key || cardDesc.raw?.id;
+            if (compId) {
+                const res = await fetchSaucepanCompanionLorebooks(compId);
+                for (const lb of (res?.lorebooks || [])) {
+                    if (lb.locked && (!Array.isArray(lb.chapters) || lb.chapters.length === 0)) continue;
+                    pushBook({
+                        providerId: 'saucepan',
+                        id: lb.id,
+                        name: lb.name || `${cardDesc.name || 'Companion'} Lorebook`,
+                        url: lb.id ? `https://saucepan.ai/lorebook/${encodeURIComponent(lb.id)}` : '',
+                        rawBook: Array.isArray(lb.chapters) && lb.chapters.length > 0 ? lb : null,
+                    });
+                }
+            }
+        } else if (providerId === 'wyvern') {
+            let lorebooks = Array.isArray(cardDesc.raw?.lorebooks) ? cardDesc.raw.lorebooks : null;
+            const charId = cardDesc.identifier || cardDesc.key || cardDesc.raw?.id;
+            if ((!lorebooks || lorebooks.length === 0) && charId) {
+                const { WYVERN_API_BASE, getWyvernHeaders } = await import('./wyvern/wyvern-api.js');
+                const resp = await fetchWithProxy(`${WYVERN_API_BASE}/characters/${encodeURIComponent(charId)}`, {
+                    method: 'GET',
+                    headers: getWyvernHeaders(!!CoreAPI.getSetting?.('wyvernToken')),
+                }).catch(() => null);
+                if (resp?.ok) {
+                    const data = await resp.json().catch(() => null);
+                    lorebooks = Array.isArray(data?.lorebooks) ? data.lorebooks : (Array.isArray(data?.character?.lorebooks) ? data.character.lorebooks : []);
+                }
+            }
+            for (const lb of (lorebooks || [])) {
+                const lbId = lb?.id || lb?._id;
+                if (!lbId) continue;
+                pushBook({
+                    providerId: 'wyvern',
+                    id: lbId,
+                    name: lb.name || `${cardDesc.name || 'Character'} Lorebook`,
+                    url: `https://app.wyvern.chat/lorebooks/${encodeURIComponent(lbId)}`,
+                    rawBook: Array.isArray(lb.entries) && lb.entries.length > 0 ? lb : null,
+                });
+            }
+        } else if (providerId === 'chub') {
+            let related = Array.isArray(cardDesc.raw?.related_lorebooks) ? cardDesc.raw.related_lorebooks : null;
+            const fullPath = cardDesc.identifier || cardDesc.key || cardDesc.raw?.fullPath || cardDesc.raw?.full_path;
+            if ((!related || related.length === 0) && fullPath) {
+                const provider = CoreAPI.getProvider?.('chub');
+                const meta = await provider?.fetchMetadata?.(fullPath).catch(() => null);
+                related = Array.isArray(meta?.related_lorebooks) ? meta.related_lorebooks : [];
+            }
+            for (const entry of (related || [])) {
+                const lbId = typeof entry === 'object' ? (entry.id || entry.fullPath || entry.full_path) : entry;
+                if (lbId == null || lbId === '') continue;
+                const lbName = (typeof entry === 'object' && entry.name)
+                    ? entry.name
+                    : `${cardDesc.name || 'Character'} Lorebook`;
+                pushBook({
+                    providerId: 'chub',
+                    id: lbId,
+                    name: lbName,
+                    url: `https://chub.ai/lorebooks/${encodeURIComponent(lbId)}`,
+                });
+            }
+        }
+    } catch (err) {
+        CoreAPI.debugLog?.('[OnlineLorebooks] discoverCompanionLorebooks error:', providerId, err?.message || err);
+    }
+
+    return books;
+}
+
+/**
+ * Import a companion lorebook into SillyTavern World Info and link it to `targetAvatar`.
+ * First companion lorebook sets primary `extensions.world`; subsequent ones attach as auxiliary lorebooks.
+ * @param {{ bookSpec: Object, targetAvatar?: string, isPrimary?: boolean }} opts
+ */
+export async function importCompanionLorebookAndLink({ bookSpec, targetAvatar = '', isPrimary = true }) {
+    if (!bookSpec?.providerId) return { ok: false, error: 'Missing companion lorebook descriptor' };
+    const adapter = LOREBOOK_ADAPTERS[bookSpec.providerId];
+    if (!adapter) return { ok: false, error: `Unsupported lorebook provider: ${bookSpec.providerId}` };
+
+    let book;
+    if (bookSpec.rawBook) {
+        book = normalizeLorebookToSillyTavern(bookSpec.rawBook, {
+            name: bookSpec.name,
+            sourceProvider: bookSpec.providerId,
+            sourceId: bookSpec.id,
+            sourceUrl: bookSpec.url || '',
+        });
+    } else {
+        book = await adapter.fetchDetail({
+            id: bookSpec.id,
+            name: bookSpec.name,
+            url: bookSpec.url || '',
+        });
+    }
+
+    if (!book._entryCount && book._lockedNotice) {
+        return { ok: false, error: book._lockedNotice };
+    }
+
+    const savedName = await importToSillyTavern(book.name, book);
+    let linked = false;
+    if (targetAvatar) {
+        linked = isPrimary
+            ? await linkCharacterPrimary(targetAvatar, savedName)
+            : await linkCharacterAdditional(targetAvatar, savedName);
+        if (linked) {
+            await CoreAPI.fetchAndAddCharacter?.(targetAvatar).catch(() => null);
+        }
+    }
+
+    CoreAPI.showToast?.(
+        linked
+            ? `Imported & linked companion lorebook "${savedName}" (${book._entryCount} entries)`
+            : `Imported companion lorebook "${savedName}" (${book._entryCount} entries)`,
+        'success',
+    );
+    return { ok: true, savedName, linked, entryCount: book._entryCount };
+}
+
+// Register persistent background queue runners for reloaded sessions
+registerBackgroundQueueRunner('lorebook', (descriptor) => runPersistedLorebookImport(descriptor));
+registerBackgroundQueueRunner('companion-lorebook', (descriptor) => importCompanionLorebookAndLink({
+    bookSpec: descriptor.bookSpec,
+    targetAvatar: descriptor.targetAvatar || '',
+    isPrimary: descriptor.isPrimary !== false,
+}));
 
 // Expose globally so any provider filter bar can open it cleanly
 if (typeof window !== 'undefined') {

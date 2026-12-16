@@ -675,6 +675,7 @@ test('BackgroundImportQueue dedupes, paces, retries, cancels, and clears finishe
     const queue = new BackgroundImportQueue({
         delayFor: (pid) => (pid === 'botbooru' ? 50 : 10),
         sleep: async (ms) => { sleeps.push(ms); },
+        maxRetries: 0,
     });
 
     const r1 = queue.enqueue({
@@ -782,4 +783,161 @@ test('cl-helper exposes charavault-proxy and botbooru lorebooks allowlist', () =
     assert.match(helperSrc, /api\\\/lorebooks/);
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'extras/cl-helper/package.json'), 'utf8'));
     assert.equal(pkg.version, '1.13.3');
+});
+
+// ---------------------------------------------------------------------------
+// v7.7.0: Multi-site lorebook search, queue auto-retry/persistence,
+//         companion lorebooks, and proactive setup prompts
+// ---------------------------------------------------------------------------
+
+test('mergeMultiLorebookResults merges, sorts, and dedupes lorebooks across all 5 sites', async () => {
+    const { mergeMultiLorebookResults } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/online-lorebooks.js')).href
+    );
+
+    const groups = [
+        {
+            providerId: 'chub',
+            providerName: 'ChubAI',
+            items: [
+                { id: 1, name: 'Eldoria Atlas', stars: 120, entryCount: 45, tokenCount: 8200, url: 'https://chub.ai/lorebooks/1' },
+                { id: 2, name: 'Cyberpunk Neon', stars: 50, entryCount: 12, tokenCount: 2000, url: 'https://chub.ai/lorebooks/2' },
+            ],
+        },
+        {
+            providerId: 'botbooru',
+            providerName: 'Botbooru',
+            items: [
+                { id: 9, name: 'Eldoria Atlas!', stars: 40, entryCount: 80, tokenCount: 14000, url: 'https://botbooru.com/lorebook/9' },
+                { id: 10, name: 'Arcane Academy', stars: 300, entryCount: 30, tokenCount: 5000, url: 'https://botbooru.com/lorebook/10' },
+            ],
+        },
+    ];
+
+    const deduped = mergeMultiLorebookResults(groups, { sort: 'stars', dedupe: true });
+    assert.equal(deduped.length, 3);
+    assert.equal(deduped[0].name, 'Arcane Academy');
+    const eldoria = deduped.find(x => x.name.startsWith('Eldoria Atlas'));
+    assert.ok(eldoria);
+    assert.equal(eldoria.alsoOn.length, 1);
+
+    const byEntries = mergeMultiLorebookResults(groups, { sort: 'entries', dedupe: false });
+    assert.equal(byEntries.length, 4);
+    assert.equal(byEntries[0].entryCount, 80);
+});
+
+test('BackgroundImportQueue auto-retries transient errors with backoff and persists across reloads', async () => {
+    const { BackgroundImportQueue, isTransientDownloadError } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/background-import-queue.js')).href
+    );
+
+    assert.equal(isTransientDownloadError(new Error('HTTP 429 Too Many Requests')), true);
+    assert.equal(isTransientDownloadError(new Error('Failed to fetch')), true);
+    assert.equal(isTransientDownloadError(new Error('Character not found (404)')), false);
+
+    // In-memory localStorage mock
+    const mem = new Map();
+    const mockStorage = {
+        getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+        setItem: (k, v) => mem.set(k, String(v)),
+        removeItem: (k) => mem.delete(k),
+    };
+
+    const backoffSleeps = [];
+    let transientAttempts = 0;
+
+    const q1 = new BackgroundImportQueue({
+        delayFor: () => 0,
+        baseBackoffMs: 100,
+        maxBackoffMs: 1000,
+        maxRetries: 2,
+        sleep: async (ms) => { backoffSleeps.push(ms); },
+        storage: mockStorage,
+    });
+
+    q1.enqueue({
+        id: 't1',
+        name: 'Rate-Limited Card',
+        providerId: 'botbooru',
+        providerName: 'Botbooru',
+        kind: 'card',
+        descriptor: { providerId: 'botbooru', card: { key: 't1', name: 'Rate-Limited Card' } },
+        run: async () => {
+            transientAttempts++;
+            if (transientAttempts < 3) return { ok: false, error: 'HTTP 429 rate limit' };
+            return { ok: true };
+        },
+    });
+
+    // Non-transient error fails immediately and stays persisted for retry after reload
+    q1.enqueue({
+        id: 'f1',
+        name: 'Broken Card',
+        providerId: 'chub',
+        providerName: 'ChubAI',
+        kind: 'card',
+        descriptor: { providerId: 'chub', card: { key: 'f1', name: 'Broken Card' } },
+        run: async () => ({ ok: false, error: '404 Not Found' }),
+    });
+
+    for (let i = 0; i < 40 && q1.getSnapshot().active > 0; i++) {
+        await new Promise(r => setTimeout(r, 10));
+    }
+
+    assert.equal(transientAttempts, 3);
+    assert.deepEqual(backoffSleeps, [100, 200]);
+    assert.equal(q1.getSnapshot().done, 1);
+    assert.equal(q1.getSnapshot().failed, 1);
+
+    // Simulate reload: fresh queue restores persisted failed job and retries it via registered runner
+    const ranRestored = [];
+    const q2 = new BackgroundImportQueue({
+        delayFor: () => 0,
+        sleep: async () => {},
+        storage: mockStorage,
+    });
+    q2.registerRunner('card', async (desc) => {
+        ranRestored.push(desc.card.key);
+        return { ok: true };
+    });
+    const restored = q2.restoreFromStorage();
+    assert.equal(restored.restored, 1);
+    assert.equal(restored.failed, 1);
+    assert.equal(q2.retryAllFailed(), 1);
+    for (let i = 0; i < 30 && q2.getSnapshot().active > 0; i++) {
+        await new Promise(r => setTimeout(r, 10));
+    }
+    assert.deepEqual(ranRestored, ['f1']);
+    assert.equal(q2.getSnapshot().done, 1);
+});
+
+test('Companion lorebooks support & proactive provider setup prompts', async () => {
+    const { supportsCompanionLorebooks } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/online-lorebooks.js')).href
+    );
+    const { getProviderSetupPrompt } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/providers/provider-registry.js')).href
+    );
+
+    assert.equal(supportsCompanionLorebooks('chub'), true);
+    assert.equal(supportsCompanionLorebooks('wyvern'), true);
+    assert.equal(supportsCompanionLorebooks('charavault'), true);
+    assert.equal(supportsCompanionLorebooks('saucepan'), true);
+    assert.equal(supportsCompanionLorebooks('jannyai'), false);
+
+    // Saucepan without token prompts for sign-in; with token + helper returns null
+    const spPrompt = getProviderSetupPrompt('saucepan', { getSetting: () => '', helperAvailable: true });
+    assert.equal(spPrompt?.settingsSectionId, 'settingsSaucepanSection');
+    assert.equal(spPrompt?.secondaryAction?.mode, 'lorebooks');
+    assert.equal(getProviderSetupPrompt('saucepan', { getSetting: (k) => (k === 'saucepanToken' ? 'tok' : ''), helperAvailable: true }), null);
+
+    // JanitorAI without bridge/token/email/helper prompts for setup; with bridge returns null
+    const jaiPrompt = getProviderSetupPrompt('janitorai', { getSetting: () => '', helperAvailable: false, janitorBridge: false });
+    assert.equal(jaiPrompt?.settingsSectionId, 'settingsJanitoraiSection');
+    assert.equal(getProviderSetupPrompt('janitorai', { getSetting: () => '', helperAvailable: false, janitorBridge: true }), null);
+
+    // DataCat without cl-helper prompts for cl-helper
+    const dcPrompt = getProviderSetupPrompt('datacat', { getSetting: () => '', helperAvailable: false });
+    assert.equal(dcPrompt?.settingsSectionId, 'settingsDatacatSection');
+    assert.equal(getProviderSetupPrompt('datacat', { getSetting: () => '', helperAvailable: true }), null);
 });

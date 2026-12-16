@@ -3,7 +3,12 @@
 import CoreAPI from '../core-api.js';
 import { ProviderBase } from './provider-interface.js';
 import { normalizeBrowseName, isMobileMode, scrollBrowseListTop, fetchWithProxy, slugify } from './provider-utils.js';
-import { enqueueBackgroundImport } from './background-import-queue.js';
+import { enqueueBackgroundImport, registerBackgroundQueueRunner } from './background-import-queue.js';
+import {
+    supportsCompanionLorebooks,
+    discoverCompanionLorebooks,
+    importCompanionLorebookAndLink,
+} from './online-lorebooks.js';
 import { CHUB_API_BASE, getChubHeaders, extractNodes } from './chub/chub-api.js';
 import { BOTBOORU_BASE, fetchBotbooruUser } from './botbooru/botbooru-api.js';
 import { fetchCharactersByOwner, getCharacterPageUrl } from './pygmalion/pygmalion-api.js';
@@ -2333,6 +2338,7 @@ export class BrowseView {
 
     _renderBatchImportBar() {
         document.getElementById('browseBatchImportBar')?.remove();
+        const showLoreOpt = supportsCompanionLorebooks(this.provider?.id);
         const bar = document.createElement('div');
         bar.id = 'browseBatchImportBar';
         bar.className = 'browse-batch-bar';
@@ -2343,6 +2349,7 @@ export class BrowseView {
                 <span class="browse-batch-hint">Shift+click for range</span>
             </div>
             <div class="browse-batch-bar-actions">
+                ${showLoreOpt ? `<label class="browse-batch-lore-toggle" title="Automatically import & link any companion lorebooks attached to selected cards"><input type="checkbox" id="browseBatchIncludeLoreCb" checked> <i class="fa-solid fa-book-atlas"></i> + Lorebooks</label>` : ''}
                 <button type="button" class="glass-btn" id="browseBatchSelectVisibleBtn">Select Visible</button>
                 <button type="button" class="glass-btn" id="browseBatchClearBtn">Clear</button>
                 <button type="button" class="glass-btn primary" id="browseBatchImportGoBtn" disabled>
@@ -2465,7 +2472,13 @@ export class BrowseView {
                 const card = bgBtn.closest('.browse-card');
                 const desc = this._extractCardBatchDescriptor(card);
                 if (desc) {
-                    this.queueCardInBackground(desc, bgBtn);
+                    const hasLoreBadge = Boolean(
+                        card?.querySelector('.browse-feature-badge .fa-book, .browse-feature-badge .fa-book-atlas')
+                        || card?.dataset?.hasLorebook === 'true'
+                    );
+                    this.queueCardInBackground(desc, bgBtn, {
+                        includeCompanionLorebooks: hasLoreBadge && supportsCompanionLorebooks(this.provider?.id),
+                    });
                 }
                 return;
             }
@@ -2487,11 +2500,23 @@ export class BrowseView {
         this._bgQuickClickHandler = null;
     }
 
-    queueCardInBackground(cardDesc, triggerBtn = null, { silentToast = false } = {}) {
+    queueCardInBackground(cardDesc, triggerBtn = null, { silentToast = false, includeCompanionLorebooks = false } = {}) {
         if (!cardDesc) return null;
         const pid = this.provider?.id || '';
         const providerName = this.provider?.name || 'Online';
         const viewRef = this;
+        const withLore = Boolean(includeCompanionLorebooks && supportsCompanionLorebooks(pid));
+        const descriptor = {
+            providerId: pid,
+            card: {
+                key: cardDesc.key,
+                identifier: cardDesc.identifier,
+                name: cardDesc.name,
+                creator: cardDesc.creator,
+                raw: cardDesc.raw,
+            },
+            includeCompanionLorebooks: withLore,
+        };
 
         const res = enqueueBackgroundImport({
             id: cardDesc.key,
@@ -2499,6 +2524,7 @@ export class BrowseView {
             providerId: pid,
             providerName,
             kind: 'card',
+            descriptor,
             run: async () => {
                 const result = await viewRef._importOneBatchCard(cardDesc);
                 if (result?.ok) {
@@ -2509,6 +2535,9 @@ export class BrowseView {
                         triggerBtn.title = 'Imported to library';
                     }
                     CoreAPI.showToast?.(`Imported "${cardDesc.name}" in background`, 'success');
+                    if (withLore) {
+                        await enqueueCompanionLorebooksForCard(pid, providerName, cardDesc, result.avatarFileName);
+                    }
                 } else if (triggerBtn && triggerBtn.isConnected) {
                     triggerBtn.classList.remove('queued');
                     triggerBtn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i>';
@@ -2520,7 +2549,9 @@ export class BrowseView {
         if (res.queued && triggerBtn) {
             triggerBtn.classList.add('queued');
             triggerBtn.innerHTML = '<i class="fa-solid fa-clock"></i>';
-            triggerBtn.title = 'Queued in background downloads';
+            triggerBtn.title = withLore
+                ? 'Queued card + companion lorebooks in background'
+                : 'Queued in background downloads';
         }
         return res;
     }
@@ -2529,16 +2560,20 @@ export class BrowseView {
         const cards = Array.from(this._selectedCards.values());
         if (cards.length === 0) return;
 
+        const includeLore = Boolean(document.getElementById('browseBatchIncludeLoreCb')?.checked);
         let queued = 0;
         for (const card of cards) {
-            const res = this.queueCardInBackground(card, null, { silentToast: true });
+            const res = this.queueCardInBackground(card, null, {
+                silentToast: true,
+                includeCompanionLorebooks: includeLore,
+            });
             if (res?.queued) queued++;
         }
 
         this._exitSelectMode();
         if (queued > 0) {
             CoreAPI.showToast?.(
-                `Queued ${queued} card${queued === 1 ? '' : 's'} in background — keep browsing while they download`,
+                `Queued ${queued} card${queued === 1 ? '' : 's'}${includeLore ? ' (+ companion lorebooks)' : ''} in background — keep browsing while they download`,
                 'info',
                 4000,
             );
@@ -2633,6 +2668,25 @@ export class BrowseView {
                     this.closePreview();
                 });
                 controls.insertBefore(bgBtn, primaryBtn);
+
+                if (supportsCompanionLorebooks(this.provider?.id) && !controls.querySelector('.browse-modal-bg-lore-btn')) {
+                    const loreBtn = document.createElement('button');
+                    loreBtn.type = 'button';
+                    loreBtn.className = 'action-btn secondary browse-modal-bg-lore-btn';
+                    loreBtn.title = 'Queue card + all companion lorebooks in background and link them automatically';
+                    loreBtn.innerHTML = '<i class="fa-solid fa-book-atlas"></i> + Lore';
+                    loreBtn.addEventListener('click', () => {
+                        if (!this._lastClickedCardDesc) {
+                            CoreAPI.showToast?.('Click Import to download this card', 'info');
+                            return;
+                        }
+                        this.queueCardInBackground(this._lastClickedCardDesc, null, {
+                            includeCompanionLorebooks: true,
+                        });
+                        this.closePreview();
+                    });
+                    controls.insertBefore(loreBtn, primaryBtn);
+                }
             }
         }
     }
@@ -2813,6 +2867,84 @@ export class BrowseView {
         }
     }
 }
+
+/**
+ * Discover and enqueue companion lorebooks for a freshly imported character card,
+ * automatically linking them to `targetAvatar` in SillyTavern once imported.
+ */
+export async function enqueueCompanionLorebooksForCard(providerId, providerName, cardDesc, targetAvatar) {
+    if (!supportsCompanionLorebooks(providerId) || !cardDesc) return 0;
+    const books = await discoverCompanionLorebooks(providerId, cardDesc);
+    if (!books.length) return 0;
+
+    let queued = 0;
+    books.forEach((bookSpec, idx) => {
+        const isPrimary = idx === 0;
+        const descriptor = {
+            bookSpec: {
+                providerId: bookSpec.providerId,
+                id: bookSpec.id,
+                name: bookSpec.name,
+                url: bookSpec.url || '',
+            },
+            targetAvatar: targetAvatar || '',
+            isPrimary,
+        };
+        const res = enqueueBackgroundImport({
+            id: `${bookSpec.id}:${targetAvatar || 'unlinked'}`,
+            name: `${bookSpec.name} (for ${cardDesc.name || 'Card'})`,
+            providerId: bookSpec.providerId,
+            providerName: providerName || bookSpec.providerId,
+            kind: 'companion-lorebook',
+            descriptor,
+            run: async () => importCompanionLorebookAndLink({
+                bookSpec,
+                targetAvatar: targetAvatar || '',
+                isPrimary,
+            }),
+        }, { silentToast: true });
+        if (res.queued) queued++;
+    });
+
+    if (queued > 0) {
+        CoreAPI.showToast?.(
+            `Queued ${queued} companion lorebook${queued === 1 ? '' : 's'} for "${cardDesc.name || 'character'}" (auto-linking)`,
+            'info',
+            4000,
+        );
+    }
+    return queued;
+}
+
+// Persistent background queue runner for cards resumed after a page reload
+registerBackgroundQueueRunner('card', async (descriptor) => {
+    const pid = descriptor?.providerId;
+    const card = descriptor?.card;
+    if (!pid || !card) return { ok: false, error: 'Missing persisted card descriptor' };
+    const provider = window.ProviderRegistry?.getProvider?.(pid) || CoreAPI.getProvider?.(pid);
+    if (!provider) return { ok: false, error: `Provider "${pid}" not available` };
+
+    let result;
+    if (provider.browseView && typeof provider.browseView._importOneBatchCard === 'function') {
+        result = await provider.browseView._importOneBatchCard(card);
+    } else if (typeof provider.importCharacter === 'function') {
+        const opts = pid === 'janitorai' ? { requireDefinition: true } : {};
+        const imp = await provider.importCharacter(card.identifier || card.key, card.raw || {}, opts);
+        result = imp?.success
+            ? { ok: true, avatarFileName: imp.fileName }
+            : { ok: false, error: imp?.error || 'Import failed' };
+    } else {
+        return { ok: false, error: `Provider "${pid}" does not support import` };
+    }
+
+    if (result?.ok) {
+        CoreAPI.showToast?.(`Imported "${card.name}" in background`, 'success');
+        if (descriptor.includeCompanionLorebooks && supportsCompanionLorebooks(pid)) {
+            await enqueueCompanionLorebooksForCard(pid, provider.name, card, result.avatarFileName);
+        }
+    }
+    return result;
+});
 
 window.registerOverlay?.({
     id: 'browseAvatarViewer',

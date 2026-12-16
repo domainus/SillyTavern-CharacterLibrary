@@ -6900,6 +6900,7 @@ function switchView(view) {
     hide('smartCollectionsBar');
     hide('chatsView');
     hide('onlineActionsBar');
+    hide('onlineSetupBanner');
     hide('onlineLorebooksInline');
     hide('onlineView');
 

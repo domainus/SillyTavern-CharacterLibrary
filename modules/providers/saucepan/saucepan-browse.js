@@ -686,6 +686,16 @@ async function loadCharacters(append = false) {
     const grid = document.getElementById('saucepanGrid');
     const loadMoreBtn = document.getElementById('saucepanLoadMoreBtn');
 
+    // Saucepan's search API always returns HTTP 403 without a signed-in Bearer token.
+    // Prompt the user immediately with a direct Settings login button instead of failing with a bare 403.
+    if (!append && saucepanBrowseMode !== 'creator' && !hasSaucepanToken()) {
+        saucepanIsLoading = false;
+        if (grid) {
+            renderSaucepanAuthPrompt(grid, 'Sign in to Saucepan to browse and search companions.');
+        }
+        return;
+    }
+
     if (!append && grid) {
         renderSkeletonGrid(grid);
     }
@@ -799,15 +809,25 @@ async function loadCharacters(append = false) {
     } catch (err) {
         if (thisToken !== saucepanLoadToken) return;
         console.error('[SaucepanBrowse] Load error:', err);
-        showToast(`Saucepan load failed: ${err.message}`, 'error');
-        if (!append && grid) {
-            renderBrowseError(grid, {
-                provider: 'saucepan',
-                error: err,
-                view: `browse/${saucepanBrowseMode}`,
-                flags: { token: hasSaucepanToken(), nsfw: saucepanNsfwEnabled, hideExtreme: saucepanHideExtreme },
-                retry: () => loadCharacters(false),
-            });
+        const isAuthError = /\b(401|403)\b/i.test(String(err?.message || '')) || err?.status === 401 || err?.status === 403;
+        if (isAuthError && !append && grid) {
+            renderSaucepanAuthPrompt(
+                grid,
+                hasSaucepanToken()
+                    ? 'Your Saucepan session token was rejected (HTTP 403). Re-sign in or update your token in Settings.'
+                    : 'Saucepan requires signing in with a free account to browse companions (anonymous requests return HTTP 403).',
+            );
+        } else {
+            showToast(`Saucepan load failed: ${err.message}`, 'error');
+            if (!append && grid) {
+                renderBrowseError(grid, {
+                    provider: 'saucepan',
+                    error: err,
+                    view: `browse/${saucepanBrowseMode}`,
+                    flags: { token: hasSaucepanToken(), nsfw: saucepanNsfwEnabled, hideExtreme: saucepanHideExtreme },
+                    retry: () => loadCharacters(false),
+                });
+            }
         }
     } finally {
         if (thisToken === saucepanLoadToken) {
@@ -2136,6 +2156,34 @@ function markCardAsImported(charId) {
  * settings modal (library.html / library.js), so this reuses it rather than
  * duplicating a login modal.
  */
+function renderSaucepanAuthPrompt(grid, subtitle) {
+    if (!grid) return;
+    grid.innerHTML = `
+        <div class="saucepan-setup-card">
+            <div class="saucepan-setup-icon"><i class="fa-solid fa-key"></i></div>
+            <h3>Saucepan Sign-In Required</h3>
+            <p>${escapeHtml(subtitle)}</p>
+            <p class="saucepan-setup-hint">Tip: You can still browse and import Saucepan Lorebooks without signing in.</p>
+            <div class="saucepan-setup-actions">
+                <button type="button" class="action-btn primary" id="saucepanSetupSignInBtn">
+                    <i class="fa-solid fa-right-to-bracket"></i> Sign in to Saucepan
+                </button>
+                <button type="button" class="action-btn secondary" id="saucepanSetupLorebooksBtn">
+                    <i class="fa-solid fa-book-atlas"></i> Browse Saucepan Lorebooks
+                </button>
+                <button type="button" class="action-btn secondary" id="saucepanSetupRetryBtn">
+                    <i class="fa-solid fa-rotate-right"></i> Retry
+                </button>
+            </div>
+        </div>
+    `;
+    document.getElementById('saucepanSetupSignInBtn')?.addEventListener('click', () => openSaucepanAuthUI());
+    document.getElementById('saucepanSetupLorebooksBtn')?.addEventListener('click', () => {
+        window.ProviderRegistry?.setOnlineSectionMode?.('lorebooks');
+    });
+    document.getElementById('saucepanSetupRetryBtn')?.addEventListener('click', () => loadCharacters(false));
+}
+
 function openSaucepanAuthUI() {
     const opened = CoreAPI.openSettingsToSection('online', () => {
         const section = document.getElementById('settingsSaucepanSection');

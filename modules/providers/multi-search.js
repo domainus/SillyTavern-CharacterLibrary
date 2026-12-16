@@ -5,6 +5,8 @@
 import CoreAPI from '../core-api.js';
 import ProviderRegistry from './provider-registry.js';
 import { enqueueBackgroundImport } from './background-import-queue.js';
+import { enqueueCompanionLorebooksForCard } from './browse-view.js';
+import { supportsCompanionLorebooks } from './online-lorebooks.js';
 import {
     fetchWithProxy,
     readJsonClassified,
@@ -1426,12 +1428,26 @@ function queueMultiSearchItem(item, triggerBtn = null, { silentToast = false } =
         return { queued: false };
     }
 
+    const withLore = supportsCompanionLorebooks(item.providerId);
+    const cardDesc = {
+        key: String(item.id),
+        identifier: String(item.id),
+        name: item.name,
+        creator: item.creator || '',
+        raw: item.raw || { id: item.id, name: item.name },
+    };
+
     const res = enqueueBackgroundImport({
         id: item.id,
         name: item.name,
         providerId: item.providerId,
         providerName: item.providerName,
         kind: 'card',
+        descriptor: {
+            providerId: item.providerId,
+            card: cardDesc,
+            includeCompanionLorebooks: withLore,
+        },
         run: async () => {
             const args = adapter.resolveImportArgs
                 ? await adapter.resolveImportArgs(item)
@@ -1471,6 +1487,12 @@ function queueMultiSearchItem(item, triggerBtn = null, { silentToast = false } =
                 triggerBtn.innerHTML = '<i class="fa-solid fa-check"></i>';
             }
             CoreAPI.showToast?.(`Imported "${item.name}" (${item.providerName}) in background`, 'success');
+            if (withLore) {
+                await enqueueCompanionLorebooksForCard(item.providerId, item.providerName, {
+                    ...cardDesc,
+                    identifier: args.identifier || cardDesc.identifier,
+                }, result.fileName);
+            }
             return { ok: true, avatarFileName: result.fileName, summaryArgs };
         },
         onComplete: () => {
