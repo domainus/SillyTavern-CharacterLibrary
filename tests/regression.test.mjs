@@ -1370,3 +1370,63 @@ test('v8.3.0: fetchWithProxy caches safe GETs, deduplicates concurrent requests,
         clearProxyResponseCache();
     }
 });
+
+// ---------------------------------------------------------------------------
+// v8.3.1: Basic-Auth-safe /safe-proxy + slim Smart Collections accuracy
+// ---------------------------------------------------------------------------
+
+test('v8.3.1: cl-helper /safe-proxy blocks SSRF, strips WWW-Authenticate, and never leaks HTTP 401', async () => {
+    const { isPublicSafeProxyUrl, init } = await import(
+        pathToFileURL(path.join(ROOT, 'extras/cl-helper/index.js')).href
+    );
+    assert.equal(isPublicSafeProxyUrl('https://api.chub.ai/api/characters/search'), true);
+    assert.equal(isPublicSafeProxyUrl('http://127.0.0.1:8000/api/settings/get'), false);
+    assert.equal(isPublicSafeProxyUrl('http://localhost:8000/'), false);
+    assert.equal(isPublicSafeProxyUrl('http://192.168.1.10/'), false);
+    assert.equal(isPublicSafeProxyUrl('http://100.64.235.163:8000/'), false);
+    assert.equal(isPublicSafeProxyUrl('file:///etc/passwd'), false);
+
+    const routes = new Map();
+    const mockRouter = {
+        get: (p, h) => routes.set(`GET ${p}`, h),
+        post: (p, h) => routes.set(`POST ${p}`, h),
+        patch: () => {}, put: () => {}, delete: () => {}, all: () => {}, use: () => {},
+    };
+    await init(mockRouter);
+    const handler = routes.get('POST /safe-proxy');
+    assert.equal(typeof handler, 'function');
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response('unauthorized', {
+        status: 401,
+        headers: { 'www-authenticate': 'Basic realm="Upstream"', 'content-type': 'text/plain' },
+    });
+    try {
+        let wireStatus = 0;
+        const outHeaders = {};
+        await handler(
+            { body: { url: 'https://api.chub.ai/test', method: 'GET', headers: { Authorization: 'Bearer secret' } } },
+            {
+                setHeader: (k, v) => { outHeaders[k.toLowerCase()] = v; },
+                status: (c) => { wireStatus = c; return { send: () => {}, json: () => {} }; },
+            },
+        );
+        assert.equal(wireStatus, 200);
+        assert.equal(outHeaders['x-cl-upstream-status'], '401');
+        assert.equal(outHeaders['www-authenticate'], undefined);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test('v8.3.1: Smart Collections Needs Cleanup and Has Lorebook honor slim boolean flags', async () => {
+    const { evaluateCollection, BUILT_IN_COLLECTIONS } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/smart-collections.js')).href
+    );
+    const slimClean = { avatar: 'a.png', tags: ['Fantasy'], _hasDescription: true, _hasFirstMes: true, _hasLorebook: true };
+    const slimDirty = { avatar: 'b.png', tags: ['Fantasy'], _hasDescription: false, _hasFirstMes: true, _hasLorebook: false };
+    const cleanupCol = BUILT_IN_COLLECTIONS.find(c => c.id === 'builtin:needs_cleanup');
+    const loreCol = BUILT_IN_COLLECTIONS.find(c => c.id === 'builtin:has_lorebook');
+    assert.deepEqual(evaluateCollection([slimClean, slimDirty], cleanupCol).map(c => c.avatar), ['b.png']);
+    assert.deepEqual(evaluateCollection([slimClean, slimDirty], loreCol).map(c => c.avatar), ['a.png']);
+});

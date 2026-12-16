@@ -4820,7 +4820,7 @@ const _inflateAsync = promisify(zlib.inflate);
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
 const SLIM_TOKEN_FIELDS = ['description', 'personality', 'scenario', 'first_mes', 'system_prompt'];
-const SLIM_INDEX_SCHEMA = 2;
+const SLIM_INDEX_SCHEMA = 3;
 const SLIM_MAX_META_CHUNK = 16 * 1024 * 1024; // 16 MB safety cap for text chunk
 const SLIM_CREATOR_NOTES_CAP = 600;
 const SLIM_HEAVY_EXT_KEYS = new Set([
@@ -5024,6 +5024,19 @@ function buildSlimCharacterEntry(avatar, card, fileStat, lastChatMs = 0) {
     const slimData = { extensions };
     if (nickname) slimData.nickname = nickname;
 
+    // Pre-compute lightweight boolean flags before stripping heavy fields so Smart Collections
+    // ("Needs Cleanup", "Has Lorebook") stay 100% accurate on slim cards.
+    const descStr = String(d?.description ?? card?.description ?? '').trim();
+    const firstMesStr = String(d?.first_mes ?? card?.first_mes ?? '').trim();
+    const book = d?.character_book || card?.character_book;
+    let hasEmbeddedBook = false;
+    if (book && typeof book === 'object') {
+        if (Array.isArray(book.entries) && book.entries.length > 0) hasEmbeddedBook = true;
+        else if (book.entries && typeof book.entries === 'object' && Object.keys(book.entries).length > 0) hasEmbeddedBook = true;
+        else if (typeof book.name === 'string' && book.name.trim().length > 0 && book.entries === undefined) hasEmbeddedBook = true;
+    }
+    const hasLinkedWorld = String(extensions?.world || card?.world || '').trim().length > 0;
+
     return {
         avatar,
         name,
@@ -5039,6 +5052,9 @@ function buildSlimCharacterEntry(avatar, card, fileStat, lastChatMs = 0) {
         spec,
         spec_version: specVersion,
         _tokenEstimate: computeServerTokenEstimate(card),
+        _hasDescription: descStr.length > 0,
+        _hasFirstMes: firstMesStr.length > 0,
+        _hasLorebook: hasEmbeddedBook || hasLinkedWorld,
         _slimReady: true,
         data: slimData,
     };
@@ -5311,6 +5327,106 @@ function registerSlimLibraryRoutes(router) {
 }
 
 
+// =============================================================================
+// Basic-Auth-Safe Upstream Proxy (POST /safe-proxy)
+// Prevents browser "Sign in to SillyTavern" Basic Auth popups when ST has
+// basicAuthMode: true by carrying upstream Authorization headers inside the
+// JSON body and NEVER forwarding HTTP 401 / WWW-Authenticate to the browser.
+// =============================================================================
+
+const SAFE_PROXY_MAX_BODY_BYTES = 20 * 1024 * 1024; // 20 MB cap (cards/lorebooks/JSON)
+const SAFE_PROXY_ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
+const SAFE_PROXY_STRIP_REQ_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'upgrade', 'cookie']);
+const SAFE_PROXY_STRIP_RES_HEADERS = new Set([
+    'www-authenticate', 'proxy-authenticate', 'set-cookie',
+    'content-encoding', 'content-length', 'transfer-encoding', 'connection', 'keep-alive',
+]);
+
+export function isPublicSafeProxyUrl(rawUrl) {
+    try {
+        const u = new URL(String(rawUrl || ''));
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+        const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (!host) return false;
+        if (host === 'localhost' || host === '0.0.0.0' || host === '::1' || host.endsWith('.local') || host.endsWith('.internal')) {
+            return false;
+        }
+        // Block private IPv4 ranges (10/8, 127/8, 169.254/16, 172.16-31/12, 192.168/16, 100.64-127/10 CGNAT)
+        const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (ipv4) {
+            const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+            if (a === 10 || a === 127 || a === 0) return false;
+            if (a === 169 && b === 254) return false;
+            if (a === 172 && b >= 16 && b <= 31) return false;
+            if (a === 192 && b === 168) return false;
+            if (a === 100 && b >= 64 && b <= 127) return false;
+        }
+        // Block private/link-local IPv6
+        if (host.includes(':')) {
+            if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80') || host === '::') {
+                return false;
+            }
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function registerSafeProxyRoutes(router) {
+    router.post('/safe-proxy', async (req, res) => {
+        const { url, method = 'GET', headers = {}, body = null } = req.body || {};
+        if (!isPublicSafeProxyUrl(url)) {
+            return res.status(400).json({ error: 'Invalid or disallowed target URL' });
+        }
+        const upperMethod = String(method || 'GET').toUpperCase();
+        if (!SAFE_PROXY_ALLOWED_METHODS.has(upperMethod)) {
+            return res.status(400).json({ error: `Unsupported method: ${upperMethod}` });
+        }
+
+        const fwdHeaders = {};
+        if (headers && typeof headers === 'object') {
+            for (const [k, v] of Object.entries(headers)) {
+                const lk = String(k).toLowerCase();
+                if (!lk || SAFE_PROXY_STRIP_REQ_HEADERS.has(lk)) continue;
+                if (v !== undefined && v !== null) fwdHeaders[k] = String(v);
+            }
+        }
+        // Avoid brotli/zstd incompatibilities and ensure clean decompression
+        if (!Object.keys(fwdHeaders).some(k => k.toLowerCase() === 'accept-encoding')) {
+            fwdHeaders['Accept-Encoding'] = 'gzip, deflate';
+        }
+
+        try {
+            const fetchInit = { method: upperMethod, headers: fwdHeaders, redirect: 'follow' };
+            if (body !== null && body !== undefined && upperMethod !== 'GET' && upperMethod !== 'HEAD') {
+                fetchInit.body = typeof body === 'string' ? body : JSON.stringify(body);
+            }
+            const upstream = await fetch(url, fetchInit);
+            const buf = Buffer.from(await upstream.arrayBuffer());
+            if (buf.length > SAFE_PROXY_MAX_BODY_BYTES) {
+                return res.status(502).json({ error: 'Upstream response exceeded size cap' });
+            }
+
+            upstream.headers.forEach((v, k) => {
+                if (!SAFE_PROXY_STRIP_RES_HEADERS.has(k.toLowerCase())) {
+                    try { res.setHeader(k, v); } catch { /* ignore invalid header */ }
+                }
+            });
+            res.setHeader('X-CL-Upstream-Status', String(upstream.status));
+            res.setHeader('Cache-Control', 'no-store');
+            // CRITICAL: Never forward HTTP 401 to the browser on basicAuthMode SillyTavern
+            // instances — browsers invalidate Basic Auth creds or pop up a login prompt on 401!
+            // The client reconstructs upstream status 401 from X-CL-Upstream-Status.
+            const wireStatus = upstream.status === 401 ? 200 : upstream.status;
+            return res.status(wireStatus).send(buf);
+        } catch (err) {
+            return res.status(502).json({ error: `Upstream request failed: ${err?.message || err}` });
+        }
+    });
+}
+
+
 export async function init(router) {
     router.get('/health', (req, res) => {
         const auth = req.headers.authorization;
@@ -5319,6 +5435,7 @@ export async function init(router) {
             version: _runningVersion,
             thumbnails: _thumbsReady,
             slimIndex: Boolean(_charactersDir || req.user?.directories?.characters),
+            safeProxy: true,
             linked: _isLinkedInstall,
             installPath: __dirname,
             admin: !!req.user?.profile?.admin,
@@ -5419,6 +5536,7 @@ export async function init(router) {
 
     registerThumbnailRoutes(router);
     registerSlimLibraryRoutes(router);
+    registerSafeProxyRoutes(router);
     registerPygmalionRoutes(router);
     registerBotbooruRoutes(router);
     registerCharaVaultRoutes(router);

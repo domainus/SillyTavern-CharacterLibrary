@@ -10858,6 +10858,18 @@ const HEAVY_FIELDS = [
  * @returns {Object} Slim character with _slim: true marker
  */
 function slimCharacter(char) {
+    const descText = String(char.data?.description ?? char.description ?? '').trim();
+    const firstMesText = String(char.data?.first_mes ?? char.first_mes ?? '').trim();
+    const book = char.data?.character_book || char.character_book;
+    const hasEmbeddedBook = Boolean(
+        book && typeof book === 'object' && (
+            (Array.isArray(book.entries) && book.entries.length > 0)
+            || (book.entries && typeof book.entries === 'object' && Object.keys(book.entries).length > 0)
+            || (typeof book.name === 'string' && book.name.trim().length > 0 && book.entries === undefined)
+        )
+    );
+    const hasLinkedWorld = Boolean(String(char.data?.extensions?.world || char.world || '').trim());
+
     const slim = {
         avatar: char.avatar,
         name: char.name,
@@ -10884,6 +10896,9 @@ function slimCharacter(char) {
         _createDate: char._createDate,
         _dateLastChat: char._dateLastChat,
         _tokenEstimate: char._tokenEstimate,
+        _hasDescription: typeof char._hasDescription === 'boolean' ? char._hasDescription : descText.length > 0,
+        _hasFirstMes: typeof char._hasFirstMes === 'boolean' ? char._hasFirstMes : firstMesText.length > 0,
+        _hasLorebook: typeof char._hasLorebook === 'boolean' ? char._hasLorebook : (hasEmbeddedBook || hasLinkedWorld),
         _slimReady: Boolean(char._slimReady || (!char.shallow && typeof char._tokenEstimate === 'number')),
         _slim: true
     };
@@ -12164,19 +12179,66 @@ function buildCharacterCardHTML(char, virtualIndex) {
     return parts.join('');
 }
 
+function wireCardImageLifecycle(card, img, avatar, initialSrc) {
+    if (!card || !img) return;
+    const markLoaded = () => {
+        const src = img.currentSrc || img.getAttribute('src') || initialSrc;
+        if (src) _seenAvatarUrls.add(src);
+        card.classList.add('loaded');
+    };
+    const handleError = () => {
+        const curSrc = img.getAttribute('src') || '';
+        const stage = img.dataset.fallbackStage || '';
+        // 1. If a cl-helper thumbnail failed, seamlessly fall back to the full character PNG
+        if (!stage && avatar && curSrc.includes('/avatar-thumb/')) {
+            img.dataset.fallbackStage = 'full';
+            img.src = getCharacterAvatarUrl(avatar);
+            return;
+        }
+        // 2. Transient network/auth hiccup on the full PNG: retry once after a short delay
+        if (stage !== 'retry' && stage !== 'done' && avatar) {
+            img.dataset.fallbackStage = 'retry';
+            const base = getCharacterAvatarUrl(avatar);
+            const sep = base.includes('?') ? '&' : '?';
+            setTimeout(() => {
+                if (img.isConnected) img.src = `${base}${sep}retry=1`;
+            }, 350);
+            return;
+        }
+        // 3. Give up gracefully and reveal the card so it never stays stuck invisible at opacity:0
+        img.dataset.fallbackStage = 'done';
+        card.classList.add('loaded');
+    };
+
+    const looksCached = _seenAvatarUrls.has(initialSrc) || (img.complete && img.naturalWidth > 0);
+    if (looksCached) {
+        markLoaded();
+    } else if (img.complete && img.naturalWidth === 0) {
+        // Already failed synchronously before listener was attached
+        handleError();
+    } else {
+        img.addEventListener('load', markLoaded);
+        img.addEventListener('error', handleError);
+        // Safety net for browsers that finish decoding before load fires
+        if (typeof img.decode === 'function') {
+            img.decode().then(() => {
+                if (img.naturalWidth > 0) markLoaded();
+            }).catch(() => {});
+        }
+    }
+}
+
 function createCardsBatchHTML(charsWithIndices) {
     if (charsWithIndices.length === 0) return [];
     const html = charsWithIndices.map(({ char, index }) => buildCharacterCardHTML(char, index)).join('');
     const tmp = document.createElement('div');
     tmp.innerHTML = html;
     const cards = Array.from(tmp.children);
-    // Sync cache-hit promotion: buildCharacterCardHTML only consults the Set, so urls cached by the browser but not yet in the Set (eg. first view-switch) still flash. img.complete catches those.
     for (const card of cards) {
         if (card.classList.contains('loaded')) continue;
         const img = card.querySelector('.card-image');
-        if (img && img.complete && img.naturalWidth > 0) {
-            _seenAvatarUrls.add(img.src);
-            card.classList.add('loaded');
+        if (img) {
+            wireCardImageLifecycle(card, img, card.dataset.avatar || '', img.getAttribute('src') || '');
         }
     }
     return cards;
@@ -12248,22 +12310,12 @@ function createCharacterCard(char) {
     checkbox.appendChild(checkIcon);
     card.appendChild(checkbox);
     
-    // Avatar image
+    // Avatar image (with automatic thumbnail->full fallback + retry so cards never stick blank)
     const img = document.createElement('img');
     img.className = 'card-image';
     img.decoding = 'async';
     img.src = imgPath;
-    // Mobile sometimes reports img.complete=false right after src= even on cached avatars, so the Set lets rerenders skip the fade anyway
-    const looksCached = _seenAvatarUrls.has(imgPath) || (img.complete && img.naturalWidth > 0);
-    if (looksCached) {
-        _seenAvatarUrls.add(imgPath);
-        card.classList.add('loaded');
-    } else {
-        img.addEventListener('load', () => {
-            _seenAvatarUrls.add(imgPath);
-            card.classList.add('loaded');
-        }, { once: true });
-    }
+    wireCardImageLifecycle(card, img, char.avatar, imgPath);
     card.appendChild(img);
     
     // Overlay

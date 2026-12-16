@@ -105,7 +105,7 @@ export function getChubHeaders(includeAuth = true) {
 }
 
 export { fetchWithProxy } from '../provider-utils.js';
-import { proxyEncode } from '../provider-utils.js';
+import { proxyEncode, fetchWithProxy } from '../provider-utils.js';
 
 // ========================================
 // RESPONSE HELPERS
@@ -154,11 +154,10 @@ export async function fetchChubMetadata(fullPath) {
 
         let response;
         try {
-            response = await fetch(url, { headers: getChubHeaders(true) });
-        } catch (directError) {
-            debugLog('[Chub] Direct fetch failed, trying proxy:', directError.message);
-            const proxyUrl = `/proxy/${proxyEncode(url)}`;
-            response = await fetch(proxyUrl, { headers: getChubHeaders(true) });
+            response = await fetchWithProxy(url, { headers: getChubHeaders(true) });
+        } catch (err) {
+            debugLog('[Chub] Metadata fetch failed:', err?.message || err);
+            return null;
         }
 
         if (!response.ok) {
@@ -241,10 +240,11 @@ export async function fetchChubLinkedLorebook(projectId) {
     const headers = getChubHeaders(true);
     // Proxy only when fetch itself rejects (CORS/network); an HTTP error is a valid answer, not a proxy trigger.
     const tryFetch = async (url) => {
-        try { return await fetch(url, { headers }); }
-        catch (e) {
-            if (e.name === 'AbortError') throw e;
-            return await fetch(`/proxy/${proxyEncode(url)}`, { headers });
+        try {
+            return await fetchWithProxy(url, { headers });
+        } catch (e) {
+            if (e?.name === 'AbortError') throw e;
+            return { ok: false, status: e?.status || 500, json: async () => null };
         }
     };
     try {

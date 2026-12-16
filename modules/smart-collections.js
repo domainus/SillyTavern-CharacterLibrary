@@ -139,7 +139,7 @@ function resolveCharTags(char, ctx) {
 
 function charHasLorebook(char) {
     if (!char) return false;
-    if (char._meta?.has_lorebook === true || char.hasLorebook === true) return true;
+    if (char._hasLorebook === true || char._meta?.has_lorebook === true || char.hasLorebook === true) return true;
 
     const book = char.data?.character_book || char.character_book;
     if (book && typeof book === 'object') {
@@ -265,10 +265,14 @@ function matchesRule(char, rule, ctx, nowMs) {
         }
 
         case 'needs_cleanup': {
-            const desc = String(char?.data?.description ?? char?.description ?? '').trim();
-            const firstMes = String(char?.data?.first_mes ?? char?.first_mes ?? '').trim();
+            const hasDesc = typeof char?._hasDescription === 'boolean'
+                ? char._hasDescription
+                : String(char?.data?.description ?? char?.description ?? '').trim().length > 0;
+            const hasFirstMes = typeof char?._hasFirstMes === 'boolean'
+                ? char._hasFirstMes
+                : String(char?.data?.first_mes ?? char?.first_mes ?? '').trim().length > 0;
             const tags = resolveCharTags(char, ctx);
-            return !desc || !firstMes || tags.length === 0;
+            return !hasDesc || !hasFirstMes || tags.length === 0;
         }
 
         default:

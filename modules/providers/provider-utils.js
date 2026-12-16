@@ -298,6 +298,83 @@ function buildResponseFromCached(entry) {
     });
 }
 
+// Probe cl-helper once for Basic Auth + safeProxy support so same-origin /proxy/
+// requests NEVER overwrite SillyTavern's Basic Auth header or forward upstream 401s.
+let _helperBasicAuthState = null;
+let _helperBasicAuthPromise = null;
+
+async function probeHelperSafeProxy() {
+    if (_helperBasicAuthState) return _helperBasicAuthState;
+    if (_helperBasicAuthPromise) return _helperBasicAuthPromise;
+    _helperBasicAuthPromise = (async () => {
+        try {
+            if (typeof CoreAPI?.apiRequest !== 'function') {
+                return { available: false, basicAuth: false, safeProxy: false };
+            }
+            const resp = await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/health`);
+            if (!resp || !resp.ok) {
+                return { available: false, basicAuth: false, safeProxy: false };
+            }
+            const d = await resp.json().catch(() => null);
+            const state = {
+                available: Boolean(d?.ok),
+                basicAuth: Boolean(d?.basicAuth),
+                safeProxy: Boolean(d?.safeProxy),
+            };
+            _helperBasicAuthState = state;
+            return state;
+        } catch {
+            return { available: false, basicAuth: false, safeProxy: false };
+        } finally {
+            _helperBasicAuthPromise = null;
+        }
+    })();
+    return _helperBasicAuthPromise;
+}
+
+function normalizeHeadersObject(headers) {
+    const out = {};
+    if (!headers) return out;
+    const entries = headers instanceof Headers ? Array.from(headers.entries()) : Object.entries(headers);
+    for (const [k, v] of entries) {
+        if (k && v !== undefined && v !== null) out[k] = String(v);
+    }
+    return out;
+}
+
+function headersHasAuthorization(headers) {
+    if (!headers) return false;
+    const entries = headers instanceof Headers ? Array.from(headers.entries()) : Object.entries(headers);
+    return entries.some(([k]) => String(k).toLowerCase() === 'authorization');
+}
+
+async function fetchViaHelperSafeProxy(url, opts = {}) {
+    const reqHeaders = normalizeHeadersObject(opts.headers);
+    const method = String(opts.method || 'GET').toUpperCase();
+    const payload = {
+        url,
+        method,
+        headers: reqHeaders,
+        body: (opts.body !== undefined && opts.body !== null && method !== 'GET' && method !== 'HEAD')
+            ? (typeof opts.body === 'string' ? opts.body : String(opts.body))
+            : null,
+    };
+    const fetchOpts = {};
+    if (opts.signal) fetchOpts.signal = opts.signal;
+    const resp = await CoreAPI.apiRequest(`${CL_HELPER_PLUGIN_BASE}/safe-proxy`, 'POST', payload, fetchOpts);
+    const upstreamStatusHeader = resp.headers?.get?.('X-CL-Upstream-Status');
+    const actualStatus = upstreamStatusHeader ? Number(upstreamStatusHeader) : resp.status;
+    if (actualStatus !== resp.status) {
+        const bodyBuf = await resp.arrayBuffer();
+        const hdrs = new Headers();
+        resp.headers?.forEach?.((v, k) => {
+            if (k.toLowerCase() !== 'www-authenticate') hdrs.set(k, v);
+        });
+        return new Response(bodyBuf, { status: actualStatus, headers: hdrs });
+    }
+    return resp;
+}
+
 async function _fetchWithProxyUncached(url, opts = {}) {
     const origin = new URL(url).origin;
     if (!_proxyOrigins.has(origin)) {
@@ -322,9 +399,28 @@ async function _fetchWithProxyUncached(url, opts = {}) {
             }
         }
     }
+
+    // When SillyTavern uses basicAuthMode: true, route proxied calls through cl-helper's
+    // /safe-proxy so upstream Authorization headers never overwrite ST's Basic Auth header
+    // and upstream 401 / WWW-Authenticate responses never trigger a browser login popup!
+    const helperState = await probeHelperSafeProxy();
+    const useSafeProxy = helperState.safeProxy && (helperState.basicAuth || headersHasAuthorization(opts.headers));
+
     let r;
     try {
-        r = await fetch(`/proxy/${proxyEncode(url)}`, opts);
+        if (useSafeProxy) {
+            r = await fetchViaHelperSafeProxy(url, opts);
+        } else if (helperState.basicAuth && headersHasAuthorization(opts.headers)) {
+            // Even without cl-helper safeProxy, strip Authorization before hitting ST's /proxy/
+            // so we NEVER lock the user out with Basic Auth 401/429 popups!
+            const safeHeaders = {};
+            for (const [k, v] of Object.entries(normalizeHeadersObject(opts.headers))) {
+                if (k.toLowerCase() !== 'authorization') safeHeaders[k] = v;
+            }
+            r = await fetch(`/proxy/${proxyEncode(url)}`, { ...opts, headers: safeHeaders });
+        } else {
+            r = await fetch(`/proxy/${proxyEncode(url)}`, opts);
+        }
     } catch (e) {
         if (e?.name === 'AbortError') throw e;
         // Same-origin reject means ST itself is unreachable, not a provider problem
