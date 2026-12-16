@@ -1146,3 +1146,26 @@ test('Deep Card Quality, Creator Blocklist, Followed Feed merge, and Update Dash
     assert.equal(summary.lorebooksWithUpdates, 1);
     assert.equal(summary.errors, 1);
 });
+
+// ---------------------------------------------------------------------------
+// v8.1.0: Command Palette filtering & Site Rail / Card Hover Bar contracts
+// ---------------------------------------------------------------------------
+
+test('Command Palette filterPaletteCommands ranks prefix, substring, and keyword matches', async () => {
+    const { filterPaletteCommands } = await import(
+        pathToFileURL(path.join(ROOT, 'modules/command-palette.js')).href
+    );
+    const sample = [
+        { id: '1', label: 'Search All 13 Sites', category: 'Online', keywords: 'multi unified' },
+        { id: '2', label: 'Switch Provider → RisuRealm', category: 'Provider', keywords: 'risurealm' },
+        { id: '3', label: 'Tag Auto-Normalizer Rules', category: 'Tool', keywords: 'clean tags alias' },
+    ];
+    assert.equal(filterPaletteCommands(sample, '').length, 3);
+    const r1 = filterPaletteCommands(sample, 'risu');
+    assert.equal(r1.length, 1);
+    assert.equal(r1[0].id, '2');
+    const r2 = filterPaletteCommands(sample, 'clean alias');
+    assert.equal(r2.length, 1);
+    assert.equal(r2[0].id, '3');
+    assert.equal(filterPaletteCommands(sample, 'nonexistentxyz').length, 0);
+});

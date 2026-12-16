@@ -14,7 +14,7 @@ import CoreAPI from './core-api.js';
 // CSS LOADER
 // ========================================
 
-const MODULE_CSS_VERSION = 89;
+const MODULE_CSS_VERSION = 90;
 
 function loadModuleCSS(path) {
     return new Promise((resolve) => {
@@ -519,6 +519,11 @@ function setupLazyChats() {
         const mod = await import('./tag-normalizer.js');
         return mod.openTagNormalizerModal(...args);
     };
+
+    // Wire Cmd+K / Ctrl+K Command Palette immediately (lightweight ESM)
+    import('./command-palette.js').catch((err) => {
+        console.warn('[ModuleLoader] Command Palette failed to load:', err);
+    });
 }
 
 

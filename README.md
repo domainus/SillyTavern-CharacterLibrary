@@ -1,10 +1,11 @@
 # SillyTavern Character Library
 
-> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v8.0.0)**
+> **Actively Maintained Community Fork (`domainus/SillyTavern-CharacterLibrary`, v8.1.0)**
 >
 > Upstream (`Sillyanonymous/SillyTavern-CharacterLibrary`) paused development to build standalone *Project Σ*. This fork continues active development, bug fixes, and feature additions directly for SillyTavern!
 >
-> ### What's New in This Fork (v7.3.0 – v8.0.0)
+> ### What's New in This Fork (v7.3.0 – v8.1.0)
+> - **Redesigned Online Workspace (Collapsible Site Rail, Card Hover Quick-Bar & `Cmd+K` Command Palette)** — Browse all 13 providers from a collapsible left Site Rail with `LB` lorebook indicators and quick shortcuts, act on cards directly from a sleek hover bar (`Queue`, `+ Lore`, `Block Creator`) with monospace tabular-nums stats, and press `Cmd+K` / `Ctrl+K` anywhere to jump to any provider, lorebook catalog, Anti-Slop preset, or tool.
 > - **13 Online Character Providers + Proactive Setup Prompts** — ChubAI, CharacterTavern (SvelteKit), Wyvern, Pygmalion, BotBooru, JannyAI, JanitorAI (now with **Userscript Bridge / No Headless Chrome** mode!), Saucepan, DataCat, **SpicyChat**, **CharaVault** (via `cl-helper` proxy), **RisuRealm** (PNG-V3), and **AICharacterCards**.
 > - **Unified Multi-Site Search ("Search All") & 6-Site Lorebooks Browser ("All Sites")** — Search across all 13 character providers or all 6 lorebook catalogs (**ChubAI, Wyvern, BotBooru, CharaVault, Saucepan, AICharacterCards**) simultaneously with inline view mode, deduplication, and background batch importing.
 > - **Anti-Slop / Low-Quality Bot Filter + Deep Preview Analysis + Creator Blocklist** — Scores cards (0–100) across all 13 sites & Search All, hides/dims low-quality slop, runs deeper definition/greeting checks inside preview modals, and supports 1-click creator blocking.

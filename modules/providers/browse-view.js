@@ -2467,15 +2467,34 @@ export class BrowseView {
 
     _injectBgQuickDownloadButtons(container) {
         if (!container) return;
+        const canLore = supportsCompanionLorebooks(this.provider?.id);
         for (const card of container.querySelectorAll('.browse-card')) {
             const imgWrap = card.querySelector('.browse-card-image');
-            if (!imgWrap || imgWrap.querySelector('.browse-card-bg-dl-btn')) continue;
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'browse-card-bg-dl-btn';
-            btn.title = 'Download in background (keep browsing)';
-            btn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i>';
-            imgWrap.appendChild(btn);
+            if (!imgWrap || imgWrap.querySelector('.browse-card-hover-bar')) continue;
+
+            const hasLoreBadge = Boolean(
+                card.querySelector('.browse-feature-badge .fa-book, .browse-feature-badge .fa-book-atlas, .has-lorebook')
+                || card.dataset?.hasLorebook === 'true'
+            );
+            const creatorEl = card.querySelector('.browse-card-creator-link, .browse-card-creator');
+            const hasCreator = Boolean((creatorEl?.dataset?.author || creatorEl?.dataset?.creatorName || creatorEl?.textContent || '').trim());
+
+            const bar = document.createElement('div');
+            bar.className = 'browse-card-hover-bar';
+            bar.innerHTML = `
+                <button type="button" class="browse-card-hover-btn primary browse-card-bg-dl-btn" title="Queue download in background (keep browsing)">
+                    <i class="fa-solid fa-cloud-arrow-down"></i> <span>Queue</span>
+                </button>
+                ${(canLore && hasLoreBadge) ? `
+                    <button type="button" class="browse-card-hover-btn browse-card-bg-lore-btn" title="Queue card + companion lorebooks &amp; auto-link">
+                        <i class="fa-solid fa-book-atlas"></i> <span>+ Lore</span>
+                    </button>` : ''}
+                ${hasCreator ? `
+                    <button type="button" class="browse-card-hover-btn icon-only browse-card-block-creator-btn" title="Block this creator in Anti-Slop filter">
+                        <i class="fa-solid fa-user-slash"></i>
+                    </button>` : ''}
+            `;
+            imgWrap.appendChild(bar);
         }
     }
 
@@ -2483,6 +2502,32 @@ export class BrowseView {
         this._detachBgQuickDownloadHandler();
         if (!root) return;
         this._bgQuickClickHandler = (e) => {
+            const bgLoreBtn = e.target?.closest?.('.browse-card-bg-lore-btn');
+            if (bgLoreBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                const card = bgLoreBtn.closest('.browse-card');
+                const desc = this._extractCardBatchDescriptor(card);
+                if (desc) {
+                    this.queueCardInBackground(desc, bgLoreBtn, { includeCompanionLorebooks: true });
+                }
+                return;
+            }
+            const blockBtn = e.target?.closest?.('.browse-card-block-creator-btn');
+            if (blockBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                const card = blockBtn.closest('.browse-card');
+                const desc = this._extractCardBatchDescriptor(card);
+                const creator = (desc?.creator || '').trim().replace(/^@/, '');
+                if (creator) {
+                    blockCreator(creator);
+                    CoreAPI.showToast?.(`Blocked creator "${creator}" in Anti-Slop`, 'warning');
+                }
+                return;
+            }
             const bgBtn = e.target?.closest?.('.browse-card-bg-dl-btn');
             if (bgBtn) {
                 e.preventDefault();
@@ -2537,6 +2582,9 @@ export class BrowseView {
             includeCompanionLorebooks: withLore,
         };
 
+        const isHoverBtn = Boolean(triggerBtn?.classList?.contains('browse-card-hover-btn'));
+        const origBtnHtml = triggerBtn ? triggerBtn.innerHTML : '';
+
         const res = enqueueBackgroundImport({
             id: cardDesc.key,
             name: cardDesc.name || 'Character',
@@ -2550,7 +2598,9 @@ export class BrowseView {
                     if (triggerBtn && triggerBtn.isConnected) {
                         triggerBtn.classList.remove('queued');
                         triggerBtn.classList.add('done');
-                        triggerBtn.innerHTML = '<i class="fa-solid fa-check"></i>';
+                        triggerBtn.innerHTML = isHoverBtn
+                            ? '<i class="fa-solid fa-check"></i> <span>Saved</span>'
+                            : '<i class="fa-solid fa-check"></i>';
                         triggerBtn.title = 'Imported to library';
                     }
                     CoreAPI.showToast?.(`Imported "${cardDesc.name}" in background`, 'success');
@@ -2559,7 +2609,7 @@ export class BrowseView {
                     }
                 } else if (triggerBtn && triggerBtn.isConnected) {
                     triggerBtn.classList.remove('queued');
-                    triggerBtn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i>';
+                    triggerBtn.innerHTML = origBtnHtml || '<i class="fa-solid fa-cloud-arrow-down"></i>';
                 }
                 return result;
             },
@@ -2567,7 +2617,9 @@ export class BrowseView {
 
         if (res.queued && triggerBtn) {
             triggerBtn.classList.add('queued');
-            triggerBtn.innerHTML = '<i class="fa-solid fa-clock"></i>';
+            triggerBtn.innerHTML = isHoverBtn
+                ? '<i class="fa-solid fa-clock"></i> <span>Queued</span>'
+                : '<i class="fa-solid fa-clock"></i>';
             triggerBtn.title = withLore
                 ? 'Queued card + companion lorebooks in background'
                 : 'Queued in background downloads';

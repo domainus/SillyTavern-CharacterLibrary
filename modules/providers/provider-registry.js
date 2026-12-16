@@ -243,8 +243,9 @@ export async function activateProvider(providerId, container, filterContainer) {
         container.dataset.renderedProvider = providerId;
     }
 
-    // Update provider selector pills if present
+    // Update provider selector pills & collapsible Site Rail
     updateProviderSelector(providerId);
+    renderOnlineSiteRail(providerId);
 
     try {
         const providerDefaults = coreAPI?.getSetting?.('providerDefaults') || {};
@@ -371,7 +372,7 @@ export function getProviderForUrl(url, { accept } = {}) {
  * @param {'characters'|'lorebooks'} mode
  * @param {import('./provider-interface.js').ProviderBase} [provider]
  */
-function setOnlineSectionMode(mode, provider = getActiveProvider()) {
+function setOnlineSectionMode(mode, provider = getActiveProvider(), explicitTargetPid = null) {
     const inlineHost = document.getElementById('onlineLorebooksInline');
     const onlineView = document.getElementById('onlineView');
     const filterContent = document.getElementById('onlineFilterContent');
@@ -380,7 +381,7 @@ function setOnlineSectionMode(mode, provider = getActiveProvider()) {
         onlineView?.classList.add('hidden');
         if (filterContent) filterContent.style.display = 'none';
         inlineHost.classList.remove('hidden');
-        const targetPid = (provider && hasOnlineLorebooks(provider.id)) ? provider.id : 'all';
+        const targetPid = explicitTargetPid || ((provider && hasOnlineLorebooks(provider.id)) ? provider.id : 'all');
         mountOnlineLorebooksInline(inlineHost, targetPid);
         renderOnlineActionsBar(provider, 'lorebooks');
     } else {
@@ -393,6 +394,123 @@ function setOnlineSectionMode(mode, provider = getActiveProvider()) {
         if (provider?.browseView?.supportsBatchSelect) {
             provider.browseView._injectSelectToggleButton?.();
         }
+    }
+    renderOnlineSiteRail(provider?.id || activeProviderId);
+}
+
+const SITE_RAIL_STORAGE_KEY = 'cl_site_rail_collapsed';
+
+function isOnlineSiteRailCollapsed() {
+    try {
+        return localStorage.getItem(SITE_RAIL_STORAGE_KEY) === '1';
+    } catch {
+        return false;
+    }
+}
+
+export function toggleOnlineSiteRailCollapsed() {
+    const next = !isOnlineSiteRailCollapsed();
+    try { localStorage.setItem(SITE_RAIL_STORAGE_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+    const ws = document.getElementById('onlineWorkspace');
+    ws?.classList.toggle('rail-collapsed', next);
+    renderOnlineSiteRail(activeProviderId);
+    return next;
+}
+
+/**
+ * Render the collapsible left Site Rail listing all enabled online providers
+ * with icons, Lorebooks (`LB`) indicators, and pinned discovery shortcuts.
+ * @param {string|null} [currentId]
+ */
+export function renderOnlineSiteRail(currentId = activeProviderId) {
+    const rail = document.getElementById('onlineSiteRail');
+    const ws = document.getElementById('onlineWorkspace');
+    if (!rail) return;
+
+    const vps = getViewProviders();
+    const collapsed = isOnlineSiteRailCollapsed();
+    ws?.classList.toggle('rail-collapsed', collapsed);
+
+    const esc = (s) => coreAPI?.escapeHtml ? coreAPI.escapeHtml(String(s ?? '')) : String(s ?? '');
+
+    const itemsHtml = vps.map(p => {
+        const active = p.id === currentId && !_inlineLorebooksActive;
+        const hasLb = hasOnlineLorebooks(p.id);
+        const iconHtml = p.iconUrl
+            ? `<img class="site-rail-icon-img" src="${esc(p.iconUrl)}" alt="">`
+            : `<span class="site-rail-icon-fa"><i class="${esc(p.icon || 'fa-solid fa-globe')}"></i></span>`;
+        const betaTag = p.beta ? '<span class="site-rail-beta">β</span>' : '';
+        const lbBadge = hasLb ? '<span class="site-rail-lb" title="Hosts standalone Lorebooks">LB</span>' : '';
+        return `
+            <button type="button" class="site-rail-item${active ? ' active' : ''}" data-rail-provider="${esc(p.id)}" title="${esc(p.name)}${hasLb ? ' (Characters + Lorebooks)' : ''}">
+                ${iconHtml}
+                <span class="site-rail-label">${esc(p.name)}${betaTag}</span>
+                ${lbBadge}
+            </button>
+        `;
+    }).join('');
+
+    rail.innerHTML = `
+        <div class="site-rail-header">
+            <span class="site-rail-title">${vps.length} Sites</span>
+            <button type="button" class="site-rail-collapse-btn" id="siteRailCollapseBtn" title="${collapsed ? 'Expand site rail' : 'Collapse site rail'}">
+                <i class="fa-solid ${collapsed ? 'fa-angles-right' : 'fa-angles-left'}"></i>
+            </button>
+        </div>
+        <div class="site-rail-list">
+            ${itemsHtml}
+        </div>
+        <div class="site-rail-divider"></div>
+        <div class="site-rail-shortcuts">
+            <button type="button" class="site-rail-item site-rail-util" data-rail-action="search-all" title="Search across all enabled sites at once">
+                <span class="site-rail-icon-fa accent"><i class="fa-solid fa-magnifying-glass-plus"></i></span>
+                <span class="site-rail-label">Search All</span>
+            </button>
+            <button type="button" class="site-rail-item site-rail-util${_inlineLorebooksActive ? ' active' : ''}" data-rail-action="all-lorebooks" title="Browse all 6 online lorebook catalogs">
+                <span class="site-rail-icon-fa info"><i class="fa-solid fa-book-atlas"></i></span>
+                <span class="site-rail-label">All Lorebooks</span>
+            </button>
+            <button type="button" class="site-rail-item site-rail-util" data-rail-action="followed-feed" title="Followed Creators Feed">
+                <span class="site-rail-icon-fa warm"><i class="fa-solid fa-heart-pulse"></i></span>
+                <span class="site-rail-label">Following</span>
+            </button>
+        </div>
+    `;
+
+    document.getElementById('siteRailCollapseBtn')?.addEventListener('click', () => {
+        toggleOnlineSiteRailCollapsed();
+    });
+
+    if (!rail.dataset.delegated) {
+        rail.dataset.delegated = '1';
+        rail.addEventListener('click', async (e) => {
+            const provBtn = e.target.closest('[data-rail-provider]');
+            if (provBtn) {
+                const pid = provBtn.dataset.railProvider;
+                if (!pid) return;
+                if (_inlineLorebooksActive) {
+                    setOnlineSectionMode('characters', providers.get(pid) || getActiveProvider());
+                }
+                if (pid !== activeProviderId) {
+                    const container = document.getElementById('onlineView');
+                    const filterContent = document.getElementById('onlineFilterContent');
+                    if (container) await activateProvider(pid, container, filterContent);
+                } else {
+                    renderOnlineSiteRail(pid);
+                }
+                return;
+            }
+            const actBtn = e.target.closest('[data-rail-action]');
+            if (!actBtn) return;
+            const act = actBtn.dataset.railAction;
+            if (act === 'search-all') {
+                launchMultiSiteSearch();
+            } else if (act === 'all-lorebooks') {
+                setOnlineSectionMode('lorebooks', getActiveProvider(), 'all');
+            } else if (act === 'followed-feed') {
+                window.openFollowedCreatorsFeedModal?.();
+            }
+        });
     }
 }
 
@@ -436,6 +554,9 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
             <button type="button" class="online-tool-btn primary" id="onlineBarSearchAllBtn" title="Search characters across all enabled sites at once">
                 <i class="fa-solid fa-magnifying-glass-plus"></i> Search All Sites
             </button>
+            <button type="button" class="online-tool-btn online-cmd-btn" id="onlineBarCmdBtn" title="Open Command Palette (Cmd+K / Ctrl+K)">
+                <i class="fa-solid fa-terminal"></i> <kbd>⌘K</kbd>
+            </button>
         </div>
     `;
 
@@ -453,6 +574,9 @@ function renderOnlineActionsBar(provider, mode = _inlineLorebooksActive ? 'loreb
     });
     document.getElementById('onlineBarSearchAllBtn')?.addEventListener('click', () => {
         launchMultiSiteSearch();
+    });
+    document.getElementById('onlineBarCmdBtn')?.addEventListener('click', () => {
+        window.openCommandPalette?.();
     });
     updateAntiSlopBarIndicator();
 }
@@ -822,6 +946,8 @@ export default {
     finalizeProvidersInit,
     initProviders,
     setOnlineSectionMode,
+    renderOnlineSiteRail,
+    toggleOnlineSiteRailCollapsed,
     getProvider,
     getAllProviders,
     getViewProviders,

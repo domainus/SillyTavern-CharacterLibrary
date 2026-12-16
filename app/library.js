@@ -6789,12 +6789,15 @@ function refreshOnlineProviderSelector() {
     const registry = window.ProviderRegistry;
     if (!registry) return;
     const viewProviders = registry.getViewProviders();
+    const activeId = registry.getActiveProviderId?.() || lastOnlineProviderId || viewProviders[0]?.id || null;
+    // Always keep the collapsible Online Site Rail synced with enabled/loaded providers
+    registry.renderOnlineSiteRail?.(activeId);
     if (viewProviders.length < 2) return;
     const selectorArea = document.getElementById('providerSelectorArea');
     if (!selectorArea) return;
-    const existingCount = selectorArea.querySelectorAll('#providerSelect option').length;
-    if (existingCount === viewProviders.length) return;
-    const activeId = registry.getActiveProviderId?.() || lastOnlineProviderId || viewProviders[0].id;
+    const existingIds = Array.from(selectorArea.querySelectorAll('#providerSelect option')).map(o => o.value).join(',');
+    const nextIds = viewProviders.map(p => p.id).join(',');
+    if (existingIds === nextIds) return;
     const cs = selectorArea.querySelector('select')?._customSelect;
     if (cs?.menu) cs.menu.remove();
     selectorArea.innerHTML = registry.renderProviderSelector(activeId);
@@ -6899,10 +6902,12 @@ function switchView(view) {
     hide('characterGrid');
     hide('smartCollectionsBar');
     hide('chatsView');
+    hide('onlineWorkspace');
     hide('onlineActionsBar');
     hide('onlineSetupBanner');
     hide('onlineLorebooksInline');
     hide('onlineView');
+    document.body.classList.toggle('view-online', view === 'online');
 
     // When leaving online view, notify provider to clean up
     if (view !== 'online') {
@@ -6967,6 +6972,7 @@ function switchView(view) {
         if (mainSearch) {
             mainSearch.style.display = 'none';
         }
+        show('onlineWorkspace');
         show('onlineActionsBar');
         show('onlineView');
         requestAnimationFrame(() => activateOnlineProvider());

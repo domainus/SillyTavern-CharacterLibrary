@@ -7,9 +7,9 @@
     <meta name="referrer" content="no-referrer">
     <meta name="character-library" content="1"><!-- marker for the optional JanitorAI bridge userscript -->
     <title>SillyTavern Character Library</title>
-    <link rel="stylesheet" href="library.css?v=115">
+    <link rel="stylesheet" href="library.css?v=116">
     <link rel="stylesheet" href="library-mobile.css?v=39">
-    <link rel="modulepreload" href="../modules/module-loader.js?v=58">
+    <link rel="modulepreload" href="../modules/module-loader.js?v=59">
     <link rel="modulepreload" href="../modules/providers/provider-registry.js">
     <!-- Noto Sans from SillyTavern's bundled webfonts -->
     <link rel="stylesheet" href="/webfonts/NotoSans/stylesheet.css">
@@ -363,16 +363,20 @@
                 </div>
             </div>
 
-            <!-- Online View - populated by active provider -->
+            <!-- Online View - collapsible Site Rail + unified Online workspace -->
             <div id="browseRecoveryBanner" class="browse-recovery-banner hidden">
                 <i class="fa-solid fa-sync fa-spin"></i>
                 <span>Loading library data<span class="recovery-progress"></span> - some <em>In Library</em> badges may be incomplete</span>
                 <button class="browse-recovery-dismiss" title="Dismiss">&times;</button>
             </div>
-            <div id="onlineActionsBar" class="online-actions-bar hidden" role="toolbar" aria-label="Online site tools"></div>
-            <div id="onlineSetupBanner" class="online-setup-banner hidden" role="status"></div>
-            <div id="onlineLorebooksInline" class="online-lorebooks-inline hidden"></div>
-            <div id="onlineView" class="online-view hidden">
+            <div id="onlineWorkspace" class="online-workspace hidden">
+                <aside id="onlineSiteRail" class="online-site-rail" aria-label="Online providers"></aside>
+                <div class="online-workspace-main">
+                    <div id="onlineActionsBar" class="online-actions-bar hidden" role="toolbar" aria-label="Online site tools"></div>
+                    <div id="onlineSetupBanner" class="online-setup-banner hidden" role="status"></div>
+                    <div id="onlineLorebooksInline" class="online-lorebooks-inline hidden"></div>
+                    <div id="onlineView" class="online-view hidden"></div>
+                </div>
             </div>
         </main>
     </div>
@@ -3890,8 +3894,8 @@ https://jannyai.com/characters/uuid_slug
     <div id="toastContainer" class="toast-container"></div>
 
     <!-- Scripts -->
-    <script src="library.js?v=208"></script>
-    <script type="module" src="../modules/module-loader.js?v=58"></script>
+    <script src="library.js?v=209"></script>
+    <script type="module" src="../modules/module-loader.js?v=59"></script>
     <script src="library-mobile.js?v=27"></script>
 </body>
 </html>
